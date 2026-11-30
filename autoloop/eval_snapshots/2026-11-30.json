@@ -1,0 +1,53 @@
+{
+  "date": "2026-11-30",
+  "total_prs": 204,
+  "total_implementations": 204,
+  "implement_run_count": 241,
+  "resolved_run_count": 241,
+  "pending_run_count": 0,
+  "first_attempt_count": 186,
+  "first_attempt_rate": 0.77,
+  "avg_cost_usd": 1.78,
+  "avg_review_cost_usd": 0.23,
+  "review_cost_run_count": 34,
+  "avg_duration_seconds": 284,
+  "attempt_distribution": {
+    "1": 197,
+    "2": 31,
+    "3+": 13
+  },
+  "human_edit_rate": 0.14,
+  "human_edit_count": 29,
+  "merged_pr_count": 204,
+  "pending_pr_count": 0,
+  "closed_without_merge": 12,
+  "data_as_of": "2026-11-28T15:41:34.228313+00:00",
+  "history_rows": 455,
+  "modules": {
+    "other": {
+      "implementations": 13,
+      "implement_run_count": 12,
+      "resolved_run_count": 12,
+      "pending_count": 0,
+      "first_attempt_rate": 0.75,
+      "avg_cost_usd": 0.61,
+      "human_edit_rate": 0.33,
+      "merged_clean_count": 8
+    },
+    "src/autoloop/": {
+      "implementations": 203,
+      "implement_run_count": 192,
+      "resolved_run_count": 192,
+      "pending_count": 0,
+      "first_attempt_rate": 0.89,
+      "avg_cost_usd": 1.68,
+      "human_edit_rate": 0.13,
+      "merged_clean_count": 167
+    }
+  },
+  "fixup_window_days": 7,
+  "period_first_attempt_rate": 1.0,
+  "period_avg_cost_usd": 0.81,
+  "period_human_edit_rate": 0.0,
+  "period_n": 14
+}
