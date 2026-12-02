@@ -1,6 +1,8 @@
 # EVAL Report
 
-Report date 2026-11-30: data as of 2026-11-28T15:41:34.228313+00:00, 455 history rows.
+Report date 2026-12-01: data as of 2026-11-28T15:41:34.228313+00:00, 455 history rows.
+
+**Stale data:** the newest run_history row is more than 48 h older than the report date (or has no timestamp). Check the history source before using these numbers.
 
 ## Overall
 
@@ -129,6 +131,7 @@ pie title Attempt Distribution by Module
 | 2026-11-28 | 1 | 100% | $0.00 | 0% |
 | 2026-11-29 | 14 | 100% | $0.81 | 0% |
 | 2026-11-30 | 0 | — | — | — |
+| 2026-12-01 | 0 | — | — | — |
 
 > Baseline break at 2026-10-26: earlier snapshots counted triage runs as implementations (#400), so their first-attempt and cost values are not comparable with later rows.
 
