@@ -191,6 +191,12 @@ def build_parser():
         action="store_true",
         help="With --publish, create a branch and PR instead of committing to main",
     )
+    jev_report_parser.add_argument(
+        "--output",
+        metavar="PATH",
+        default=None,
+        help="Without --publish, write the report to PATH instead of stdout",
+    )
 
     # version (also accessible via --version)
     subparsers.add_parser("version", help="Print installed version")
@@ -384,6 +390,7 @@ def main():
             gate_low=cfg.jev_gate_low,
             gate_high=cfg.jev_gate_high,
             bands=cfg.jev_bands,
+            output=args.output,
         )
 
     elif args.command == "doctor":

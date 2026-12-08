@@ -41,10 +41,37 @@ def test_jev_report_pr_flag_without_publish():
     assert args.publish is False
 
 
+def test_jev_report_output_flag():
+    parser = build_parser()
+    assert parser.parse_args(["jev-report"]).output is None
+    args = parser.parse_args(["jev-report", "--output", "/tmp/jev-preview.md"])
+    assert args.output == "/tmp/jev-preview.md"
+
+
+def test_jev_report_dispatch_passes_output(tmp_path):
+    called = {}
+
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
+        called["output"] = output
+
+    with (
+        patch("autoloop.jev_report.main", fake_main),
+        patch("autoloop.config.RepoContext") as mock_ctx_cls,
+    ):
+        mock_ctx_cls.return_value = "fake_ctx"
+
+        from autoloop.cli import main
+
+        with patch("sys.argv", ["autoloop", "jev-report", "--output", "preview.md"]):
+            main()
+
+    assert called == {"output": "preview.md"}
+
+
 def test_jev_report_dispatch_calls_main(tmp_path):
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
         called["ctx"] = ctx
         called["publish"] = publish
         called["pr"] = pr
@@ -67,7 +94,7 @@ def test_jev_report_dispatch_calls_main(tmp_path):
 def test_jev_report_dispatch_with_publish(tmp_path):
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
         called["publish"] = publish
         called["pr"] = pr
 
@@ -89,7 +116,7 @@ def test_jev_report_dispatch_with_publish(tmp_path):
 def test_jev_report_dispatch_with_publish_pr(tmp_path):
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
         called["publish"] = publish
         called["pr"] = pr
 
@@ -113,7 +140,7 @@ def test_jev_report_dispatch_passes_configured_band(tmp_path):
 
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
         called["gate_low"] = gate_low
         called["gate_high"] = gate_high
 
@@ -138,7 +165,7 @@ def test_jev_report_dispatch_passes_configured_per_probability_bands(tmp_path):
 
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
         called["bands"] = bands
 
     cfg = AutoLoopConfig(jev_bands={"triage": {"well_formed": {"low": 0.25}}})
@@ -157,7 +184,7 @@ def test_jev_report_dispatch_passes_configured_per_probability_bands(tmp_path):
     assert called == {"bands": {"triage": {"well_formed": {"low": 0.25}}}}
 
 
-def test_jev_report_main_uses_configured_band(tmp_path):
+def test_jev_report_main_uses_configured_band(tmp_path, capsys):
     from autoloop.jev_report import main as jev_report_main
 
     ctx = _make_ctx(tmp_path)
@@ -174,7 +201,7 @@ def test_jev_report_main_uses_configured_band(tmp_path):
         + "\n"
     )
     jev_report_main(ctx=ctx, publish=False, pr=False, gate_low=0.15, gate_high=0.85)
-    md = (tmp_path / "JEV.md").read_text()
+    md = capsys.readouterr().out
     assert "**Band:** 0.15–0.85 (from config)" in md
     assert '"Pipeline (0.15-0.85)"' in md
     # The Calibration section bins at fixed edges (0.35, 0.65 among them), so check
@@ -197,16 +224,44 @@ def _make_ctx(tmp_path):
     return ctx
 
 
-def test_jev_report_main_writes_jev_md_locally(tmp_path):
+def test_jev_report_main_prints_to_stdout_without_publish(tmp_path, capsys):
     from autoloop.jev_report import main as jev_report_main
 
     ctx = _make_ctx(tmp_path)
     jev_report_main(ctx=ctx, publish=False, pr=False)
 
+    assert "# JEV Report" in capsys.readouterr().out
+    assert list(tmp_path.rglob("JEV.md")) == []
+
+
+def test_jev_report_main_writes_only_to_output_path(tmp_path, capsys):
+    from autoloop.jev_report import main as jev_report_main
+
+    ctx = _make_ctx(tmp_path)
+    out_dir = tmp_path / "elsewhere"
+    out_dir.mkdir()
+    out_path = out_dir / "preview.md"
+    jev_report_main(ctx=ctx, publish=False, pr=False, output=out_path)
+
+    assert "# JEV Report" in out_path.read_text()
+    assert list(tmp_path.rglob("*.md")) == [out_path]
+    out = capsys.readouterr().out
+    assert f"JEV report written to {out_path}" in out
+    assert "# JEV Report" not in out
+
+
+def test_jev_report_publish_writes_jev_md_in_repo_for_commit(tmp_path, capsys):
+    from autoloop.jev_report import main as jev_report_main
+
+    ctx = _make_ctx(tmp_path)
+    calls = []
+    with patch("autoloop.jev_report.subprocess.run", _fake_subprocess_all_ok(calls)):
+        jev_report_main(ctx=ctx, publish=True, pr=False)
+
     jev_path = tmp_path / "JEV.md"
-    assert jev_path.exists()
-    content = jev_path.read_text()
-    assert "# JEV Report" in content
+    assert "# JEV Report" in jev_path.read_text()
+    assert ["git", "add", str(jev_path)] in calls
+    assert any(c[:2] == ["git", "commit"] for c in calls)
 
 
 def test_jev_report_main_no_git_ops_without_publish(tmp_path):
