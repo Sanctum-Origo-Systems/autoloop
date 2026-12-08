@@ -1,3 +1,4 @@
+import itertools
 import json
 import re
 import subprocess
@@ -21,6 +22,7 @@ from autoloop.jev_report import (
     compute_automerge_stats,
     compute_calibration,
     compute_triage_stats,
+    dedupe_auto_merge,
     final_outcome_calibration,
     format_band_edges,
     human_edit_calibration,
@@ -39,6 +41,10 @@ from tests.test_jev_log import (
     _pr,
     _skip_count,
 )
+
+
+# Distinct issue and PR numbers, so rows from separate helper calls aren't deduped (#558).
+_next_number = itertools.count(1000).__next__
 
 
 def _write_jsonl(path, records):
@@ -85,8 +91,8 @@ def _triage_record(
 
 
 def _automerge_record(
-    issue=10,
-    pr=11,
+    issue=None,
+    pr=None,
     prob=0.75,
     approved=True,
     timestamp="2026-09-28T09:00:00+00:00",
@@ -99,8 +105,8 @@ def _automerge_record(
         jev = {"meets_acceptance_criteria": prob}
     entry = {
         "point": "auto-merge",
-        "issue": issue,
-        "pr": pr,
+        "issue": issue if issue is not None else _next_number(),
+        "pr": pr if pr is not None else _next_number(),
         "jev_call": jev,
         "incumbent_call": {"approved": approved, "feedback": "test"},
         "outcome": "incumbent",
@@ -147,6 +153,8 @@ def _make_automerge_entry(
     approved=True,
     timestamp="2026-09-28T09:00:00+00:00",
     fallback=False,
+    issue=None,
+    pr=None,
 ):
     if fallback:
         jev = {"fallback": True, "reason": "test"}
@@ -154,13 +162,14 @@ def _make_automerge_entry(
         jev = {"meets_acceptance_criteria": prob}
     return JevEntry(
         timestamp=timestamp,
-        issue=10,
+        issue=issue if issue is not None else _next_number(),
         point="auto-merge",
         jev_call=jev,
         incumbent_call={"approved": approved, "feedback": "test"},
         outcome="incumbent",
         is_backfill=False,
         triage_bias_warning=False,
+        pr=pr,
     )
 
 
@@ -654,6 +663,95 @@ class TestComputeAutomergeStats:
             "Pipeline (0.2-0.8)": 2,
             "Act: merge (0.8+)": 1,
         }
+
+
+# --- One auto-merge sample per change (#558) ---
+
+
+class TestDedupeAutoMerge:
+    def test_implement_and_review_pr_rows_count_once(self):
+        """Regression for #558: implement's row (no pr) and review-pr's row are one sample."""
+        entries = [
+            _make_automerge_entry(prob=0.62, issue=7, timestamp="2026-11-01T10:00:00+00:00"),
+            _make_automerge_entry(prob=0.64, issue=7, pr=8, timestamp="2026-11-01T10:02:00+00:00"),
+        ]
+        result = compute_automerge_stats(entries)
+        assert result["n_probabilities"] == 1
+        assert result["n_with_outcome"] == 1
+        assert abs(result["mean"] - 0.64) < 0.001
+
+    def test_rows_for_different_issues_both_count(self):
+        entries = [
+            _make_automerge_entry(prob=0.62, issue=7),
+            _make_automerge_entry(prob=0.64, issue=9, pr=10),
+        ]
+        assert compute_automerge_stats(entries)["n_probabilities"] == 2
+
+    def test_keeps_latest_row_per_pr(self):
+        entries = [
+            _make_automerge_entry(prob=0.3, issue=7, pr=8),
+            _make_automerge_entry(prob=0.9, issue=7, pr=8),
+        ]
+        assert dedupe_auto_merge(entries) == [entries[1]]
+
+    def test_keeps_latest_row_per_issue_without_pr(self):
+        entries = [
+            _make_automerge_entry(prob=0.3, issue=7),
+            _make_automerge_entry(prob=0.9, issue=7),
+        ]
+        assert dedupe_auto_merge(entries) == [entries[1]]
+
+    def test_row_without_pr_after_last_pr_is_a_new_change(self):
+        """A later implement run for the issue that hasn't reached review-pr counts on its own."""
+        first = _make_automerge_entry(prob=0.3, issue=7)
+        reviewed = _make_automerge_entry(prob=0.4, issue=7, pr=8)
+        rerun = _make_automerge_entry(prob=0.9, issue=7)
+        assert dedupe_auto_merge([first, reviewed, rerun]) == [reviewed, rerun]
+
+    def test_row_without_pr_joins_the_next_pr_for_its_issue(self):
+        rows = [
+            _make_automerge_entry(prob=0.1, issue=7),
+            _make_automerge_entry(prob=0.2, issue=7, pr=8),
+            _make_automerge_entry(prob=0.3, issue=7),
+            _make_automerge_entry(prob=0.4, issue=7, pr=12),
+        ]
+        assert dedupe_auto_merge(rows) == [rows[1], rows[3]]
+
+    def test_pr_rows_without_issue_dedupe_by_pr(self):
+        entries = [
+            _make_automerge_entry(prob=0.3, issue=0, pr=8),
+            _make_automerge_entry(prob=0.9, issue=0, pr=8),
+            _make_automerge_entry(prob=0.5, issue=0, pr=9),
+        ]
+        assert dedupe_auto_merge(entries) == entries[1:]
+
+    def test_rows_without_issue_or_pr_are_kept(self):
+        entries = [_make_automerge_entry(issue=0), _make_automerge_entry(issue=0)]
+        assert dedupe_auto_merge(entries) == entries
+
+    def test_triage_rows_unaffected(self):
+        triage = [_make_triage_entry(verdict="ready"), _make_triage_entry(verdict="rejected")]
+        merge = [_make_automerge_entry(issue=1), _make_automerge_entry(issue=1, pr=2)]
+        entries = [triage[0], merge[0], triage[1], merge[1]]
+        assert dedupe_auto_merge(entries) == [triage[0], triage[1], merge[1]]
+        assert compute_triage_stats(entries) == compute_triage_stats(triage)
+
+    def test_calibration_counts_one_sample_per_change(self):
+        entries = [
+            _make_automerge_entry(prob=0.62, issue=7),
+            _make_automerge_entry(prob=0.64, issue=7, pr=8),
+        ]
+        bins = compute_calibration(entries)["auto-merge.meets_acceptance_criteria"]["bins"]
+        assert sum(b["n"] for b in bins) == 1
+
+    def test_build_report_counts_one_sample_from_the_log(self, tmp_path):
+        implement_row = _automerge_record(issue=7, prob=0.62)
+        del implement_row["pr"]
+        rows = [implement_row, _automerge_record(issue=7, pr=8, prob=0.64)]
+        parsed = parse_jev_decisions(_write_jsonl(tmp_path / "jev_decisions.jsonl", rows))
+        assert len(parsed.live) == 2
+        report = build_report(parsed, generated_at="2026-12-01T00:00:00+00:00")
+        assert "- **Mean confidence:** 0.640 (n=1 live)" in report.splitlines()
 
 
 # --- render_jev_md ---
@@ -2043,19 +2141,19 @@ FINAL_NO_DATA = (
 EDIT_NO_RUNS = "- **Baseline (7-day human edit):** no data (no run history)"
 
 
-def _outcome_entry(prob, final_outcome=_MISSING, pr=11, **raw_extra):
+def _outcome_entry(prob, final_outcome=_MISSING, pr=_MISSING, **raw_extra):
     """A live auto-merge entry; raw carries final_outcome unless it's left _MISSING."""
     raw = dict(raw_extra)
     if final_outcome is not _MISSING:
         raw["final_outcome"] = final_outcome
     return JevEntry(
         timestamp="2026-09-28T09:00:00+00:00",
-        issue=10,
+        issue=_next_number(),
         point="auto-merge",
         jev_call={"meets_acceptance_criteria": prob},
         incumbent_call={"approved": True, "feedback": "test"},
         is_backfill=bool(raw.get("backfill")),
-        pr=pr,
+        pr=_next_number() if pr is _MISSING else pr,
         raw=raw,
     )
 
