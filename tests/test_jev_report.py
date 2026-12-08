@@ -1711,13 +1711,13 @@ class TestCalibrationSection:
 
         assert "## Calibration" not in md
 
-    def test_main_writes_calibration_section(self, tmp_path):
+    def test_main_writes_calibration_section(self, tmp_path, capsys):
         ctx = RepoContext.for_data_dir(tmp_path, repo_dir=tmp_path)
         _write_jsonl(tmp_path / "jev_decisions.jsonl", [_automerge_record(prob=0.9)])
 
         jev_report.main(ctx=ctx)
 
-        assert "## Calibration" in (tmp_path / "JEV.md").read_text()
+        assert "## Calibration" in capsys.readouterr().out
 
     def test_build_report_empty(self):
         md = build_report(ParsedDecisions(backfilled=[], live=[]))
@@ -1931,13 +1931,13 @@ class TestBandDisplay:
         section = md[md.index("## Calibration") : md.index("## Legend")]
         assert "**Band:**" not in section
 
-    def test_main_passes_bands_to_report(self, tmp_path):
+    def test_main_passes_bands_to_report(self, tmp_path, capsys):
         ctx = RepoContext.for_data_dir(tmp_path, repo_dir=tmp_path)
         _write_jsonl(tmp_path / "jev_decisions.jsonl", [_automerge_record(prob=0.9)])
 
         jev_report.main(ctx=ctx, bands={"triage": {"well_formed": {"low": 0.3}}})
 
-        md = (tmp_path / "JEV.md").read_text()
+        md = capsys.readouterr().out
         section = md[md.index(f"### {WELL_FORMED}") :]
         assert "- **Band:** 0.3–0.85 (from config)" in section
 
@@ -2289,24 +2289,24 @@ class TestYardstickNoData:
             " (no live rows match a PR with the human-edit signal)"
         ) in lines
 
-    def test_main_without_run_history_file(self, tmp_path):
+    def test_main_without_run_history_file(self, tmp_path, capsys):
         ctx = RepoContext.for_data_dir(tmp_path, repo_dir=tmp_path)
         _write_jsonl(tmp_path / "jev_decisions.jsonl", [_automerge_record(prob=0.9)])
 
         jev_report.main(ctx=ctx)
 
-        lines = (tmp_path / "JEV.md").read_text().split("\n")
+        lines = capsys.readouterr().out.split("\n")
         assert FINAL_NO_DATA in lines
         assert EDIT_NO_RUNS in lines
 
-    def test_main_reads_run_history_from_data_dir(self, tmp_path):
+    def test_main_reads_run_history_from_data_dir(self, tmp_path, capsys):
         ctx = RepoContext.for_data_dir(tmp_path, repo_dir=tmp_path)
         _write_jsonl(tmp_path / "jev_decisions.jsonl", [_automerge_record(pr=11, prob=0.9)])
         _write_jsonl(tmp_path / "run_history.jsonl", [_run(11, [])])
 
         jev_report.main(ctx=ctx)
 
-        md = (tmp_path / "JEV.md").read_text()
+        md = capsys.readouterr().out
         assert "- **Baseline (7-day human edit):** always unedited: 100%, n=1" in md
 
 

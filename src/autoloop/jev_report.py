@@ -1270,6 +1270,7 @@ def main(
     gate_low: float = GATE_LOW,
     gate_high: float = GATE_HIGH,
     bands: dict | None = None,
+    output: str | Path | None = None,
 ):
     decisions_path = ctx.data_dir / "jev_decisions.jsonl"
     parsed = parse_jev_decisions(decisions_path)
@@ -1281,12 +1282,16 @@ def main(
         bands=bands,
         runs=load_run_history(ctx),
     )
-    jev_path = ctx.repo_dir / "JEV.md"
-
     if not publish:
-        jev_path.write_text(content)
-        print(f"JEV.md written to {jev_path}")
+        # A preview must not touch the repo's working tree (#559).
+        if output is None:
+            print(content, end="")
+        else:
+            Path(output).write_text(content)
+            print(f"JEV report written to {output}")
         return
+
+    jev_path = ctx.repo_dir / "JEV.md"
 
     repo_dir = str(ctx.repo_dir)
 
