@@ -263,13 +263,46 @@ def compute_triage_stats(
     }
 
 
+def dedupe_auto_merge(entries: list[JevEntry]) -> list[JevEntry]:
+    """Keep one auto-merge row per change: the latest row per PR, else per issue (#558).
+
+    implement logs a row before its PR exists (issue, no pr) and review-pr logs another once
+    it does (issue and pr). A row without pr counts toward the next row with a pr for its
+    issue; with none after it, it stands for its issue. Rows with neither issue nor pr are
+    kept, as are rows for other points. The log is append-only, so latest means last in order.
+    """
+    seen: set[tuple[str, int]] = set()
+    next_pr: dict[int, int] = {}
+    kept: list[JevEntry] = []
+    for e in reversed(entries):
+        if e.point != "auto-merge":
+            kept.append(e)
+            continue
+        if e.pr is not None:
+            if e.issue:
+                next_pr[e.issue] = e.pr
+            key = ("pr", e.pr)
+        elif e.issue in next_pr:
+            key = ("pr", next_pr[e.issue])
+        elif e.issue:
+            key = ("issue", e.issue)
+        else:
+            kept.append(e)
+            continue
+        if key not in seen:
+            seen.add(key)
+            kept.append(e)
+    kept.reverse()
+    return kept
+
+
 def compute_automerge_stats(
     entries: list[JevEntry],
     gate_low: float = GATE_LOW,
     gate_high: float = GATE_HIGH,
     bands: dict[str, tuple[float, float]] | None = None,
 ) -> dict:
-    merge_entries = [e for e in entries if e.point == "auto-merge"]
+    merge_entries = [e for e in dedupe_auto_merge(entries) if e.point == "auto-merge"]
     # Zone labels name the configured band for this probability (#505).
     cfg_low, cfg_high = _config_band(
         "auto-merge", "meets_acceptance_criteria", gate_low, gate_high, bands
@@ -592,6 +625,7 @@ def compute_calibration(entries: list[JevEntry], runs: list[dict] | None = None)
     """Calibration per probability; auto-merge also gets the final-outcome and human-edit
     yardsticks, the latter from run history (runs None or empty means none was found).
     """
+    entries = dedupe_auto_merge(entries)
     calibration = {
         key: {
             "positive_label": spec.positive_label,
