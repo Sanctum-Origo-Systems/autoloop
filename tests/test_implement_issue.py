@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 from pathlib import Path
@@ -648,28 +649,32 @@ def test_dependencies_met_uses_cfg_repo(monkeypatch):
 
     def fake_run(cmd, **kwargs):
         captured["cmd"] = cmd
-        return type("R", (), {"returncode": 0, "stdout": '{"state": "CLOSED"}'})()
+        payload = '{"state": "closed", "state_reason": "completed"}'
+        return type("R", (), {"returncode": 0, "stdout": payload})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     implement_issue.dependencies_met({"body": "Depends on: #10"})
 
-    assert captured["cmd"][captured["cmd"].index("--repo") + 1] == "my-org/my-repo"
+    assert captured["cmd"][:2] == ["gh", "api"]
+    assert captured["cmd"][2] == "repos/my-org/my-repo/issues/10"
 
 
 def _fake_gh_states(states: dict[str, str | None]):
     """Return a fake subprocess.run mapping issue number -> state; None means gh fails.
 
-    A state may carry a reason as ``"CLOSED:NOT_PLANNED"``; bare ``"CLOSED"`` means completed.
+    Mimics the REST issue object (``gh api repos/{repo}/issues/N``). A state may carry a
+    reason as ``"CLOSED:NOT_PLANNED"``; bare ``"CLOSED"`` means completed, bare ``"OPEN"``
+    has a null reason.
     """
 
     def fake_run(cmd, **kwargs):
-        state = states[cmd[cmd.index("view") + 1]]
+        state = states[cmd[2].rsplit("/", 1)[1]]
         if state is None:
             return type("R", (), {"returncode": 1, "stdout": "", "stderr": "network error"})()
         state, _, reason = state.partition(":")
         if state == "CLOSED" and not reason:
             reason = "COMPLETED"
-        payload = json.dumps({"state": state, "stateReason": reason})
+        payload = json.dumps({"state": state.lower(), "state_reason": reason.lower() or None})
         return type("R", (), {"returncode": 0, "stdout": payload})()
 
     return fake_run
@@ -712,19 +717,62 @@ def test_dependencies_met_true_when_dep_closed_completed(monkeypatch):
     assert implement_issue.dependencies_met({"body": "Depends on: #10"}) is True
 
 
-def test_dependencies_met_requests_state_reason(monkeypatch):
+def test_dependencies_met_false_when_dep_open_with_null_reason(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    monkeypatch.setattr(implement_issue.subprocess, "run", _fake_gh_states({"10": "OPEN"}))
+    assert implement_issue.dependencies_met({"body": "Depends on: #10"}) is False
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"number": 10, "state": "closed", "state_reason": "completed"}, True),
+        ({"number": 10, "state": "closed", "state_reason": "not_planned"}, False),
+        ({"number": 10, "state": "open", "state_reason": None}, False),
+        ({"number": 10, "state": "open", "state_reason": "reopened"}, False),
+        ({"number": 10, "state": "CLOSED", "state_reason": "COMPLETED"}, True),
+    ],
+)
+def test_dependencies_met_parses_rest_issue_shape(monkeypatch, payload, expected):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+
+    def fake_run(cmd, **kwargs):
+        return type("R", (), {"returncode": 0, "stdout": json.dumps(payload)})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    assert implement_issue.dependencies_met({"body": "Depends on: #10"}) is expected
+
+
+def test_dependencies_met_does_not_request_state_reason_json_field(monkeypatch):
+    # Regression (#564): gh 2.46.0 rejects `--json stateReason` with "Unknown JSON field".
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     captured = {}
 
     def fake_run(cmd, **kwargs):
         captured["cmd"] = cmd
-        payload = '{"state": "CLOSED", "stateReason": "COMPLETED"}'
+        payload = '{"state": "closed", "state_reason": "completed"}'
         return type("R", (), {"returncode": 0, "stdout": payload})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
-    implement_issue.dependencies_met({"body": "Depends on: #10"})
+    assert implement_issue.dependencies_met({"body": "Depends on: #10"}) is True
 
-    assert "stateReason" in captured["cmd"][captured["cmd"].index("--json") + 1]
+    assert "--json" not in captured["cmd"]
+    assert not any("stateReason" in part for part in captured["cmd"])
+
+
+def test_dependencies_met_logs_gh_stderr_on_failure(monkeypatch, caplog):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+
+    def fake_run(cmd, **kwargs):
+        stderr = 'Unknown JSON field: "stateReason"\n'
+        return type("R", (), {"returncode": 1, "stdout": "", "stderr": stderr})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    with caplog.at_level(logging.WARNING):
+        assert implement_issue.dependencies_met({"body": "Depends on: #10"}) is False
+
+    assert 'Unknown JSON field: "stateReason"' in caplog.text
+    assert "#10" in caplog.text
 
 
 def test_has_design_comment_uses_cfg_repo(monkeypatch):

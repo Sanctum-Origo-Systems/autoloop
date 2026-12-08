@@ -555,33 +555,28 @@ def dependencies_met(issue: dict) -> bool:
     """Check if all issues in Dependencies field are closed as completed.
 
     An issue closed as not planned (e.g. a parent triage decomposed) does not count.
+    Uses the REST API because older gh releases reject ``--json stateReason`` (#564).
     """
     body = issue.get("body", "") or ""
     deps = parse_dependency_numbers(body)
     for dep_num in deps:
         result = subprocess.run(
-            [
-                "gh",
-                "issue",
-                "view",
-                str(dep_num),
-                "--repo",
-                cfg.repo,
-                "--json",
-                "state,stateReason",
-            ],
+            ["gh", "api", f"repos/{cfg.repo}/issues/{dep_num}"],
             capture_output=True,
             text=True,
         )
         if result.returncode != 0:
             logging.warning(
-                "Could not check dependency #%s (gh exit %s); treating as unmet",
+                "Could not check dependency #%s (gh exit %s): %s; treating as unmet",
                 dep_num,
                 result.returncode,
+                (result.stderr or "").strip(),
             )
             return False
         data = json.loads(result.stdout)
-        if data.get("state", "") != "CLOSED" or data.get("stateReason", "") != "COMPLETED":
+        state = (data.get("state") or "").lower()
+        reason = (data.get("state_reason") or "").lower()
+        if state != "closed" or reason != "completed":
             return False
     return True
 
