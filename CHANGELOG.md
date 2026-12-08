@@ -1,5 +1,37 @@
 # Changelog
 
+## v0.22.0
+
+`[eval] module_prefixes` now takes effect, so repos without a `src/<app>/` layout get per-module eval stats. The settings that `init` writes deny the agent `git push`, `gh` and `git reset`, and AutoLoop checks the real diff against `protected_paths` after implement. Triage asks the triage model to confirm each duplicate candidate before it flags an issue as a duplicate. JEV.md counts one auto-merge sample per change instead of two. `jev-report` prints to stdout and leaves the working tree untouched unless you pass `--publish`.
+
+### Init
+- fix: `init` refuses to run outside a checkout of `--repo` (#520) ($1.02)
+- fix: deny `git push`, `gh` and `git reset` in the settings `init` writes, and list missing deny entries in an existing file (#515) ($0.57)
+- fix: warn when `init` can't infer `test_pattern`, and add `--test-pattern` (#516) ($1.12)
+
+### Implement
+- fix: check the real diff against `protected_paths` after implement (#519) ($0.86)
+- fix: only count a dependency as done when it was closed as completed (#531) ($1.48)
+
+### Triage
+- fix: confirm duplicate candidates with the triage model (#545) ($0.83)
+
+### Plan
+- fix: a spec task ends at any `##` heading, and `plan --from-spec` notes the text it drops (#521) ($0.72)
+- feat: honor a per-task `**Type:**` in `plan --from-spec`, and add `chore` and `docs` (#517) ($0.78)
+
+### Eval Dashboard
+- feat: `[eval] module_prefixes` config for repos without a `src/<app>/` layout (#518) ($1.37)
+
+### Jev Report
+- fix: count one auto-merge sample per change in JEV.md (#558) ($1.43)
+- fix: `jev-report` prints to stdout unless `--publish` is given; `--output PATH` writes a file (#559) ($0.90)
+
+### Docs
+- docs: README install examples and the `templates/autoloop-cleanup.yml` pin point at v0.22.0. Upgrade notes cover the new `init` deny entries and `[eval] module_prefixes`.
+
+Total: 11 PRs, $11.08
+
 ## v0.21.0
 
 The Review Queue issue is now one list that AutoLoop keeps current, replacing the summary comment it used to post after batch runs only. Its body is rebuilt from live PR state. **Open** shows every open PR as next, ready, needs update (conflict or failing CI), blocked (an unmerged `Depends on:`) or draft, with notes on PRs that change the same files. **Done** shows the 10 most recently closed PRs. It's rebuilt after every implement run, including `--issue N`, by a new `review-queue` job in the cleanup workflow whenever a PR changes, and on demand with `autoloop review-queue`. Triage now always skips the Review Queue issue. Jev bands can be set per decision point and probability, and JEV.md uses them. It also adds a second auto-merge calibration yardstick from final outcomes and 7-day human edits.
