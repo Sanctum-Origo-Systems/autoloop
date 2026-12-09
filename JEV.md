@@ -8,18 +8,18 @@
 
 ```mermaid
 xychart-beta
-    title "Triage: Jev vs Incumbent (n=140 live)"
+    title "Triage: Jev vs Incumbent (n=141 live)"
     x-axis ["Agreed", "Disagreed", "Uncertain (fell back)"]
-    y-axis "Decisions" 0 --> 119
-    bar [19, 3, 118]
+    y-axis "Decisions" 0 --> 120
+    bar [19, 3, 119]
 ```
 
 ```mermaid
 xychart-beta
-    title "Auto-Merge Confidence by Action Zone (n=230 live)"
+    title "Auto-Merge Confidence by Action Zone (n=182 live)"
     x-axis ["Act: reject (below 0.15)", "Pipeline (0.15-0.85)", "Act: merge (0.85+)"]
-    y-axis "Count" 0 --> 221
-    bar [1, 220, 9]
+    y-axis "Count" 0 --> 174
+    bar [0, 173, 9]
 ```
 
 ```mermaid
@@ -32,16 +32,16 @@ xychart-beta
 
 ## Counts
 
-- **Total entries:** 498
-- **Live entries:** 386
+- **Total entries:** 500
+- **Live entries:** 388
 - **Backfilled entries:** 112
 - **Date range:** 2026-07-17 to 2026-12-08
 
 ## Triage Agreement
 
-- **Agreed:** 19 of 140
-- **Disagreed:** 3 of 140
-- **Uncertain (fell back):** 118 of 140
+- **Agreed:** 19 of 141
+- **Disagreed:** 3 of 141
+- **Uncertain (fell back):** 119 of 141
 - **When confident, agreed:** 19 of 22 — 86% (n=22 live)
 - **Disagreement breakdown:**
   - ready-vs-rejected: 3
@@ -57,20 +57,20 @@ xychart-beta
 | 11/2 | 0 | 0 | 5 | 5 |
 | 11/9 | 0 | 0 | 12 | 12 |
 | 11/23 | 9 | 0 | 8 | 17 |
-| 12/7 | 2 | 0 | 0 | 2 |
+| 12/7 | 2 | 0 | 1 | 3 |
 
 ## Auto-Merge Agreement
 
-- **Mean confidence:** 0.594 (n=230 live)
-- **Median confidence:** 0.600 (n=230 live)
-- **Agreement with incumbent decision:** 73/94 — 78% (n=94 live)
+- **Mean confidence:** 0.602 (n=182 live)
+- **Median confidence:** 0.600 (n=182 live)
+- **Agreement with incumbent decision:** 39/46 — 85% (n=46 live)
 
 ### Per-Zone Agreement
 
 | Zone | Agreed | Total | Agreement |
 |------|--------|-------|-----------|
-| Act: reject (below 0.15) | 1 | 1 | 100% (n=1 live) |
-| Pipeline (0.15-0.85) | 72 | 93 | 77% (n=93 live) |
+| Act: reject (below 0.15) | — | 0 | no outcomes yet |
+| Pipeline (0.15-0.85) | 39 | 46 | 85% (n=46 live) |
 | Act: merge (0.85+) | — | 0 | no outcomes yet |
 
 ## Calibration
@@ -86,11 +86,11 @@ Live rows only; shadow and backfilled rows are excluded. A suggested band edge n
 | 0.35–0.5 | n=0 | — |
 | 0.5–0.65 | n=0 | — |
 | 0.65–0.85 | n=5 | 100% |
-| 0.85–1 | n=131 | 88% |
+| 0.85–1 | n=132 | 88% |
 
 - **Band:** 0.15–0.85 (from config)
-- **Suggested band edges:** no edge reaches 95% (n=137)
-- **Baseline:** always accept: 88%, n=137 vs Jev: 88%, n=137
+- **Suggested band edges:** no edge reaches 95% (n=138)
+- **Baseline:** always accept: 88%, n=138 vs Jev: 88%, n=138
 
 ### triage.needs_decomposition
 
@@ -98,30 +98,30 @@ Live rows only; shadow and backfilled rows are excluded. A suggested band edge n
 |-----|---|---|
 | 0–0.15 | n=10 | 0% |
 | 0.15–0.35 | n=42 | 2% |
-| 0.35–0.5 | n=26 | 23% |
+| 0.35–0.5 | n=27 | 22% |
 | 0.5–0.65 | n=27 | 19% |
 | 0.65–0.85 | n=30 | 57% |
 | 0.85–1 | n=2 | 100% |
 
 - **Band:** 0.35–0.85 (from config)
 - **Suggested band edges:** low 0.35 (98%, n=52); high: no edge reaches 95%
-- **Baseline:** never decompose: 77%, n=137 vs Jev: 69%, n=137
+- **Baseline:** never decompose: 78%, n=138 vs Jev: 70%, n=138
 
 ### auto-merge.meets_acceptance_criteria
 
 | Bin | n | % approved (incumbent verdict) |
 |-----|---|---|
-| 0–0.15 | n=1 | 0% |
-| 0.15–0.35 | n=3 | 67% |
-| 0.35–0.5 | n=20 | 65% |
-| 0.5–0.65 | n=34 | 94% |
-| 0.65–0.85 | n=36 | 89% |
+| 0–0.15 | n=0 | — |
+| 0.15–0.35 | n=0 | — |
+| 0.35–0.5 | n=8 | 75% |
+| 0.5–0.65 | n=20 | 95% |
+| 0.65–0.85 | n=18 | 100% |
 | 0.85–1 | n=0 | — |
 
 - **Yardsticks:** **incumbent verdict** (approved), **final outcome** (merged), **7-day human edit** (no human edit). The incumbent's verdict is not ground truth.
 - **Band:** 0.15–0.85 (from config)
-- **Suggested band edges:** no edge reaches 95% (n=94)
-- **Baseline:** always approve: 84%, n=94 vs Jev: 78%, n=94
+- **Suggested band edges:** low: not enough data; high 0.5 (97%, n=38)
+- **Baseline:** always approve: 93%, n=46 vs Jev: 85%, n=46
 - **Baseline (final outcome):** no data (no live rows with a merged or closed-unmerged final_outcome)
 - **Baseline (7-day human edit):** no data (run history has no 7-day human-edit signal)
 
@@ -137,10 +137,10 @@ xychart-beta
 
 ```mermaid
 xychart-beta
-    title "Auto-Merge Confidence by Action Zone (n=66 backfill)"
+    title "Auto-Merge Confidence by Action Zone (n=56 backfill)"
     x-axis ["Act: reject (below 0.15)", "Pipeline (0.15-0.85)", "Act: merge (0.85+)"]
-    y-axis "Count" 0 --> 61
-    bar [3, 60, 3]
+    y-axis "Count" 0 --> 52
+    bar [3, 51, 2]
 ```
 
 ```mermaid
@@ -166,8 +166,8 @@ xychart-beta
 
 ### Backfill Auto-Merge Agreement
 
-- **Mean confidence:** 0.412 (n=66 backfill)
-- **Median confidence:** 0.310 (n=66 backfill)
+- **Mean confidence:** 0.398 (n=56 backfill)
+- **Median confidence:** 0.310 (n=56 backfill)
 - **Agreement with incumbent decision:** 9/33 — 27% (n=33 backfill)
 
 ### Per-Zone Agreement
@@ -191,4 +191,4 @@ xychart-beta
 
 ---
 
-*Generated at 2026-12-08 05:40 UTC*
+*Generated at 2026-12-09 05:40 UTC*
