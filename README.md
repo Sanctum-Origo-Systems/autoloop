@@ -556,8 +556,8 @@ Example workflow from your phone:
 | `lint_command` | `uv run ruff check && uv run ruff format --check` | Lint check command |
 | `timer_prefix` | `autoloop` | Systemd timer prefix for status detection (use your app name, e.g. `myapp`) |
 | `protected_paths` | `["autoloop/"]` | Paths the bot must never modify |
-| `context_paths` | `[]` (list of strings) | Repo-relative files, directories, or globs (e.g. `["docs/specs/*.md"]`) that `path#section` context references may read. Empty (default) allows none, so every reference resolves to a warning |
-| `context_truncation` | `4000` (int) | Character budget for one resolved `path#section`. Longer sections are cut to this length |
+| `context_paths` | `[]` (list of strings) | Repo-relative files, directories, or globs (e.g. `["docs/specs/*.md"]`) that `path#section` context references may read. Issue lines like `Spec: docs/specs/01.md#admission` add that section to the implement prompt. Empty (default) allows none, so every reference resolves to a warning |
+| `context_truncation` | `4000` (int) | Character budget for referenced spec sections in the implement prompt, shared across all `Spec:` references and separate from `spec_truncation`. Longer sections are cut to fit |
 | `test_gate_skip_types` | `["refactor", "docs", "chore"]` | Issue types that skip the "must add test files" verification check |
 | `test_integrity_guard` | `false` | Opt-in guard that flags diffs weakening tests (deleted tests, skip markers, removed assertions) |
 | `test_integrity_patterns` | `["pytest.mark.skip", "pytest.mark.xfail"]` | Patterns to detect in added test lines that indicate weakening |

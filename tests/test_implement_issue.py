@@ -3571,6 +3571,153 @@ def test_build_implementation_prompt_no_truncation_when_body_fits(monkeypatch, t
     assert "[Issue body truncated." not in prompt
 
 
+# --- build_implementation_prompt includes referenced spec sections ---
+
+_SPEC_DOC = (
+    "# Spec 01\n\nINTRO_MARKER overview.\n\n"
+    "## Admission\n\nADMISSION_MARKER admits requests.\n\n"
+    "## Eviction\n\nEVICTION_MARKER evicts entries.\n\n"
+    "## Scheduling\n\nSCHEDULING_MARKER runs jobs.\n"
+)
+
+
+def _setup_spec_prompt(monkeypatch, tmp_path, spec_doc=_SPEC_DOC, **cfg_overrides):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(**cfg_overrides))
+    (tmp_path / "CLAUDE.md").write_text("# Project\nTest project")
+    spec_dir = tmp_path / "docs" / "specs"
+    spec_dir.mkdir(parents=True)
+    (spec_dir / "01.md").write_text(spec_doc)
+    monkeypatch.chdir(tmp_path)
+
+    def fake_run(cmd, **kwargs):
+        return type("R", (), {"returncode": 1, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+
+def test_parse_spec_references_finds_spec_lines():
+    body = (
+        "Intro\n\nSpec: docs/specs/01.md#admission\n"
+        "- **Spec:** `docs/specs/02.md#eviction`\n"
+        "spec: docs/specs/01.md#admission\n"
+        "Not a Spec: line mid-sentence docs/x.md#y\n"
+    )
+    assert implement_issue.parse_spec_references(body) == [
+        "docs/specs/01.md#admission",
+        "docs/specs/02.md#eviction",
+    ]
+
+
+def test_parse_spec_references_none():
+    assert implement_issue.parse_spec_references("Spec: docs/specs/01.md\nno refs") == []
+
+
+def test_build_context_block_empty_without_context_paths(monkeypatch, tmp_path):
+    _setup_spec_prompt(monkeypatch, tmp_path)
+    block = implement_issue.build_context_block("Spec: docs/specs/01.md#admission", tmp_path)
+    assert block == ""
+
+
+def test_build_context_block_shares_budget_across_references(monkeypatch, tmp_path):
+    _setup_spec_prompt(
+        monkeypatch, tmp_path, context_paths=["docs/specs/*.md"], context_truncation=67
+    )
+    body = "Spec: docs/specs/01.md#admission\nSpec: docs/specs/01.md#eviction\n"
+    block = implement_issue.build_context_block(body, tmp_path)
+    # Admission (47 chars) fits whole; Eviction gets the remaining 20.
+    assert "## Admission\n\nADMISSION_MARKER admits requests.\n\n" in block
+    assert block.endswith("### docs/specs/01.md#eviction\n\n## Eviction\n\nEVICTIO\n\n")
+
+
+def test_build_implementation_prompt_includes_only_referenced_section(monkeypatch, tmp_path):
+    _setup_spec_prompt(monkeypatch, tmp_path, context_paths=["docs/specs/*.md"])
+    issue = {"number": 7, "title": "Add admission", "body": "Spec: docs/specs/01.md#admission"}
+    prompt = implement_issue.build_implementation_prompt(issue)
+
+    assert "## Referenced Spec Sections" in prompt
+    assert "## Admission\n\nADMISSION_MARKER admits requests." in prompt
+    assert "INTRO_MARKER" not in prompt
+    assert "EVICTION_MARKER" not in prompt
+    assert "SCHEDULING_MARKER" not in prompt
+
+
+def test_build_implementation_prompt_unchanged_without_context_paths(monkeypatch, tmp_path):
+    _setup_spec_prompt(monkeypatch, tmp_path)
+    body = "Do it.\n\nSpec: docs/specs/01.md#admission"
+    issue = {"number": 7, "title": "Add admission", "body": body}
+    prompt = implement_issue.build_implementation_prompt(issue)
+
+    expected = (
+        "## Task\n\n"
+        "Implement GitHub issue #7: Add admission\n\n"
+        f"## Issue Details\n\n{body}\n\n"
+        "## Project Conventions\n\n# Project\nTest project\n\n"
+        "## Implementation Checklist\n\n"
+        "1. Read the files listed in 'Files to Modify'\n"
+        "2. Implement the changes described in the issue\n"
+        "3. Add or update tests matching the nearest existing test file\n"
+        "4. Run `echo ok` — all tests must pass\n"
+        "5. If README.md needs updating (new tools, commands), update it\n"
+        "6. Stage and commit:\n"
+        "   `git add <specific files>`\n"
+        "   `git commit -m '<type>: <description> (#7)'\n"
+        "   Types: chore, docs, feat, fix, refactor\n"
+        "   Keep first line under 70 chars\n\n"
+        "## Rules\n\n"
+        "- Follow existing code patterns in this repo\n"
+        "- Do not add features beyond what the issue asks for\n"
+        "- When verification fails, fix the implementation — do not delete, skip,"
+        " or loosen tests, and do not add broad exception handlers to force green\n"
+        "- When acceptance criteria are ambiguous, take the most conservative reading,"
+        " state the assumption in the PR body, and label needs-human if criteria conflict\n"
+        "- Do not skip tests\n"
+        "- Do not run git push\n"
+    )
+    assert prompt == expected
+    assert "ADMISSION_MARKER" not in prompt
+
+
+def test_build_implementation_prompt_context_and_spec_budgets_independent(monkeypatch, tmp_path):
+    section = "## Admission\n\n" + "x" * 500
+    _setup_spec_prompt(
+        monkeypatch,
+        tmp_path,
+        spec_doc=f"# Spec\n\n{section}\n\n## Eviction\n\nEVICTION_MARKER\n",
+        context_paths=["docs/specs/*.md"],
+        context_truncation=40,
+        spec_truncation=60,
+    )
+    body = "b" * 200 + "\n\nSpec: docs/specs/01.md#admission"
+    issue = {"number": 7, "title": "Add admission", "body": body}
+    prompt = implement_issue.build_implementation_prompt(issue)
+
+    # Section cut to exactly context_truncation, despite the long issue body.
+    assert f"### docs/specs/01.md#admission\n\n{section[:40]}\n\n" in prompt
+    assert section[:41] not in prompt
+    # Issue body cut to exactly spec_truncation, regardless of the section length.
+    assert f"## Issue Details\n\n{body[:60]}\n\n[Issue body truncated." in prompt
+    assert body[:61] not in prompt
+    assert "EVICTION_MARKER" not in prompt
+
+
+def test_build_implementation_prompt_skips_missing_or_disallowed_refs(monkeypatch, tmp_path):
+    _setup_spec_prompt(monkeypatch, tmp_path, context_paths=["docs/specs/*.md"])
+    (tmp_path / "secret.md").write_text("## Admission\n\nSECRET_MARKER\n")
+    (tmp_path.parent / "outside.md").write_text("## Admission\n\nOUTSIDE_MARKER\n")
+    body = (
+        "Spec: docs/specs/01.md#missing-section\n"
+        "Spec: secret.md#admission\n"
+        "Spec: ../outside.md#admission\n"
+        "Spec: docs/specs/nope.md#admission\n"
+    )
+    issue = {"number": 7, "title": "Bad refs", "body": body}
+    prompt = implement_issue.build_implementation_prompt(issue)
+
+    assert "## Referenced Spec Sections" not in prompt
+    for marker in ("SECRET_MARKER", "OUTSIDE_MARKER", "INTRO_MARKER", "ADMISSION_MARKER"):
+        assert marker not in prompt
+
+
 # --- mutation_gate tests ---
 
 
