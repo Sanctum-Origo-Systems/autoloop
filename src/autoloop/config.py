@@ -86,11 +86,13 @@ class AutoLoopConfig:
     error_truncation: int = 2000
     spec_truncation: int = 4000
     comment_truncation: int = 4000
+    context_truncation: int = 4000
     verify_cmd: str = "uv run pytest"
     lint_command: str = ""
     test_pattern: str = "tests/*.py"
     timer_prefix: str = "autoloop"
     protected_paths: list[str] = field(default_factory=lambda: ["autoloop/"])
+    context_paths: list[str] = field(default_factory=list)
     test_gate_skip_types: list[str] = field(default_factory=lambda: ["refactor", "docs", "chore"])
     triage_labels: list[str] = field(
         default_factory=lambda: [
@@ -227,6 +229,7 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
         "error_truncation",
         "spec_truncation",
         "comment_truncation",
+        "context_truncation",
         "max_pr_review_rounds",
         "max_decomposition_depth",
         "eval_min_n",
@@ -285,6 +288,9 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
             config.jev_bands.setdefault(point, {}).update(probs)
     if "protected_paths" in data:
         config.protected_paths = list(data["protected_paths"])
+
+    if "context_paths" in data:
+        config.context_paths = list(data["context_paths"])
 
     if "test_gate_skip_types" in data:
         config.test_gate_skip_types = list(data["test_gate_skip_types"])
