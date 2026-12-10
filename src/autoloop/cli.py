@@ -402,10 +402,13 @@ def main():
 
     elif args.command == "preflight":
         from autoloop.config import load_config
-        from autoloop.preflight import run_preflight
+        from autoloop.preflight import check_ready_issue_sizes, run_preflight
 
         cfg = load_config()
         results = run_preflight(cfg, ctx)
+        size_warning = check_ready_issue_sizes(cfg)
+        if size_warning:
+            print(f"  {size_warning}")
         any_failed = False
         for name, result in results.items():
             if result["skipped"]:
