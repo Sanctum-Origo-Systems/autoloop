@@ -1,17 +1,22 @@
-"""Changed-line AST mutator: parse diff hunks and generate mutants on changed Python lines.
+"""Changed-line AST mutator: parse diff hunks, generate mutants, and run tests against them.
 
-Read-only: files and diffs are read, the working tree is never modified. Each mutant
-carries the full mutated source text so a caller can apply it wherever it likes.
+Mutant generation is read-only: files and diffs are read, the working tree is never
+modified. Each mutant carries the full mutated source text. `run_mutants` applies each
+mutant in place for its test run and restores the original bytes afterwards.
 """
 
 from __future__ import annotations
 
 import ast
 import fnmatch
+import os
 import re
 import subprocess
-from dataclasses import dataclass
+import tempfile
+from dataclasses import dataclass, field
 from pathlib import Path
+
+from autoloop.config import AutoLoopConfig
 
 MODULE_PLACEHOLDER = "<module>"
 
@@ -254,3 +259,114 @@ def generate_mutants(
     if max_mutants is not None:
         mutants = mutants[: max(max_mutants, 0)]
     return mutants, skipped
+
+
+@dataclass(frozen=True)
+class Survivor:
+    """A mutant the tests did not catch."""
+
+    file: str
+    function: str
+    mutation: str
+
+
+@dataclass(frozen=True)
+class MutationResult:
+    """Outcome of running the test command against a list of mutants.
+
+    `skipped` holds mutants left untested because of `mutation.max_mutants`; `errored`
+    holds mutants that could not be applied. Neither counts toward the kill rate.
+    """
+
+    killed: int
+    survived: int
+    kill_rate: float
+    passed: bool
+    survivors: list[Survivor] = field(default_factory=list)
+    skipped: list[Mutant] = field(default_factory=list)
+    errored: list[Mutant] = field(default_factory=list)
+
+
+def _mutant_target(repo_dir: Path, path: str) -> Path | None:
+    """Resolve a mutant's file under `repo_dir`, or None if it is missing or outside it."""
+    root = repo_dir.resolve()
+    target = (root / path).resolve()
+    if not target.is_relative_to(root) or not target.is_file():
+        return None
+    return target
+
+
+def _test_run_failed(command: str, repo_dir: Path, timeout: int) -> bool:
+    """Run `command` with a fresh bytecode cache. Return True on non-zero exit or timeout."""
+    with tempfile.TemporaryDirectory(prefix="autoloop-pycache-") as pycache:
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": pycache}
+        try:
+            result = subprocess.run(
+                command,
+                shell=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=repo_dir,
+                env=env,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            return True
+    return result.returncode != 0
+
+
+def _run_mutant(mutant: Mutant, repo_dir: Path, command: str, timeout: int) -> bool | None:
+    """Apply one mutant, run the tests, and restore the file.
+
+    Returns True if killed, False if survived, None if the mutant could not be applied.
+    """
+    target = _mutant_target(repo_dir, mutant.file)
+    if target is None:
+        return None
+    try:
+        original = target.read_bytes()
+    except OSError:
+        return None
+    try:
+        try:
+            target.write_text(mutant.source, encoding="utf-8")
+        except OSError:
+            return None
+        return _test_run_failed(command, repo_dir, timeout)
+    finally:
+        target.write_bytes(original)
+
+
+def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -> MutationResult:
+    """Run `mutation.test_cmd` (or `verify_cmd`) against each mutant and score the results.
+
+    A non-zero exit or a run longer than `mutation.timeout` seconds kills the mutant.
+    Only the first `mutation.max_mutants` mutants run; the rest are reported as skipped.
+    `passed` is False only when `mutation.threshold` > 0 and the kill rate, as a percent,
+    is below it.
+    """
+    command = config.mutation_test_cmd or config.verify_cmd
+    budget = max(config.mutation_max_mutants, 0)
+    killed = 0
+    survivors: list[Survivor] = []
+    errored: list[Mutant] = []
+    for mutant in mutants[:budget]:
+        outcome = _run_mutant(mutant, repo_dir, command, config.mutation_timeout)
+        if outcome is None:
+            errored.append(mutant)
+        elif outcome:
+            killed += 1
+        else:
+            survivors.append(Survivor(mutant.file, mutant.function, mutant.description))
+    tested = killed + len(survivors)
+    threshold = config.mutation_threshold
+    passed = threshold <= 0 or tested == 0 or killed * 100 >= threshold * tested
+    return MutationResult(
+        killed=killed,
+        survived=len(survivors),
+        kill_rate=killed / tested if tested else 1.0,
+        passed=passed,
+        survivors=survivors,
+        skipped=list(mutants[budget:]),
+        errored=errored,
+    )

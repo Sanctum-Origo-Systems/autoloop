@@ -1,21 +1,29 @@
-"""Tests for autoloop.mutation: diff hunk parsing and changed-line AST mutants."""
+"""Tests for autoloop.mutation: diff hunk parsing, changed-line AST mutants, mutant runner."""
 
 from __future__ import annotations
 
 import ast
+import os
+import py_compile
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from autoloop import mutation
+from autoloop.config import AutoLoopConfig
 from autoloop.mutation import (
     MODULE_PLACEHOLDER,
+    Mutant,
+    Survivor,
     collect_diff,
     generate_mutants,
     mutate_source,
     parse_diff_hunks,
+    run_mutants,
 )
 
 
@@ -381,3 +389,269 @@ class TestReadOnly:
         assert target.read_bytes() == before
         assert target.stat().st_mtime_ns == before_mtime
         assert sorted(p.name for p in tmp_path.rglob("*") if p.is_file()) == ["f.py"]
+
+
+# --- run_mutants ---
+
+ADD_SRC = "def add(a, b):\n    return a + b\n"
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def _python(script: str) -> str:
+    return f"{shlex.quote(sys.executable)} {script}"
+
+
+def _snapshot(repo: Path) -> tuple[dict[str, bytes], str]:
+    files = {
+        str(p.relative_to(repo)): p.read_bytes()
+        for p in sorted(repo.rglob("*"))
+        if p.is_file() and ".git" not in p.relative_to(repo).parts
+    }
+    return files, _git(repo, "status", "--porcelain")
+
+
+def _ok(*args, **kwargs) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args, 0)
+
+
+@pytest.fixture()
+def repo(tmp_path, monkeypatch):
+    """A git repo holding calc.py with an `add` function."""
+    for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        monkeypatch.setenv(var, "Test Bot")
+    for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.setenv(var, "bot@example.com")
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    _write(root, ".gitignore", "__pycache__/\n")
+    _write(root, "calc.py", ADD_SRC)
+    return root
+
+
+def _commit(repo: Path) -> None:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "fixture")
+
+
+def _add_mutants() -> list[Mutant]:
+    return mutate_source("calc.py", ADD_SRC, [(2, 2)])
+
+
+def _fake_mutants(count: int) -> list[Mutant]:
+    return [Mutant("calc.py", "add", 2, f"mutation {i}", ADD_SRC) for i in range(count)]
+
+
+class TestRunMutantsSurvivor:
+    def test_unasserted_call_survives(self, repo):
+        _write(repo, "check.py", "import calc\ncalc.add(1, 2)\n")
+        _commit(repo)
+        mutants = _add_mutants()
+        assert [m.description for m in mutants] == ["return value -> None"]
+        cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"))
+        result = run_mutants(mutants, repo, cfg)
+        assert result.killed == 0
+        assert result.survived == 1
+        assert result.kill_rate == 0.0
+        assert result.survivors == [Survivor("calc.py", "add", "return value -> None")]
+        assert result.passed is True
+
+
+class TestRunMutantsKilled:
+    def test_asserting_check_kills(self, repo):
+        _write(repo, "check.py", "import calc\nassert calc.add(1, 2) == 3\n")
+        _commit(repo)
+        cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"))
+        result = run_mutants(_add_mutants(), repo, cfg)
+        assert result.killed == 1
+        assert result.survived == 0
+        assert result.kill_rate == 1.0
+        assert result.survivors == []
+        assert result.passed is True
+
+
+class TestStaleBytecode:
+    SRC = "def is_positive(x):\n    return x > 0\n"
+    MUTATED = "def is_positive(x):\n    return x <= 0\n"
+
+    def test_mutant_judged_on_source_not_stale_pyc(self, repo):
+        _write(repo, "calc.py", self.SRC)
+        _write(repo, "check.py", "import calc\nassert calc.is_positive(1)\n")
+        _commit(repo)
+        # An unchecked-hash .pyc is loaded without consulting the source, so it stays
+        # "fresh" however the source is rewritten.
+        py_compile.compile(
+            str(repo / "calc.py"),
+            cfile=str(repo / "__pycache__" / f"calc.{sys.implementation.cache_tag}.pyc"),
+            invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH,
+        )
+
+        # Control: without a fresh cache prefix the stale .pyc hides the mutation.
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPYCACHEPREFIX"}
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        (repo / "calc.py").write_text(self.MUTATED)
+        control = subprocess.run([sys.executable, "check.py"], cwd=repo, env=env)
+        (repo / "calc.py").write_text(self.SRC)
+        assert control.returncode == 0
+
+        mutants = [
+            Mutant("calc.py", "is_positive", 2, "comparison `>` -> `<=`", self.MUTATED),
+            Mutant("calc.py", "is_positive", 2, "comparison `>` -> `<=` (copy)", self.MUTATED),
+        ]
+        envs: list[dict[str, str]] = []
+        real_run = subprocess.run
+
+        def recording_run(*args, **kwargs):
+            envs.append(kwargs["env"])
+            return real_run(*args, **kwargs)
+
+        cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"))
+        with patch("autoloop.mutation.subprocess.run", side_effect=recording_run):
+            result = run_mutants(mutants, repo, cfg)
+
+        assert result.killed == 2
+        assert result.survivors == []
+        assert len(envs) == 2
+        assert all(e["PYTHONDONTWRITEBYTECODE"] == "1" for e in envs)
+        prefixes = [e["PYTHONPYCACHEPREFIX"] for e in envs]
+        assert len(set(prefixes)) == 2
+        assert not any(Path(p).is_relative_to(repo) for p in prefixes)
+        assert not any(Path(p).exists() for p in prefixes)
+
+
+class TestCommandChoice:
+    def test_test_cmd_overrides_verify_cmd(self, repo):
+        cfg = AutoLoopConfig(verify_cmd="verify-all", mutation_test_cmd="mutant-tests")
+        with patch("autoloop.mutation.subprocess.run", side_effect=_ok) as run:
+            run_mutants(_fake_mutants(1), repo, cfg)
+        assert run.call_args.args[0] == "mutant-tests"
+        assert run.call_args.kwargs["cwd"] == repo
+
+    def test_verify_cmd_used_when_test_cmd_empty(self, repo):
+        cfg = AutoLoopConfig(verify_cmd="verify-all", mutation_test_cmd="")
+        with patch("autoloop.mutation.subprocess.run", side_effect=_ok) as run:
+            run_mutants(_fake_mutants(1), repo, cfg)
+        assert run.call_args.args[0] == "verify-all"
+
+    def test_timeout_passed_to_subprocess(self, repo):
+        with patch("autoloop.mutation.subprocess.run", side_effect=_ok) as run:
+            run_mutants(_fake_mutants(1), repo, AutoLoopConfig(mutation_timeout=7))
+        assert run.call_args.kwargs["timeout"] == 7
+
+
+class TestMaxMutantsBudget:
+    def test_extra_mutants_skipped_not_survivors(self, repo):
+        mutants = _fake_mutants(5)
+        with patch("autoloop.mutation.subprocess.run", side_effect=_ok) as run:
+            result = run_mutants(mutants, repo, AutoLoopConfig(mutation_max_mutants=2))
+        assert run.call_count == 2
+        assert result.survived == 2
+        assert [s.mutation for s in result.survivors] == ["mutation 0", "mutation 1"]
+        assert result.skipped == mutants[2:]
+        assert result.errored == []
+
+
+class TestTimeout:
+    def test_timeout_counts_as_killed_and_next_mutant_runs(self, repo):
+        _write(repo, "mod.py", "VALUE = 1\n")
+        _write(repo, "check.py", "import mod\n")
+        _commit(repo)
+        before = _snapshot(repo)
+        mutants = [
+            Mutant("mod.py", MODULE_PLACEHOLDER, 1, "hang", "import time\ntime.sleep(30)\n"),
+            Mutant("mod.py", MODULE_PLACEHOLDER, 1, "constant 1 -> 2", "VALUE = 2\n"),
+        ]
+        cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"), mutation_timeout=1)
+        result = run_mutants(mutants, repo, cfg)
+        assert result.killed == 1
+        assert result.survivors == [Survivor("mod.py", MODULE_PLACEHOLDER, "constant 1 -> 2")]
+        assert _snapshot(repo) == before
+
+
+class TestKillRate:
+    @pytest.mark.parametrize(("threshold", "passed"), [(80, False), (50, True), (0, True)])
+    def test_threshold(self, repo, threshold, passed):
+        codes = iter([1, 0])
+
+        def run(*args, **kwargs):
+            return subprocess.CompletedProcess(args, next(codes))
+
+        cfg = AutoLoopConfig(mutation_threshold=threshold)
+        with patch("autoloop.mutation.subprocess.run", side_effect=run):
+            result = run_mutants(_fake_mutants(2), repo, cfg)
+        assert result.killed == 1
+        assert result.survived == 1
+        assert result.kill_rate == 0.5
+        assert result.passed is passed
+
+    def test_no_mutants(self, repo):
+        with patch("autoloop.mutation.subprocess.run") as run:
+            result = run_mutants([], repo, AutoLoopConfig(mutation_threshold=80))
+        run.assert_not_called()
+        assert result.kill_rate == 1.0
+        assert result.passed is True
+        assert (result.killed, result.survived, result.survivors) == (0, 0, [])
+
+
+class TestWorktreeRestored:
+    def test_unchanged_after_run(self, repo):
+        _write(repo, "check.py", "import calc\nassert calc.add(1, 2) == 3\n")
+        _commit(repo)
+        before = _snapshot(repo)
+        run_mutants(_add_mutants(), repo, AutoLoopConfig(mutation_test_cmd=_python("check.py")))
+        assert _snapshot(repo) == before
+
+    def test_unchanged_when_test_run_raises(self, repo):
+        _commit(repo)
+        before = _snapshot(repo)
+        with patch("autoloop.mutation.subprocess.run", side_effect=RuntimeError("boom")):
+            with pytest.raises(RuntimeError, match="boom"):
+                run_mutants(_add_mutants(), repo, AutoLoopConfig())
+        assert _snapshot(repo) == before
+
+    def test_unchanged_when_test_run_times_out(self, repo):
+        _commit(repo)
+        before = _snapshot(repo)
+        timeout = subprocess.TimeoutExpired("tests", 1)
+        with patch("autoloop.mutation.subprocess.run", side_effect=timeout):
+            result = run_mutants(_add_mutants(), repo, AutoLoopConfig())
+        assert result.killed == 1
+        assert _snapshot(repo) == before
+
+    def test_mutated_source_visible_during_run(self, repo):
+        _commit(repo)
+        seen: list[str] = []
+
+        def run(*args, **kwargs):
+            seen.append((repo / "calc.py").read_text())
+            return subprocess.CompletedProcess(args, 0)
+
+        mutants = _add_mutants()
+        with patch("autoloop.mutation.subprocess.run", side_effect=run):
+            run_mutants(mutants, repo, AutoLoopConfig())
+        assert seen == [mutants[0].source]
+        assert (repo / "calc.py").read_text() == ADD_SRC
+
+
+class TestUnappliableMutant:
+    def test_missing_or_outside_file_errored_not_killed(self, repo):
+        _commit(repo)
+        before = _snapshot(repo)
+        (repo.parent / "outside.py").write_text("x = 0\n")
+        missing = Mutant("missing.py", "f", 1, "return value -> None", "x = 1\n")
+        outside = Mutant("../outside.py", "f", 1, "return value -> None", "x = 1\n")
+        good = _fake_mutants(1)[0]
+        with patch("autoloop.mutation.subprocess.run", side_effect=_ok) as run:
+            result = run_mutants([missing, outside, good], repo, AutoLoopConfig())
+        assert run.call_count == 1
+        assert result.errored == [missing, outside]
+        assert result.killed == 0
+        assert result.survived == 1
+        assert not (repo / "missing.py").exists()
+        assert (repo.parent / "outside.py").read_text() == "x = 0\n"
+        assert _snapshot(repo) == before
