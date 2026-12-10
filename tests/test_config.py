@@ -465,6 +465,44 @@ def test_readme_documents_mutation_keys():
         assert f"`mutation.{key}`" in readme, key
 
 
+# --- context_paths / context_truncation config fields ---
+
+
+def test_context_fields_default_without_toml_keys(tmp_path, monkeypatch):
+    for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
+        monkeypatch.delenv(var, raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('repo = "acme-corp/widget"\n')
+    config = load_config(toml_path)
+    assert config.context_paths == []
+    assert config.context_truncation == 4000
+    assert config.context_truncation == AutoLoopConfig().context_truncation
+
+
+def test_context_fields_from_toml(tmp_path, monkeypatch):
+    for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
+        monkeypatch.delenv(var, raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(
+        'context_paths = ["docs/specs/*.md", "docs/adr/"]\ncontext_truncation = 1500\n'
+    )
+    config = load_config(toml_path)
+    assert config.context_paths == ["docs/specs/*.md", "docs/adr/"]
+    assert config.context_truncation == 1500
+
+
+def test_context_paths_default_not_shared():
+    a = AutoLoopConfig()
+    a.context_paths.append("docs/**")
+    assert AutoLoopConfig().context_paths == []
+
+
+def test_readme_documents_context_keys():
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    assert "| `context_paths` | `[]`" in readme
+    assert "| `context_truncation` | `4000`" in readme
+
+
 def test_protected_paths_default():
     config = AutoLoopConfig()
     assert config.protected_paths == ["autoloop/"]
