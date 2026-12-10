@@ -19,6 +19,7 @@ from pathlib import Path
 
 from autoloop.claude_runner import ClaudeResult, run_claude
 from autoloop.config import AutoLoopConfig, RepoContext, load_config
+from autoloop.context import resolve_section
 from autoloop.prune import delete_branch, format_report, prune, remove_worktree
 from autoloop.review_queue import parse_dependency_numbers, refresh_review_queue
 
@@ -120,6 +121,38 @@ def parse_and_strip_metric_targets(body: str) -> tuple[str, list[str]]:
         else:
             cleaned_lines.append(line)
     return "".join(cleaned_lines), targets
+
+
+_SPEC_REF_RE = re.compile(r"^\s*(?:[-*]\s+)?\**Spec:\**\s*`?([^`\s]+#[^`\n]+?)`?\s*$", re.M | re.I)
+
+
+def parse_spec_references(body: str) -> list[str]:
+    """Return unique `path#section` references from `Spec:` lines in an issue body, in order."""
+    return list(dict.fromkeys(m.group(1).strip() for m in _SPEC_REF_RE.finditer(body)))
+
+
+def build_context_block(body: str, repo_dir: Path) -> str:
+    """Build a prompt block with the spec sections referenced in *body*.
+
+    Returns "" when cfg.context_paths is empty or nothing resolves. The block's section text
+    is capped at cfg.context_truncation characters, independently of cfg.spec_truncation.
+    """
+    if not cfg.context_paths:
+        return ""
+    remaining = cfg.context_truncation
+    sections = []
+    for ref in parse_spec_references(body):
+        if remaining <= 0:
+            break
+        resolved = resolve_section(ref, cfg.context_paths, remaining, repo_dir)
+        if resolved.warning:
+            logging.warning(resolved.warning)
+        if resolved.text:
+            sections.append(f"### {ref}\n\n{resolved.text}")
+            remaining -= len(resolved.text)
+    if not sections:
+        return ""
+    return "## Referenced Spec Sections\n\n" + "\n\n".join(sections) + "\n\n"
 
 
 def extract_linked_issue_number(title: str, body: str) -> int | None:
@@ -632,6 +665,7 @@ def build_implementation_prompt(issue: dict, repo_dir: Path | None = None) -> st
 
     issue_url = f"https://github.com/{cfg.repo}/issues/{issue['number']}"
     full_context = truncate_spec(full_context, cfg.spec_truncation, issue_url)
+    context_block = build_context_block(issue["body"] or "", base)
 
     issue_type = detect_issue_type(issue.get("body", "") or "", issue.get("title", ""))
     skip_types = cfg.test_gate_skip_types if cfg.test_gate_skip_types else []
@@ -640,6 +674,7 @@ def build_implementation_prompt(issue: dict, repo_dir: Path | None = None) -> st
         f"## Task\n\n"
         f"Implement GitHub issue #{issue['number']}: {issue['title']}\n\n"
         f"## Issue Details\n\n{full_context}\n\n"
+        f"{context_block}"
         f"## Project Conventions\n\n{claude_md}\n\n"
         f"## Implementation Checklist\n\n"
         f"1. Read the files listed in 'Files to Modify'\n"
