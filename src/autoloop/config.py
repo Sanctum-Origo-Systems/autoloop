@@ -131,6 +131,11 @@ class AutoLoopConfig:
         default_factory=lambda: ["pytest.mark.skip", "pytest.mark.xfail"]
     )
     implement_isolation: str = "off"
+    mutation_mode: str = ""
+    mutation_test_cmd: str = ""
+    mutation_max_mutants: int = 20
+    mutation_timeout: int = 120
+    mutation_threshold: int = 0
     project_dir: str = ""
 
     def jev_band(self, point: str, prob: str) -> tuple[float, float]:
@@ -296,6 +301,23 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
         if isolation not in ("off", "worktree"):
             raise ValueError(f"implement.isolation must be 'off' or 'worktree', got '{isolation}'")
         config.implement_isolation = isolation
+
+    mutation = data.get("mutation", {})
+    if "mode" in mutation:
+        mutation_mode = str(mutation["mode"])
+        if mutation_mode not in ("", "changed-lines"):
+            raise ValueError(
+                f"mutation.mode must be empty or 'changed-lines', got '{mutation_mode}'"
+            )
+        config.mutation_mode = mutation_mode
+    if "test_cmd" in mutation:
+        config.mutation_test_cmd = str(mutation["test_cmd"])
+    if "max_mutants" in mutation:
+        config.mutation_max_mutants = int(mutation["max_mutants"])
+    if "timeout" in mutation:
+        config.mutation_timeout = int(mutation["timeout"])
+    if "threshold" in mutation:
+        config.mutation_threshold = int(mutation["threshold"])
 
     eval_section = data.get("eval", {})
     if "fixup_window_days" in eval_section:
