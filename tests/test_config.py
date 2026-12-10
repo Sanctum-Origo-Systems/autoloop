@@ -381,6 +381,90 @@ def test_implement_isolation_invalid_raises(tmp_path, monkeypatch):
         load_config(toml_path)
 
 
+# --- mutation.* config fields ---
+
+MUTATION_FIELDS = (
+    "mutation_mode",
+    "mutation_test_cmd",
+    "mutation_max_mutants",
+    "mutation_timeout",
+    "mutation_threshold",
+)
+
+
+def test_mutation_defaults_without_mutation_table(tmp_path, monkeypatch):
+    for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
+        monkeypatch.delenv(var, raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('repo = "acme-corp/widget"\n')
+    config = load_config(toml_path)
+    assert config.mutation_mode == ""
+    assert config.mutation_test_cmd == ""
+    assert config.mutation_threshold == 0
+    assert config.mutation_max_mutants == 20
+    assert config.mutation_timeout == 120
+
+
+def test_mutation_all_keys_from_toml(tmp_path, monkeypatch):
+    for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
+        monkeypatch.delenv(var, raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(
+        "[mutation]\n"
+        'mode = "changed-lines"\n'
+        'test_cmd = "pytest -x"\n'
+        "max_mutants = 5\n"
+        "timeout = 30\n"
+        "threshold = 60\n"
+    )
+    config = load_config(toml_path)
+    assert config.mutation_mode == "changed-lines"
+    assert config.mutation_test_cmd == "pytest -x"
+    assert config.mutation_max_mutants == 5
+    assert config.mutation_timeout == 30
+    assert config.mutation_threshold == 60
+
+
+def test_mutation_partial_table_keeps_other_defaults(tmp_path, monkeypatch):
+    for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
+        monkeypatch.delenv(var, raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('[mutation]\nmode = "changed-lines"\n')
+    config = load_config(toml_path)
+    defaults = AutoLoopConfig()
+    assert config.mutation_mode == "changed-lines"
+    assert config.mutation_test_cmd == defaults.mutation_test_cmd
+    assert config.mutation_max_mutants == defaults.mutation_max_mutants
+    assert config.mutation_timeout == defaults.mutation_timeout
+    assert config.mutation_threshold == defaults.mutation_threshold
+
+
+def test_mutation_dataclass_defaults_match_loader(tmp_path, monkeypatch):
+    for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
+        monkeypatch.delenv(var, raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('repo = "acme-corp/widget"\n')
+    loaded = load_config(toml_path)
+    direct = AutoLoopConfig()
+    for name in MUTATION_FIELDS:
+        assert getattr(direct, name) == getattr(loaded, name), name
+
+
+def test_mutation_invalid_mode_raises(tmp_path, monkeypatch):
+    for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
+        monkeypatch.delenv(var, raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('[mutation]\nmode = "all-lines"\n')
+    with pytest.raises(ValueError, match="must be empty or 'changed-lines'"):
+        load_config(toml_path)
+
+
+def test_readme_documents_mutation_keys():
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    for key in ("mode", "test_cmd", "max_mutants", "timeout", "threshold"):
+        assert f"`mutation.{key}`" in readme, key
+
+
 def test_protected_paths_default():
     config = AutoLoopConfig()
     assert config.protected_paths == ["autoloop/"]

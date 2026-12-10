@@ -570,6 +570,11 @@ Example workflow from your phone:
 | `eval.fixup_ignore` | `[]` | Glob patterns for shared files (e.g. `["docs/**", "*.lock"]`) that never count as fixups, in addition to the built-in ignore list |
 | `max_pr_review_rounds` | `3` | Max rounds of automated PR review+fix when `--auto-fix` is used |
 | `implement.isolation` | `"off"` | `"off"` — run in project directory (default). `"worktree"` — run in a persistent git worktree. See [Worktree Isolation](#worktree-isolation) |
+| `mutation.mode` | `""` | Empty (default) disables the changed-lines mutation stage. `"changed-lines"` (the only non-empty mode) mutates lines changed by the PR |
+| `mutation.test_cmd` | `""` | Test command run against each mutant. Empty falls back to `verify_cmd` |
+| `mutation.max_mutants` | `20` | Maximum number of mutants generated per run |
+| `mutation.timeout` | `120` | Timeout (seconds) for each mutant's test run |
+| `mutation.threshold` | `0` | Minimum mutation score (percent of mutants killed) required to pass. `0` is report-only: the score is reported but never fails the run |
 | `triage_labels` | `["ready", "rejected", ...]` | Labels that indicate an issue has been triaged |
 
 All fields can be overridden by environment variables (e.g. `AUTOLOOP_IMPL_MODEL`, `AUTOLOOP_TIMEOUT`).
