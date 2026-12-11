@@ -71,15 +71,15 @@ class Mutant:
 
 
 def collect_diff(branch: str, repo_dir: Path | None = None) -> str:
-    """Return the unified diff of `main..branch`. Raises RuntimeError if git fails."""
+    """Return the unified diff of `origin/main...branch`. Raises RuntimeError if git fails."""
     result = subprocess.run(
-        ["git", "diff", f"main..{branch}"],
+        ["git", "diff", f"origin/main...{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
     )
     if result.returncode != 0:
-        raise RuntimeError(f"git diff main..{branch} failed: {result.stderr.strip()}")
+        raise RuntimeError(f"git diff origin/main...{branch} failed: {result.stderr.strip()}")
     return result.stdout
 
 
