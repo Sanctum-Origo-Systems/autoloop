@@ -5105,11 +5105,43 @@ def _build_prompt(issue: dict, cfg, repo_dir: Path) -> str:
     return build_evaluation_prompt(issue, cfg, repo_dir, "src/app.py\n", "# CLAUDE.md", "")
 
 
-def test_extract_spec_references_reads_spec_lines():
-    from autoloop.triage_issues import extract_spec_references
+def test_resolve_spec_sections_parses_like_implement(tmp_path, caplog):
+    import logging
 
-    body = "Spec: docs/a.md#one\n- Spec: `docs/b.md#two`\nSpec: docs/a.md#one\nno Spec here"
-    assert extract_spec_references(body) == ["docs/a.md#one", "docs/b.md#two"]
+    from autoloop.triage_issues import resolve_spec_sections
+
+    repo = _spec_repo(tmp_path)
+    cfg = _cfg(context_paths=["docs/*.md"])
+    body = (
+        "**Spec:** docs/design.md#storage-layer\n"
+        "Spec: docs/design.md#retry-policy\n"
+        "Spec: docs/design.md\n"
+    )
+    issue = {"number": 7, "title": "T", "body": body}
+
+    with caplog.at_level(logging.WARNING):
+        sections = resolve_spec_sections(issue, cfg, repo)
+
+    assert len(sections) == 2
+    assert "Rows are written to the ledger table." in sections[0]
+    assert "Retries back off exponentially." in sections[1]
+    # A Spec: line without #section is not a reference, as in implement.
+    assert caplog.text == ""
+
+
+def test_resolve_spec_sections_shares_budget_across_references(tmp_path):
+    from autoloop.triage_issues import resolve_spec_sections
+
+    repo = _spec_repo(tmp_path)
+    cfg = _cfg(context_paths=["docs/*.md"], context_truncation=30)
+    body = "Spec: docs/design.md#retry-policy\nSpec: docs/design.md#storage-layer"
+    issue = {"number": 7, "title": "T", "body": body}
+
+    sections = resolve_spec_sections(issue, cfg, repo)
+
+    # The first section uses the whole budget, so the second is not added.
+    assert len(sections) == 1
+    assert len(sections[0].split(" ---\n", 1)[1]) <= 30
 
 
 def test_build_evaluation_prompt_includes_only_referenced_section(tmp_path):

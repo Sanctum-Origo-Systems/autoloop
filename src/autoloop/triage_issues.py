@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 from autoloop.claude_runner import ClaudeResult, run_claude
 from autoloop.config import REVIEW_QUEUE_LABEL
 from autoloop.create_issue import build_issue_body
-from autoloop.implement_issue import detect_issue_type
+from autoloop.implement_issue import detect_issue_type, parse_spec_references
 from autoloop.review_queue import _DEPENDS_ON_RE, parse_dependency_numbers
 
 
@@ -282,32 +282,23 @@ def _filter_open_issues(numbers: list[int], cfg: AutoLoopConfig) -> list[int]:
     return open_numbers
 
 
-_SPEC_REF_RE = re.compile(r"^\s*(?:[-*]\s+)?Spec:\s*(.+?)\s*$", re.MULTILINE)
-
-
-def extract_spec_references(body: str) -> list[str]:
-    """Return `path#section` references from ``Spec:`` lines in order, without duplicates."""
-    refs: list[str] = []
-    for match in _SPEC_REF_RE.finditer(body):
-        ref = match.group(1).strip("`").strip()
-        if ref and ref not in refs:
-            refs.append(ref)
-    return refs
-
-
 def resolve_spec_sections(issue: dict, cfg: AutoLoopConfig, repo_dir: Path) -> list[str]:
     """Resolve the issue body's ``Spec:`` references to section texts.
 
     Returns nothing when ``context_paths`` is unset. A reference that cannot resolve is
-    logged as a warning naming the reference and skipped.
+    logged as a warning naming the reference and skipped. References are parsed and
+    budgeted as in implement: ``context_truncation`` is shared across all of them.
     """
     if not cfg.context_paths:
         return []
     from autoloop.context import resolve_section
 
+    remaining = cfg.context_truncation
     sections: list[str] = []
-    for ref in extract_spec_references(issue.get("body") or ""):
-        resolved = resolve_section(ref, cfg.context_paths, cfg.context_truncation, repo_dir)
+    for ref in parse_spec_references(issue.get("body") or ""):
+        if remaining <= 0:
+            break
+        resolved = resolve_section(ref, cfg.context_paths, remaining, repo_dir)
         if resolved.warning:
             logging.warning(
                 "Issue #%s: unresolved spec reference '%s': %s",
@@ -317,6 +308,7 @@ def resolve_spec_sections(issue: dict, cfg: AutoLoopConfig, repo_dir: Path) -> l
             )
         elif resolved.text:
             sections.append(f"--- {ref} ---\n{resolved.text}")
+            remaining -= len(resolved.text)
     return sections
 
 
