@@ -148,11 +148,11 @@ class TestParseDiffHunks:
 
 
 class TestCollectDiff:
-    def test_runs_git_diff_main_branch(self, tmp_path):
+    def test_runs_git_diff_against_origin_main_merge_base(self, tmp_path):
         fake = subprocess.CompletedProcess([], 0, stdout="diff text", stderr="")
         with patch.object(mutation.subprocess, "run", return_value=fake) as run:
             assert collect_diff("feature", tmp_path) == "diff text"
-        assert run.call_args.args[0] == ["git", "diff", "main..feature"]
+        assert run.call_args.args[0] == ["git", "diff", "origin/main...feature"]
         assert run.call_args.kwargs["cwd"] == tmp_path
 
     def test_raises_on_git_failure(self):
@@ -160,6 +160,24 @@ class TestCollectDiff:
         with patch.object(mutation.subprocess, "run", return_value=fake):
             with pytest.raises(RuntimeError, match="bad revision"):
                 collect_diff("missing")
+
+    def test_ignores_commits_missing_from_stale_local_main(self, repo):
+        """Regression (#585): commits on origin/main that local main lacks stay out of the diff."""
+        _commit(repo)
+        _git(repo, "checkout", "-q", "-b", "upstream")
+        _write(repo, "autoloop/x.py", "X = 1\n")
+        _write(repo, "tests/test_other.py", "def test_other():\n    assert True\n")
+        _commit(repo)
+        _git(repo, "update-ref", "refs/remotes/origin/main", "upstream")
+        _git(repo, "checkout", "-q", "-B", "feature", "origin/main")
+        _write(repo, "calc.py", ADD_SRC.replace("a + b", "b + a"))
+        _commit(repo)
+
+        diff = collect_diff("feature", repo)
+
+        assert list(parse_diff_hunks(diff)) == ["calc.py"]
+        assert "autoloop/x.py" not in diff
+        assert "tests/test_other.py" not in diff
 
 
 PARTIAL_SOURCE = """\

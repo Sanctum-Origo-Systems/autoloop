@@ -610,7 +610,10 @@ class TestReviewPrUsesGhPrDiff:
         git_diff_calls = [
             c
             for c in all_calls
-            if isinstance(c, list) and c[:2] == ["git", "diff"] and "main.." in str(c)
+            if isinstance(c, list)
+            and c[:2] == ["git", "diff"]
+            and "--name-only" not in c
+            and "main.." in str(c)
         ]
         assert len(git_diff_calls) == 0
 

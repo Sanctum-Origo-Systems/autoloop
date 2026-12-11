@@ -871,9 +871,9 @@ def implement(
 
 
 def is_branch_empty(branch: str, repo_dir: Path | None = None) -> bool:
-    """Return True if the branch has zero commits ahead of main."""
+    """Return True if the branch has zero commits ahead of origin/main."""
     result = subprocess.run(
-        ["git", "rev-list", "--count", f"main..{branch}"],
+        ["git", "rev-list", "--count", f"origin/main..{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -979,7 +979,7 @@ def mutation_gate(
         return
 
     diff_result = subprocess.run(
-        ["git", "diff", "--name-status", f"main..{branch}"],
+        ["git", "diff", "--name-status", f"origin/main...{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -1005,8 +1005,15 @@ def mutation_gate(
 
     try:
         if modified:
+            merge_base = subprocess.run(
+                ["git", "merge-base", "origin/main", branch],
+                capture_output=True,
+                text=True,
+                cwd=repo_dir,
+                check=True,
+            ).stdout.strip()
             subprocess.run(
-                ["git", "checkout", "main", "--"] + modified,
+                ["git", "checkout", merge_base, "--"] + modified,
                 cwd=repo_dir,
                 check=True,
             )
@@ -1074,7 +1081,7 @@ def check_test_integrity(branch: str, repo_dir: Path | None = None) -> list[str]
         return []
 
     diff_files = subprocess.run(
-        ["git", "diff", "--name-only", f"main..{branch}"],
+        ["git", "diff", "--name-only", f"origin/main...{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -1088,7 +1095,7 @@ def check_test_integrity(branch: str, repo_dir: Path | None = None) -> list[str]
         return []
 
     diff = subprocess.run(
-        ["git", "diff", f"main..{branch}", "--"] + test_files,
+        ["git", "diff", f"origin/main...{branch}", "--"] + test_files,
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -1097,11 +1104,11 @@ def check_test_integrity(branch: str, repo_dir: Path | None = None) -> list[str]
 
 
 def find_protected_changes(branch: str, repo_dir: Path | None = None) -> list[str]:
-    """Return the files changed on *branch* (vs main) that fall under ``cfg.protected_paths``."""
+    """Return the files changed on *branch* (vs origin/main) that fall under ``cfg.protected_paths``."""
     from autoloop.config import touches_protected_path
 
     diff = subprocess.run(
-        ["git", "diff", "--name-only", f"main..{branch}"],
+        ["git", "diff", "--name-only", f"origin/main...{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -1126,7 +1133,7 @@ def verify_implementation(
     """Verify the agent actually produced valid work."""
     cwd = repo_dir or Path()
     ahead = subprocess.run(
-        ["git", "rev-list", "--count", f"main..{branch}"],
+        ["git", "rev-list", "--count", f"origin/main..{branch}"],
         capture_output=True,
         text=True,
         cwd=cwd,
@@ -1151,7 +1158,7 @@ def verify_implementation(
     else:
         lint_rc = 0
     diff = subprocess.run(
-        ["git", "diff", "--name-only", "main"],
+        ["git", "diff", "--name-only", f"origin/main...{branch}"],
         capture_output=True,
         text=True,
         cwd=cwd,
@@ -1269,14 +1276,14 @@ def review_implementation(
             cwd=repo_dir,
         )
         diff = subprocess.run(
-            ["git", "diff", f"main..{branch}"],
+            ["git", "diff", f"origin/main...{branch}"],
             capture_output=True,
             text=True,
             cwd=repo_dir,
         ).stdout
 
         name_only = subprocess.run(
-            ["git", "diff", "--name-only", f"main..{branch}"],
+            ["git", "diff", "--name-only", f"origin/main...{branch}"],
             capture_output=True,
             text=True,
             cwd=repo_dir,
@@ -1760,7 +1767,7 @@ def try_auto_merge(
     from autoloop.config import touches_protected_path
 
     diff = subprocess.run(
-        ["git", "diff", "--name-only", f"main..{branch}"],
+        ["git", "diff", "--name-only", f"origin/main...{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,

@@ -2240,7 +2240,7 @@ def test_review_implementation_falls_back_to_git_diff_without_pr_number(monkeypa
     git_diff_calls = [
         c
         for c in captured_calls
-        if isinstance(c, list) and c[:2] == ["git", "diff"] and "main..branch" in str(c)
+        if isinstance(c, list) and c[:2] == ["git", "diff"] and "origin/main...branch" in c
     ]
     assert len(git_diff_calls) >= 1
 
@@ -3722,6 +3722,8 @@ def test_build_implementation_prompt_skips_missing_or_disallowed_refs(monkeypatc
 
 # --- mutation_gate tests ---
 
+MERGE_BASE = "abc1234"
+
 
 def test_mutation_gate_rejects_dead_green_test(monkeypatch):
     """Gate raises when tests still pass after reverting source files."""
@@ -3734,7 +3736,9 @@ def test_mutation_gate_rejects_dead_green_test(monkeypatch):
             return type(
                 "R", (), {"returncode": 0, "stdout": "M\tsrc/app.py\nA\ttests/test_app.py\n"}
             )()
-        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", "main"]:
+        if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
+            return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
+        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
             return type("R", (), {"returncode": 0})()
         if isinstance(cmd_or_str, str):
             return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
@@ -3759,7 +3763,9 @@ def test_mutation_gate_accepts_exercising_test(monkeypatch):
             return type(
                 "R", (), {"returncode": 0, "stdout": "M\tsrc/app.py\nA\ttests/test_app.py\n"}
             )()
-        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", "main"]:
+        if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
+            return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
+        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
             return type("R", (), {"returncode": 0})()
         if isinstance(cmd_or_str, str):
             return type("R", (), {"returncode": 1, "stdout": "FAILED", "stderr": ""})()
@@ -3781,9 +3787,15 @@ def test_mutation_gate_restores_tree_on_success(monkeypatch):
             return type(
                 "R", (), {"returncode": 0, "stdout": "M\tsrc/app.py\nA\ttests/test_app.py\n"}
             )()
-        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", "main"]:
+        if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
+            return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
+        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
             return type("R", (), {"returncode": 0})()
-        if isinstance(cmd_or_str, list) and "checkout" in cmd_or_str and "main" not in cmd_or_str:
+        if (
+            isinstance(cmd_or_str, list)
+            and "checkout" in cmd_or_str
+            and MERGE_BASE not in cmd_or_str
+        ):
             restore_calls.append(cmd_or_str)
             return type("R", (), {"returncode": 0})()
         if isinstance(cmd_or_str, str):
@@ -3809,9 +3821,15 @@ def test_mutation_gate_restores_tree_on_failure(monkeypatch):
             return type(
                 "R", (), {"returncode": 0, "stdout": "M\tsrc/app.py\nA\ttests/test_app.py\n"}
             )()
-        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", "main"]:
+        if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
+            return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
+        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
             return type("R", (), {"returncode": 0})()
-        if isinstance(cmd_or_str, list) and "checkout" in cmd_or_str and "main" not in cmd_or_str:
+        if (
+            isinstance(cmd_or_str, list)
+            and "checkout" in cmd_or_str
+            and MERGE_BASE not in cmd_or_str
+        ):
             restore_calls.append(cmd_or_str)
             return type("R", (), {"returncode": 0})()
         if isinstance(cmd_or_str, str):
@@ -3841,9 +3859,15 @@ def test_mutation_gate_restores_tree_on_exception(monkeypatch):
             return type(
                 "R", (), {"returncode": 0, "stdout": "M\tsrc/app.py\nA\ttests/test_app.py\n"}
             )()
-        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", "main"]:
+        if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
+            return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
+        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
             return type("R", (), {"returncode": 0})()
-        if isinstance(cmd_or_str, list) and "checkout" in cmd_or_str and "main" not in cmd_or_str:
+        if (
+            isinstance(cmd_or_str, list)
+            and "checkout" in cmd_or_str
+            and MERGE_BASE not in cmd_or_str
+        ):
             restore_calls.append(cmd_or_str)
             return type("R", (), {"returncode": 0})()
         if isinstance(cmd_or_str, str):
@@ -3906,10 +3930,16 @@ def test_mutation_gate_new_source_file_passes(monkeypatch, tmp_path):
                     "stdout": "A\tsrc/eval.py\nA\ttests/test_eval.py\n",
                 },
             )()
-        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", "main"]:
+        if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
+            return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
+        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
             checkout_main_calls.append(cmd_or_str)
             return type("R", (), {"returncode": 0})()
-        if isinstance(cmd_or_str, list) and "checkout" in cmd_or_str and "main" not in cmd_or_str:
+        if (
+            isinstance(cmd_or_str, list)
+            and "checkout" in cmd_or_str
+            and MERGE_BASE not in cmd_or_str
+        ):
             restore_calls.append(cmd_or_str)
             return type("R", (), {"returncode": 0})()
         if isinstance(cmd_or_str, str):
@@ -3951,10 +3981,16 @@ def test_mutation_gate_new_source_file_dead_test_fails(monkeypatch, tmp_path):
                     "stdout": "A\tsrc/eval.py\nA\ttests/test_eval.py\n",
                 },
             )()
-        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", "main"]:
+        if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
+            return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
+        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
             checkout_main_calls.append(cmd_or_str)
             return type("R", (), {"returncode": 0})()
-        if isinstance(cmd_or_str, list) and "checkout" in cmd_or_str and "main" not in cmd_or_str:
+        if (
+            isinstance(cmd_or_str, list)
+            and "checkout" in cmd_or_str
+            and MERGE_BASE not in cmd_or_str
+        ):
             restore_calls.append(cmd_or_str)
             return type("R", (), {"returncode": 0})()
         if isinstance(cmd_or_str, str):
@@ -4179,7 +4215,10 @@ STRONG_CHECK = "import sys\nsys.path.insert(0, 'src')\nimport calc\nassert calc.
 def _seed_repo(
     tmp_path: Path, monkeypatch, main_files: dict[str, str], branch_files: dict[str, str]
 ) -> Path:
-    """Build a git repo with `main_files` on main and `branch_files` committed on `feature`."""
+    """Build a git repo with `main_files` on main and `branch_files` committed on `feature`.
+
+    `origin/main` points at main, as it does after `git fetch origin main`.
+    """
     for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
         monkeypatch.setenv(var, "Test Bot")
     for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
@@ -4194,6 +4233,7 @@ def _seed_repo(
         _git("add", "-A", cwd=repo)
         _git("commit", "-q", "-m", "seed", cwd=repo)
         if files is not branch_files:
+            _git("update-ref", "refs/remotes/origin/main", "main", cwd=repo)
             _git("checkout", "-q", "-b", "feature", cwd=repo)
     return repo
 
@@ -4276,6 +4316,8 @@ def test_mutation_gate_mode_unset_never_runs_changed_lines(monkeypatch):
     def fake_run(cmd_or_str, **kwargs):
         if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "diff", "--name-status"]:
             return type("R", (), {"returncode": 0, "stdout": "M\tsrc/app.py\n"})()
+        if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
+            return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
         if isinstance(cmd_or_str, str):
             return type("R", (), {"returncode": 1, "stdout": "FAILED", "stderr": ""})()
         return type("R", (), {"returncode": 0})()
@@ -4363,6 +4405,99 @@ def test_mutation_gate_js_only_diff_skipped_and_passes(monkeypatch, tmp_path):
     assert report.result.survivors == []
     assert report.result.passed is True
     assert "`src/app.js`" in implement_issue.build_mutation_review_section(report)
+
+
+# --- stale local main (#585) ---
+
+
+def _stale_main_repo(tmp_path: Path, monkeypatch) -> Path:
+    """Build a repo whose local main is one commit behind origin/main.
+
+    The extra origin/main commit adds `autoloop/x.py` and `tests/test_other.py`. The
+    `feature` branch starts from origin/main and changes only `src/app.py`.
+    """
+    repo = _seed_repo(
+        tmp_path,
+        monkeypatch,
+        {"src/app.py": "VALUE = 1\n"},
+        {"autoloop/x.py": "X = 1\n", "tests/test_other.py": "def test_other():\n    pass\n"},
+    )
+    # The commit seeded on `feature` is the one merged elsewhere; origin/main has it.
+    _git("update-ref", "refs/remotes/origin/main", "feature", cwd=repo)
+    (repo / "src" / "app.py").write_text("VALUE = 2\n")
+    _git("commit", "-q", "-am", "change app", cwd=repo)
+    return repo
+
+
+def test_find_protected_changes_ignores_commits_missing_from_stale_main(monkeypatch, tmp_path):
+    """Regression (#585): files merged to origin/main after the last pull are not reported."""
+    repo = _stale_main_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(protected_paths=["autoloop/"]))
+
+    assert find_protected_changes("feature", repo) == []
+
+
+def test_verify_implementation_changed_files_ignore_stale_main(monkeypatch, tmp_path):
+    """Regression (#585): another PR's test file does not satisfy the test-file check."""
+    repo = _stale_main_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        implement_issue,
+        "cfg",
+        _test_cfg(verify_cmd="true", lint_command="", test_pattern="tests/*"),
+    )
+    received = {}
+
+    def fake_collect(**kwargs):
+        received.update(kwargs)
+        return []
+
+    monkeypatch.setattr(implement_issue, "collect_verification_errors", fake_collect)
+
+    implement_issue.verify_implementation("feature", repo_dir=repo)
+
+    assert received["changed_files"] == ["src/app.py"]
+    assert received["ahead_count"].strip() == "1"
+
+
+def test_mutation_gate_reverts_only_branch_files_from_merge_base(monkeypatch, tmp_path):
+    """Regression (#585): the revert checks out the branch's files from the merge base
+    with origin/main and leaves files merged elsewhere alone."""
+    repo = _stale_main_repo(tmp_path, monkeypatch)
+    check = "-c \"import sys; sys.exit('= 2' not in open('src/app.py').read())\""
+    monkeypatch.setattr(
+        implement_issue,
+        "cfg",
+        _test_cfg(test_pattern="tests/*", verify_cmd=_python_cmd(check), test_timeout=60),
+    )
+    removed = []
+    monkeypatch.setattr(implement_issue.os, "remove", lambda p: removed.append(str(p)))
+    checkouts = []
+    real_run = subprocess.run
+
+    def tracking_run(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[:2] == ["git", "checkout"]:
+            checkouts.append(cmd)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", tracking_run)
+
+    assert mutation_gate("feature", "feature", repo) is None
+
+    merge_base = _git("rev-parse", "origin/main", cwd=repo)
+    assert checkouts[0] == ["git", "checkout", merge_base, "--", "src/app.py"]
+    assert checkouts[1] == ["git", "checkout", "feature", "--", "src/app.py"]
+    assert removed == []
+    assert _git("status", "--porcelain", cwd=repo) == ""
+
+
+def test_is_branch_empty_true_when_local_main_is_behind(monkeypatch, tmp_path):
+    """Regression (#585): a branch with no commits of its own is empty even when the
+    local main lags origin/main."""
+    repo = _stale_main_repo(tmp_path, monkeypatch)
+    _git("checkout", "-q", "-b", "untouched", "origin/main", cwd=repo)
+
+    assert is_branch_empty("untouched", repo) is True
+    assert is_branch_empty("feature", repo) is False
 
 
 def test_build_mutation_review_section_lists_survivors_and_skipped_files():
