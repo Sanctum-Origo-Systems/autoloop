@@ -572,7 +572,7 @@ Example workflow from your phone:
 | `eval.fixup_ignore` | `[]` | Glob patterns for shared files (e.g. `["docs/**", "*.lock"]`) that never count as fixups, in addition to the built-in ignore list |
 | `max_pr_review_rounds` | `3` | Max rounds of automated PR review+fix when `--auto-fix` is used |
 | `implement.isolation` | `"off"` | `"off"` — run in project directory (default). `"worktree"` — run in a persistent git worktree. See [Worktree Isolation](#worktree-isolation) |
-| `mutation.mode` | `""` | Empty (default) disables the changed-lines mutation stage. `"changed-lines"` (the only non-empty mode) mutates lines changed by the PR |
+| `mutation.mode` | `""` | Empty (default) disables the changed-lines mutation stage. `"changed-lines"` (the only non-empty mode) mutates lines changed by the PR after the revert check passes. It needs a non-empty `test_pattern`. Surviving mutants and skipped (non-Python or unparsable) files are posted in the PR review comment. With `--auto-fix`, a retry after a threshold failure is asked to add a test that kills each survivor |
 | `mutation.test_cmd` | `""` | Test command run against each mutant. Empty falls back to `verify_cmd` |
 | `mutation.max_mutants` | `20` | Maximum number of mutants generated per run |
 | `mutation.timeout` | `120` | Timeout (seconds) for each mutant's test run |

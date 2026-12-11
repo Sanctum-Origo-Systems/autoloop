@@ -14,12 +14,20 @@ import platform
 import re
 import subprocess
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
 from autoloop.claude_runner import ClaudeResult, run_claude
 from autoloop.config import AutoLoopConfig, RepoContext, load_config
 from autoloop.context import resolve_section
+from autoloop.mutation import (
+    MutationResult,
+    Survivor,
+    collect_diff,
+    generate_mutants,
+    run_mutants,
+)
 from autoloop.prune import delete_branch, format_report, prune, remove_worktree
 from autoloop.review_queue import parse_dependency_numbers, refresh_review_queue
 
@@ -874,10 +882,94 @@ def is_branch_empty(branch: str, repo_dir: Path | None = None) -> bool:
     return count == "0" or count == ""
 
 
-def mutation_gate(branch: str, issue_type: str, repo_dir: Path | None = None) -> None:
+@dataclass(frozen=True)
+class MutationReport:
+    """Outcome of the changed-lines mutation stage.
+
+    `skipped_files` lists changed files the mutator could not handle, such as non-Python
+    files. They never count toward the kill rate.
+    """
+
+    result: MutationResult
+    skipped_files: list[str] = field(default_factory=list)
+
+
+class MutationGateError(RuntimeError):
+    """The changed-lines kill rate is below a non-zero `mutation.threshold`."""
+
+    def __init__(self, report: MutationReport, threshold: int):
+        result = report.result
+        super().__init__(
+            f"mutation kill rate {result.kill_rate:.0%} is below mutation.threshold "
+            f"{threshold}% ({result.survived} surviving mutant(s)):\n"
+            + "\n".join(f"- {describe_survivor(s)}" for s in result.survivors)
+        )
+        self.report = report
+
+
+def describe_survivor(survivor: Survivor) -> str:
+    """Name a surviving mutant by file, function and mutation."""
+    return f"`{survivor.file}` in `{survivor.function}`: {survivor.mutation}"
+
+
+def run_changed_lines_stage(branch: str, repo_dir: Path | None = None) -> MutationReport:
+    """Mutate the lines changed on `branch` and run the tests against each mutant."""
+    base = repo_dir or Path()
+    diff = collect_diff(branch, repo_dir)
+    mutants, skipped_files = generate_mutants(diff, base, cfg.test_pattern)
+    return MutationReport(run_mutants(mutants, base, cfg), skipped_files)
+
+
+def build_mutation_review_section(report: MutationReport | None) -> str:
+    """Format surviving mutants and skipped files for the PR review comment.
+
+    Returns "" when the stage did not run or has neither survivors nor skipped files.
+    """
+    if report is None or not (report.result.survivors or report.skipped_files):
+        return ""
+    result = report.result
+    tested = result.killed + result.survived
+    lines = [
+        f"**Changed-lines mutation:** {result.killed}/{tested} mutants killed "
+        f"({result.kill_rate:.0%})"
+    ]
+    if result.survivors:
+        lines += ["", "Surviving mutants:"]
+        lines += [f"- {describe_survivor(s)}" for s in result.survivors]
+    if report.skipped_files:
+        lines += ["", "Skipped files (not mutated):"]
+        lines += [f"- `{f}`" for f in report.skipped_files]
+    return "\n".join(lines)
+
+
+def build_mutation_fix_section(report: MutationReport | None, auto_fix: bool) -> str:
+    """Build the auto-fix prompt section asking for a test that kills each survivor.
+
+    Returns "" when auto-fix is off or there are no survivors.
+    """
+    if not auto_fix or report is None or not report.result.survivors:
+        return ""
+    items = "\n".join(
+        f"- Add a test that kills this mutant: {describe_survivor(s)}"
+        for s in report.result.survivors
+    )
+    return (
+        "\n\n## Surviving Mutants\n\n"
+        "The tests still pass with these mutations applied to your changed lines. "
+        "For each one, add a test that fails when the mutation is applied:\n"
+        f"{items}\n"
+    )
+
+
+def mutation_gate(
+    branch: str, issue_type: str, repo_dir: Path | None = None
+) -> MutationReport | None:
     """Verify tests actually exercise the implementation by reverting source files.
 
     Raises RuntimeError if tests still pass after reverting source-only changes.
+    When `mutation.mode = "changed-lines"`, then mutates the changed lines and returns
+    the report, raising MutationGateError if the kill rate is below a non-zero
+    `mutation.threshold`. Returns None when the changed-lines stage does not run.
     """
     skip_types = cfg.test_gate_skip_types if cfg.test_gate_skip_types else []
     if issue_type in skip_types:
@@ -935,6 +1027,13 @@ def mutation_gate(branch: str, issue_type: str, repo_dir: Path | None = None) ->
             ["git", "checkout", branch, "--"] + all_paths,
             cwd=repo_dir,
         )
+
+    if cfg.mutation_mode != "changed-lines":
+        return None
+    report = run_changed_lines_stage(branch, repo_dir)
+    if not report.result.passed:
+        raise MutationGateError(report, cfg.mutation_threshold)
+    return report
 
 
 def scan_test_integrity_violations(diff_text: str, patterns: list[str]) -> list[str]:
@@ -1783,6 +1882,7 @@ def implement_single_issue(
         empty_branch_failure = False
         timeout_failure = False
         approved = False
+        mutation_report = None
         for attempt in range(1, cfg.max_retries + 1):
             print(f"  Attempt {attempt}/{cfg.max_retries}...")
             result = implement(issue, previous_errors=last_errors, repo_dir=work_dir)
@@ -1814,7 +1914,7 @@ def implement_single_issue(
                 continue
 
             try:
-                mutation_gate(
+                mutation_report = mutation_gate(
                     branch,
                     detect_issue_type(issue.get("body", ""), issue.get("title", "")),
                     work_dir,
@@ -1822,7 +1922,9 @@ def implement_single_issue(
             except (RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as e:
                 gate_msg = f"Mutation gate error: {e}"
                 print(f"  {gate_msg}")
-                last_errors = gate_msg
+                last_errors = gate_msg + build_mutation_fix_section(
+                    getattr(e, "report", None), auto_fix
+                )
                 post_attempt_failure(issue["number"], attempt, gate_msg)
                 continue
 
@@ -1989,15 +2091,33 @@ def implement_single_issue(
                     ],
                 )
 
+        mutation_section = build_mutation_review_section(mutation_report)
+        review_passed_comment = auto_fix and pr_number is not None and approved
+        if mutation_section and pr_number is not None and not review_passed_comment:
+            subprocess.run(
+                [
+                    "gh",
+                    "pr",
+                    "comment",
+                    str(pr_number),
+                    "--repo",
+                    cfg.repo,
+                    "--body",
+                    mutation_section,
+                ],
+            )
+
         if auto_fix and pr_number is not None and not approved:
             run_auto_fix_loop(pr_number, issue, cfg, repo_dir)
-        elif auto_fix and pr_number is not None and approved:
+        elif review_passed_comment:
             comment = (
                 "**Review passed:** mutation gate and semantic review both passed."
                 f"\n\n**Cost:** ${total_cost:.2f} total "
                 f"(${impl_cost:.2f} implementation + ${review_cost:.2f} review), "
                 f"tokens: {total_input:,} input / {total_output:,} output"
             )
+            if mutation_section:
+                comment += f"\n\n{mutation_section}"
             subprocess.run(
                 [
                     "gh",

@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -4165,6 +4167,373 @@ def test_build_implementation_prompt_truncates_body_plus_comments(monkeypatch, t
 
     assert "[Issue body truncated." in prompt
     assert "x" * 200 not in prompt
+
+
+# --- changed-lines mutation stage tests ---
+
+CALC_SRC = "def add(a, b):\n    return a + b\n"
+WEAK_CHECK = "import sys\nsys.path.insert(0, 'src')\nimport calc\ncalc.add(1, 2)\n"
+STRONG_CHECK = "import sys\nsys.path.insert(0, 'src')\nimport calc\nassert calc.add(1, 2) == 3\n"
+
+
+def _seed_repo(
+    tmp_path: Path, monkeypatch, main_files: dict[str, str], branch_files: dict[str, str]
+) -> Path:
+    """Build a git repo with `main_files` on main and `branch_files` committed on `feature`."""
+    for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        monkeypatch.setenv(var, "Test Bot")
+    for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.setenv(var, "bot@example.com")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git("init", "-q", "-b", "main", cwd=repo)
+    for files in ({".gitignore": "__pycache__/\n", **main_files}, branch_files):
+        for path, text in files.items():
+            (repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (repo / path).write_text(text)
+        _git("add", "-A", cwd=repo)
+        _git("commit", "-q", "-m", "seed", cwd=repo)
+        if files is not branch_files:
+            _git("checkout", "-q", "-b", "feature", cwd=repo)
+    return repo
+
+
+def _python_cmd(code_or_script: str) -> str:
+    return f"{shlex.quote(sys.executable)} {code_or_script}"
+
+
+def _calc_repo(tmp_path, monkeypatch, check: str) -> Path:
+    """Seeded fixture: the branch adds src/calc.py and a check script under tests/."""
+    return _seed_repo(
+        tmp_path,
+        monkeypatch,
+        {"README.md": "fixture\n"},
+        {"src/calc.py": CALC_SRC, "tests/check_calc.py": check},
+    )
+
+
+def _mutation_cfg(**overrides):
+    defaults = {
+        "test_pattern": "tests/*",
+        "verify_cmd": _python_cmd("tests/check_calc.py"),
+        "mutation_mode": "changed-lines",
+    }
+    defaults.update(overrides)
+    return _test_cfg(**defaults)
+
+
+def _report(survivors=None, skipped_files=None, killed=1):
+    from autoloop.mutation import MutationResult
+
+    survivors = list(survivors or [])
+    tested = killed + len(survivors)
+    result = MutationResult(
+        killed=killed,
+        survived=len(survivors),
+        kill_rate=killed / tested if tested else 1.0,
+        passed=True,
+        survivors=survivors,
+    )
+    return implement_issue.MutationReport(result, list(skipped_files or []))
+
+
+def _survivor(file="src/calc.py", function="add", mutation="return value -> None"):
+    from autoloop.mutation import Survivor
+
+    return Survivor(file, function, mutation)
+
+
+def test_weak_test_passes_revert_gate_but_changed_lines_names_survivor(monkeypatch, tmp_path):
+    """A test that calls add() without asserting passes the revert check but leaves a survivor."""
+    repo = _calc_repo(tmp_path, monkeypatch, WEAK_CHECK)
+
+    monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg(mutation_mode=""))
+    assert mutation_gate("feature", "feature", repo) is None
+
+    monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg())
+    report = mutation_gate("feature", "feature", repo)
+
+    assert report is not None
+    assert report.result.survived >= 1
+    survivor = report.result.survivors[0]
+    assert survivor.file == "src/calc.py"
+    assert survivor.function == "add"
+    assert survivor.mutation == "return value -> None"
+    assert (repo / "src/calc.py").read_text() == CALC_SRC
+    assert _git("status", "--porcelain", cwd=repo) == ""
+
+
+def test_mutation_gate_mode_unset_never_runs_changed_lines(monkeypatch):
+    """With mutation.mode unset, mutation_gate returns None and skips the runner."""
+    monkeypatch.setattr(
+        implement_issue, "cfg", _test_cfg(test_pattern="tests/*.py", test_timeout=60)
+    )
+    stage_calls = []
+    monkeypatch.setattr(
+        implement_issue, "run_changed_lines_stage", lambda *a, **kw: stage_calls.append(a)
+    )
+
+    def fake_run(cmd_or_str, **kwargs):
+        if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "diff", "--name-status"]:
+            return type("R", (), {"returncode": 0, "stdout": "M\tsrc/app.py\n"})()
+        if isinstance(cmd_or_str, str):
+            return type("R", (), {"returncode": 1, "stdout": "FAILED", "stderr": ""})()
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    assert mutation_gate("autoloop/42-feat", "feat") is None
+    assert stage_calls == []
+
+
+def test_mutation_gate_empty_test_pattern_skips_changed_lines(monkeypatch):
+    """With test_pattern empty, the changed-lines stage is not invoked."""
+    monkeypatch.setattr(
+        implement_issue, "cfg", _test_cfg(test_pattern="", mutation_mode="changed-lines")
+    )
+    stage_calls = []
+    monkeypatch.setattr(
+        implement_issue, "run_changed_lines_stage", lambda *a, **kw: stage_calls.append(a)
+    )
+    run_calls = []
+    monkeypatch.setattr(implement_issue.subprocess, "run", lambda *a, **kw: run_calls.append(a))
+
+    assert mutation_gate("autoloop/42-feat", "feat") is None
+    assert stage_calls == []
+    assert run_calls == []
+
+
+def test_mutation_gate_fails_below_nonzero_threshold(monkeypatch, tmp_path):
+    """A kill rate below a non-zero threshold fails the gate and names the survivor."""
+    repo = _calc_repo(tmp_path, monkeypatch, WEAK_CHECK)
+    monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg(mutation_threshold=50))
+
+    with pytest.raises(implement_issue.MutationGateError) as excinfo:
+        mutation_gate("feature", "feature", repo)
+
+    assert isinstance(excinfo.value, RuntimeError)
+    assert "below mutation.threshold 50%" in str(excinfo.value)
+    assert "`src/calc.py` in `add`: return value -> None" in str(excinfo.value)
+    assert excinfo.value.report.result.survived >= 1
+    assert (repo / "src/calc.py").read_text() == CALC_SRC
+
+
+def test_mutation_gate_zero_threshold_reports_survivors_without_failing(monkeypatch, tmp_path):
+    """With threshold 0 the stage is report-only: survivors are returned, the gate passes."""
+    repo = _calc_repo(tmp_path, monkeypatch, WEAK_CHECK)
+    monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg(mutation_threshold=0))
+
+    report = mutation_gate("feature", "feature", repo)
+
+    assert report.result.passed is True
+    assert report.result.survived >= 1
+
+
+def test_mutation_gate_passes_at_or_above_threshold(monkeypatch, tmp_path):
+    """A kill rate at or above a non-zero threshold passes the gate."""
+    repo = _calc_repo(tmp_path, monkeypatch, STRONG_CHECK)
+    monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg(mutation_threshold=100))
+
+    report = mutation_gate("feature", "feature", repo)
+
+    assert report.result.passed is True
+    assert report.result.killed >= 1
+    assert report.result.survived == 0
+    assert report.result.kill_rate == 1.0
+
+
+def test_mutation_gate_js_only_diff_skipped_and_passes(monkeypatch, tmp_path):
+    """A diff touching only a .js file never fails the gate and lists the file as skipped."""
+    repo = _seed_repo(
+        tmp_path,
+        monkeypatch,
+        {"src/app.js": "module.exports = 1;\n"},
+        {"src/app.js": "module.exports = 2;\n"},
+    )
+    check = "-c \"import sys; sys.exit('= 2' not in open('src/app.js').read())\""
+    monkeypatch.setattr(
+        implement_issue,
+        "cfg",
+        _mutation_cfg(verify_cmd=_python_cmd(check), mutation_threshold=80),
+    )
+
+    report = mutation_gate("feature", "feature", repo)
+
+    assert report.skipped_files == ["src/app.js"]
+    assert report.result.survivors == []
+    assert report.result.passed is True
+    assert "`src/app.js`" in implement_issue.build_mutation_review_section(report)
+
+
+def test_build_mutation_review_section_lists_survivors_and_skipped_files():
+    """The review section names each survivor's file, function and mutation, and skipped files."""
+    report = _report(
+        survivors=[
+            _survivor(),
+            _survivor("src/rules.py", "Box.check", "comparison `<` -> `>=`"),
+        ],
+        skipped_files=["web/app.js", "src/broken.py"],
+    )
+
+    section = implement_issue.build_mutation_review_section(report)
+
+    assert "1/3 mutants killed (33%)" in section
+    assert "- `src/calc.py` in `add`: return value -> None" in section
+    assert "- `src/rules.py` in `Box.check`: comparison `<` -> `>=`" in section
+    assert "- `web/app.js`" in section
+    assert "- `src/broken.py`" in section
+
+
+def test_build_mutation_review_section_empty_when_nothing_to_report():
+    assert implement_issue.build_mutation_review_section(None) == ""
+    assert implement_issue.build_mutation_review_section(_report()) == ""
+
+
+def test_build_mutation_fix_section():
+    """Each survivor becomes an add-a-test instruction only when auto-fix is on."""
+    report = _report(survivors=[_survivor(), _survivor("src/b.py", "g", "constant 5 -> 6")])
+
+    section = implement_issue.build_mutation_fix_section(report, auto_fix=True)
+
+    assert "## Surviving Mutants" in section
+    assert "Add a test that kills this mutant: `src/calc.py` in `add`" in section
+    assert "Add a test that kills this mutant: `src/b.py` in `g`: constant 5 -> 6" in section
+    assert implement_issue.build_mutation_fix_section(report, auto_fix=False) == ""
+    assert implement_issue.build_mutation_fix_section(_report(), auto_fix=True) == ""
+    assert implement_issue.build_mutation_fix_section(None, auto_fix=True) == ""
+
+
+def _patch_single_issue(monkeypatch, mutation_gate_fn, calls, prompts=None, approved=True):
+    """Stub implement_single_issue's collaborators, recording subprocess calls and prompts."""
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    if prompts is None:
+        monkeypatch.setattr(implement_issue, "implement", lambda *a, **kw: _claude_result())
+    else:
+        monkeypatch.setattr(implement_issue, "build_implementation_prompt", lambda issue: "BASE")
+        monkeypatch.setattr(
+            implement_issue,
+            "run_claude",
+            lambda prompt, *a, **kw: prompts.append(prompt) or _claude_result(),
+        )
+    monkeypatch.setattr(
+        implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
+    )
+    monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: False)
+    monkeypatch.setattr(
+        implement_issue,
+        "verify_implementation",
+        lambda branch, issue_body="", title="", repo_dir=None: (True, ""),
+    )
+    monkeypatch.setattr(implement_issue, "mutation_gate", mutation_gate_fn)
+    monkeypatch.setattr(
+        implement_issue,
+        "review_implementation",
+        lambda issue, branch, **kw: (approved, "", _free_review()),
+    )
+    monkeypatch.setattr(implement_issue, "create_pr", lambda *a, **kw: 99)
+    monkeypatch.setattr(implement_issue, "label_in_review", lambda n: None)
+    monkeypatch.setattr(implement_issue, "post_attempt_failure", lambda n, a, e: None)
+    monkeypatch.setattr(implement_issue, "try_auto_merge", lambda *a, **kw: ("skipped", {}))
+
+
+def _pr_comments(calls) -> list[str]:
+    return [
+        c[c.index("--body") + 1]
+        for c in calls
+        if isinstance(c, list) and c[:4] == ["gh", "pr", "comment", "99"]
+    ]
+
+
+@pytest.mark.parametrize("auto_fix", [False, True])
+def test_review_comment_includes_survivors_and_skipped_files(monkeypatch, tmp_path, auto_fix):
+    """The PR review comment names each survivor and lists the skipped files."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    monkeypatch.chdir(tmp_path)
+    report = _report(
+        survivors=[_survivor(), _survivor("src/rules.py", "check", "boolean `and` -> `or`")],
+        skipped_files=["web/app.js"],
+    )
+    calls = []
+    _patch_single_issue(monkeypatch, lambda *a, **kw: report, calls)
+
+    assert implement_single_issue(_FAKE_ISSUE, auto_fix=auto_fix) is True
+
+    comments = _pr_comments(calls)
+    assert len(comments) == 1
+    body = comments[0]
+    assert "`src/calc.py` in `add`: return value -> None" in body
+    assert "`src/rules.py` in `check`: boolean `and` -> `or`" in body
+    assert "- `web/app.js`" in body
+    if auto_fix:
+        assert "Review passed" in body
+
+
+def test_no_mutation_comment_when_stage_did_not_run(monkeypatch, tmp_path):
+    """Without a mutation report, no mutation comment is posted."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    monkeypatch.chdir(tmp_path)
+    calls = []
+    _patch_single_issue(monkeypatch, lambda *a, **kw: None, calls)
+
+    assert implement_single_issue(_FAKE_ISSUE) is True
+    assert _pr_comments(calls) == []
+
+
+def _failing_then_passing_gate(error):
+    state = {"calls": 0}
+
+    def gate(*args, **kwargs):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            raise error
+        return None
+
+    return gate
+
+
+@pytest.mark.parametrize("auto_fix", [True, False])
+def test_auto_fix_prompt_lists_survivors(monkeypatch, tmp_path, auto_fix):
+    """With --auto-fix, the fix prompt asks for a test that kills each survivor; not without."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(max_retries=2, mutation_threshold=50))
+    monkeypatch.chdir(tmp_path)
+    survivors = [_survivor(), _survivor("src/rules.py", "check", "constant 3 -> 4")]
+    error = implement_issue.MutationGateError(_report(survivors=survivors, killed=0), 50)
+    calls, prompts = [], []
+    _patch_single_issue(monkeypatch, _failing_then_passing_gate(error), calls, prompts)
+
+    assert implement_single_issue(_FAKE_ISSUE, auto_fix=auto_fix) is True
+
+    assert len(prompts) == 2
+    assert "## Surviving Mutants" not in prompts[0]
+    fix_prompt = prompts[1]
+    assert "below mutation.threshold 50%" in fix_prompt
+    if auto_fix:
+        assert "## Surviving Mutants" in fix_prompt
+        assert "Add a test that kills this mutant: `src/calc.py` in `add`" in fix_prompt
+        assert "Add a test that kills this mutant: `src/rules.py` in `check`" in fix_prompt
+    else:
+        assert "## Surviving Mutants" not in fix_prompt
+        assert "Add a test that kills this mutant" not in fix_prompt
+
+
+def test_auto_fix_prompt_has_no_survivor_section_without_survivors(monkeypatch, tmp_path):
+    """A gate failure that carries no survivors adds no survivor section, even with auto-fix."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(max_retries=2))
+    monkeypatch.chdir(tmp_path)
+    error = RuntimeError("tests pass without the implementation")
+    calls, prompts = [], []
+    _patch_single_issue(monkeypatch, _failing_then_passing_gate(error), calls, prompts)
+
+    assert implement_single_issue(_FAKE_ISSUE, auto_fix=True) is True
+
+    assert len(prompts) == 2
+    assert "tests pass without the implementation" in prompts[1]
+    assert "## Surviving Mutants" not in prompts[1]
 
 
 # --- run_auto_fix_loop tests ---
