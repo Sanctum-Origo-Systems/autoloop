@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.23.0
+
+Two opt-in features from running AutoLoop on a consumer repo. The changed-lines mutation stage mutates only the lines a PR changed and reruns the tests, so it catches tests that call new code without checking what it does. It reports surviving mutants in the review comment, and with a non-zero `mutation.threshold` it fails the gate and asks the auto-fix round for a test that kills each survivor. Spec sections let an issue reference part of a committed spec with a `Spec: <path>#<section>` line, and triage and implement add that section to their prompts. Triage and `preflight` also flag issue bodies that implement would cut off at `spec_truncation`. Implement now compares branches with their merge base on `origin/main` instead of the local `main`. The dependency check works again on older `gh` releases.
+
+### Mutation
+- feat: `mutation.*` config fields: `mode`, `test_cmd`, `max_mutants`, `timeout`, `threshold` (#570) ($0.58)
+- feat: changed-line AST mutator; non-Python and unparsable files are skipped and listed (#571) ($1.33)
+- feat: per-mutant test runner with a fresh bytecode cache, a mutant cap and a percent kill-rate threshold (#572) ($1.29)
+- feat: run the changed-lines stage after the revert check, report survivors in the review comment, and feed them to auto-fix when the threshold fails (#573) ($2.39)
+
+### Spec Sections
+- feat: `context_paths` and `context_truncation` config, and a `path#section` resolver (#576) ($1.04)
+- feat: implement adds referenced spec sections to its prompt (#577) ($0.95)
+- feat: triage adds referenced spec sections to its prompt and warns about issue bodies over `spec_truncation`; `preflight` lists ready issues over the limit (#578) ($1.29)
+
+### Implement
+- fix: compare branches with their merge base on `origin/main`, not the local `main`, in verify, review, the protected-paths, test-integrity and mutation checks (#585) ($1.69)
+- fix: check dependency state through the REST API so `gh` 2.46 works (#564) ($0.56)
+
+### Docs
+- docs: README install examples and the `templates/autoloop-cleanup.yml` pin point at v0.23.0. The upgrade note covers the opt-in settings and the merge-base change.
+
+Total: 9 PRs, $11.12
+
 ## v0.22.0
 
 `[eval] module_prefixes` now takes effect, so repos without a `src/<app>/` layout get per-module eval stats. The settings that `init` writes deny the agent `git push`, `gh` and `git reset`, and AutoLoop checks the real diff against `protected_paths` after implement. Triage asks the triage model to confirm each duplicate candidate before it flags an issue as a duplicate. JEV.md counts one auto-merge sample per change instead of two. `jev-report` prints to stdout and leaves the working tree untouched unless you pass `--publish`.

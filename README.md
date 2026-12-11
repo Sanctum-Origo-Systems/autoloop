@@ -17,7 +17,7 @@ Config-driven AI pipeline that triages GitHub issues, implements them via Claude
 ## TLDR: First PR in 5 Minutes
 
 ```bash
-uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.22.0
+uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.23.0
 cd your-repo
 autoloop init --repo your-org/your-repo --verify-cmd "npm test"
 autoloop doctor                           # verify environment
@@ -97,7 +97,7 @@ Most users start local. Graduate to unattended when you trust it.
 
 ### As a CLI tool (recommended)
 
-Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.22.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
+Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.23.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
 
 ```bash
 uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@<tag>
@@ -136,6 +136,8 @@ Verify: `autoloop version`
 If you use the MCP server, include the `mcp` extra when you upgrade: `uv tool install --force "autoloop[mcp] @ git+https://github.com/Sanctum-Origo-Systems/autoloop@v<new-version>"`. `--force` rebuilds the tool environment with only the extras you name, so leaving it out removes `fastmcp` and `autoloop-mcp` stops starting.
 
 If running on a VPS with systemd timers, reinstall there too and restart any Claude Code sessions in tmux to pick up the new MCP tools.
+
+**Upgrading to v0.23.0 from an earlier release:** no manual steps. The new settings are opt-in: `[mutation] mode = "changed-lines"` turns on the changed-lines mutation stage (report-only while `threshold` is `0`), and `context_paths` lets issues pull in committed spec sections with `Spec: <path>#<section>` lines. Implement now compares branches with their merge base on `origin/main`, so a local `main` that is behind no longer leaks other merged changes into its checks.
 
 **Upgrading to v0.22.0 from an earlier release:** `autoloop init` now denies `Bash(git push*)`, `Bash(gh *)` and `Bash(git reset*)` in `.claude/settings.json`, because AutoLoop pushes and opens PRs itself and the agent should never do either. `init` never rewrites an existing settings file, so in a repo set up earlier, add those three entries to `permissions.deny` by hand. If your code doesn't live under `src/<app>/`, set `[eval] module_prefixes` (for example `["lib/", "deploy/"]`) to get per-module stats in `EVAL.md`; v0.21.0 ignored this setting.
 
