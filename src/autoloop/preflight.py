@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import time
 from pathlib import Path
@@ -41,3 +42,55 @@ def run_preflight(cfg: AutoLoopConfig, ctx: RepoContext | None = None) -> dict:
         }
 
     return results
+
+
+def oversized_issue_numbers(issues: list[dict], limit: int) -> list[int]:
+    """Return numbers of issues whose body is longer than *limit* characters."""
+    if limit <= 0:
+        return []
+    return [i["number"] for i in issues if len(i.get("body") or "") > limit]
+
+
+def fetch_ready_issues(cfg: AutoLoopConfig) -> list[dict]:
+    """Fetch open issues labelled ready, or an empty list if gh fails."""
+    try:
+        proc = subprocess.run(
+            [
+                "gh",
+                "issue",
+                "list",
+                "--repo",
+                cfg.repo,
+                "--state",
+                "open",
+                "--label",
+                "ready",
+                "--json",
+                "number,body",
+                "--limit",
+                "100",
+            ],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        return []
+    if proc.returncode != 0:
+        return []
+    try:
+        issues = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return []
+    return issues if isinstance(issues, list) else []
+
+
+def check_ready_issue_sizes(cfg: AutoLoopConfig) -> str:
+    """Return a warning listing ready issues whose bodies exceed spec_truncation, or ""."""
+    numbers = oversized_issue_numbers(fetch_ready_issues(cfg), cfg.spec_truncation)
+    if not numbers:
+        return ""
+    refs = ", ".join(f"#{n}" for n in numbers)
+    return (
+        f"Warning: ready issue(s) over spec_truncation ({cfg.spec_truncation} chars): {refs}. "
+        "Implementation will see a truncated spec."
+    )

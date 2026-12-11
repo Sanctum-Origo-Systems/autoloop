@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 from autoloop.claude_runner import ClaudeResult, run_claude
 from autoloop.config import REVIEW_QUEUE_LABEL
 from autoloop.create_issue import build_issue_body
-from autoloop.implement_issue import detect_issue_type
+from autoloop.implement_issue import detect_issue_type, parse_spec_references
 from autoloop.review_queue import _DEPENDS_ON_RE, parse_dependency_numbers
 
 
@@ -280,6 +280,52 @@ def _filter_open_issues(numbers: list[int], cfg: AutoLoopConfig) -> list[int]:
             logging.warning("Could not check state of dependency #%s; carrying it over", num)
         open_numbers.append(num)
     return open_numbers
+
+
+def resolve_spec_sections(issue: dict, cfg: AutoLoopConfig, repo_dir: Path) -> list[str]:
+    """Resolve the issue body's ``Spec:`` references to section texts.
+
+    Returns nothing when ``context_paths`` is unset. A reference that cannot resolve is
+    logged as a warning naming the reference and skipped. References are parsed and
+    budgeted as in implement: ``context_truncation`` is shared across all of them.
+    """
+    if not cfg.context_paths:
+        return []
+    from autoloop.context import resolve_section
+
+    remaining = cfg.context_truncation
+    sections: list[str] = []
+    for ref in parse_spec_references(issue.get("body") or ""):
+        if remaining <= 0:
+            break
+        resolved = resolve_section(ref, cfg.context_paths, remaining, repo_dir)
+        if resolved.warning:
+            logging.warning(
+                "Issue #%s: unresolved spec reference '%s': %s",
+                issue["number"],
+                ref,
+                resolved.warning,
+            )
+        elif resolved.text:
+            sections.append(f"--- {ref} ---\n{resolved.text}")
+            remaining -= len(resolved.text)
+    return sections
+
+
+def flag_oversized_body(issue: dict, cfg: AutoLoopConfig) -> bool:
+    """Warn and return True when the issue body is longer than ``spec_truncation`` characters."""
+    length = len(issue.get("body") or "")
+    # truncate_spec treats a non-positive limit as "no truncation".
+    if cfg.spec_truncation <= 0 or length <= cfg.spec_truncation:
+        return False
+    logging.warning(
+        "Issue #%s: body is %d characters, over spec_truncation (%d); "
+        "implementation will see a truncated spec",
+        issue["number"],
+        length,
+        cfg.spec_truncation,
+    )
+    return True
 
 
 def _extract_files_from_body(body: str) -> list[str]:
@@ -819,14 +865,17 @@ def list_untriaged_issues(cfg: AutoLoopConfig) -> list[dict]:
     ]
 
 
-def evaluate_issue(issue: dict, cfg: AutoLoopConfig, repo_dir: Path) -> tuple[dict, ClaudeResult]:
-    """Run Claude to evaluate an issue against the triage prompt."""
-    tree, claude_md = load_project_context(repo_dir)
-    triage_prompt = build_triage_prompt(cfg)
-    comments = fetch_issue_comments(issue["number"], cfg)
-    comments_text = format_comments_for_prompt(comments, max_chars=cfg.comment_truncation)
+def build_evaluation_prompt(
+    issue: dict,
+    cfg: AutoLoopConfig,
+    repo_dir: Path,
+    tree: str,
+    claude_md: str,
+    comments_text: str,
+) -> str:
+    """Assemble the full triage prompt for one issue, with any referenced spec sections."""
     prompt = (
-        triage_prompt
+        build_triage_prompt(cfg)
         + "\n\nPROJECT STRUCTURE:\n"
         + tree[: cfg.tree_truncation]
         + "\n\nCLAUDE.md:\n"
@@ -835,6 +884,19 @@ def evaluate_issue(issue: dict, cfg: AutoLoopConfig, repo_dir: Path) -> tuple[di
         + (issue.get("body") or "")
         + comments_text
     )
+    sections = resolve_spec_sections(issue, cfg, repo_dir)
+    if sections:
+        prompt += "\n\nREFERENCED SPEC SECTIONS:\n\n" + "\n\n".join(sections)
+    return prompt
+
+
+def evaluate_issue(issue: dict, cfg: AutoLoopConfig, repo_dir: Path) -> tuple[dict, ClaudeResult]:
+    """Run Claude to evaluate an issue against the triage prompt."""
+    flag_oversized_body(issue, cfg)
+    tree, claude_md = load_project_context(repo_dir)
+    comments = fetch_issue_comments(issue["number"], cfg)
+    comments_text = format_comments_for_prompt(comments, max_chars=cfg.comment_truncation)
+    prompt = build_evaluation_prompt(issue, cfg, repo_dir, tree, claude_md, comments_text)
     result = run_claude(prompt, cfg.triage_model, cfg.triage_timeout, repo_dir=repo_dir)
     if not result.success:
         verdict = {

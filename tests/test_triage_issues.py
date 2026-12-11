@@ -59,6 +59,9 @@ def _cfg(**overrides):
         "lint_command": "uv run ruff check && uv run ruff format --check",
         "tree_truncation": 3000,
         "comment_truncation": 4000,
+        "spec_truncation": 4000,
+        "context_truncation": 4000,
+        "context_paths": [],
         "protected_paths": ["autoloop/"],
         "triage_labels": [
             "ready",
@@ -5070,3 +5073,188 @@ def test_create_sub_issues_by_step_maps_order_to_issue(monkeypatch):
         from autoloop.triage_issues import create_sub_issues_by_step
 
         assert create_sub_issues_by_step(500, _two_step_decomposition(), cfg) == {1: 601, 2: 602}
+
+
+# --- Spec section references and oversized bodies (#578) ---
+
+
+_SPEC_DOC = """\
+# Design
+
+## Storage Layer
+Rows are written to the ledger table.
+
+## Retry Policy
+Retries back off exponentially.
+
+## Metrics
+Counters are exported hourly.
+"""
+
+
+def _spec_repo(tmp_path: Path) -> Path:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "design.md").write_text(_SPEC_DOC)
+    (tmp_path / "notes.md").write_text(_SPEC_DOC)
+    return tmp_path
+
+
+def _build_prompt(issue: dict, cfg, repo_dir: Path) -> str:
+    from autoloop.triage_issues import build_evaluation_prompt
+
+    return build_evaluation_prompt(issue, cfg, repo_dir, "src/app.py\n", "# CLAUDE.md", "")
+
+
+def test_resolve_spec_sections_parses_like_implement(tmp_path, caplog):
+    import logging
+
+    from autoloop.triage_issues import resolve_spec_sections
+
+    repo = _spec_repo(tmp_path)
+    cfg = _cfg(context_paths=["docs/*.md"])
+    body = (
+        "**Spec:** docs/design.md#storage-layer\n"
+        "Spec: docs/design.md#retry-policy\n"
+        "Spec: docs/design.md\n"
+    )
+    issue = {"number": 7, "title": "T", "body": body}
+
+    with caplog.at_level(logging.WARNING):
+        sections = resolve_spec_sections(issue, cfg, repo)
+
+    assert len(sections) == 2
+    assert "Rows are written to the ledger table." in sections[0]
+    assert "Retries back off exponentially." in sections[1]
+    # A Spec: line without #section is not a reference, as in implement.
+    assert caplog.text == ""
+
+
+def test_resolve_spec_sections_shares_budget_across_references(tmp_path):
+    from autoloop.triage_issues import resolve_spec_sections
+
+    repo = _spec_repo(tmp_path)
+    cfg = _cfg(context_paths=["docs/*.md"], context_truncation=30)
+    body = "Spec: docs/design.md#retry-policy\nSpec: docs/design.md#storage-layer"
+    issue = {"number": 7, "title": "T", "body": body}
+
+    sections = resolve_spec_sections(issue, cfg, repo)
+
+    # The first section uses the whole budget, so the second is not added.
+    assert len(sections) == 1
+    assert len(sections[0].split(" ---\n", 1)[1]) <= 30
+
+
+def test_build_evaluation_prompt_includes_only_referenced_section(tmp_path):
+    repo = _spec_repo(tmp_path)
+    cfg = _cfg(context_paths=["docs/*.md"])
+    issue = {"number": 7, "title": "T", "body": "Spec: docs/design.md#retry-policy"}
+
+    prompt = _build_prompt(issue, cfg, repo)
+
+    assert "## Retry Policy\nRetries back off exponentially." in prompt
+    assert "Rows are written to the ledger table." not in prompt
+    assert "Counters are exported hourly." not in prompt
+
+
+def test_resolve_spec_sections_missing_section_warns_without_raising(tmp_path, caplog):
+    import logging
+
+    repo = _spec_repo(tmp_path)
+    cfg = _cfg(context_paths=["docs/*.md"])
+    issue = {"number": 7, "title": "T", "body": "Spec: docs/design.md#no-such-section"}
+
+    with caplog.at_level(logging.WARNING):
+        prompt = _build_prompt(issue, cfg, repo)
+
+    assert "docs/design.md#no-such-section" in caplog.text
+    assert "REFERENCED SPEC SECTIONS" not in prompt
+
+
+def test_resolve_spec_sections_path_outside_context_paths_warns(tmp_path, caplog):
+    import logging
+
+    repo = _spec_repo(tmp_path)
+    cfg = _cfg(context_paths=["docs/*.md"])
+    issue = {"number": 7, "title": "T", "body": "Spec: notes.md#retry-policy"}
+
+    with caplog.at_level(logging.WARNING):
+        prompt = _build_prompt(issue, cfg, repo)
+
+    assert "notes.md#retry-policy" in caplog.text
+    assert "outside context_paths" in caplog.text
+    assert "Retries back off exponentially." not in prompt
+
+
+def test_build_evaluation_prompt_unchanged_without_context_paths(tmp_path, caplog):
+    import logging
+
+    from autoloop.triage_issues import build_evaluation_prompt
+
+    repo = _spec_repo(tmp_path)
+    cfg = _cfg()
+    tree, claude_md, comments_text = "src/app.py\n", "# CLAUDE.md", "\n\nComment 1:\nhi"
+    for body in ["plain body", "Spec: docs/design.md#retry-policy\nmore text"]:
+        issue = {"number": 7, "title": "T", "body": body}
+        legacy = (
+            build_triage_prompt(cfg)
+            + "\n\nPROJECT STRUCTURE:\n"
+            + tree[: cfg.tree_truncation]
+            + "\n\nCLAUDE.md:\n"
+            + claude_md
+            + f"\n\nIssue #{issue['number']}: {issue['title']}\n\n"
+            + body
+            + comments_text
+        )
+        with caplog.at_level(logging.WARNING):
+            prompt = build_evaluation_prompt(issue, cfg, repo, tree, claude_md, comments_text)
+        assert prompt == legacy
+    assert caplog.text == ""
+
+
+def test_flag_oversized_body_boundary(caplog):
+    import logging
+
+    from autoloop.triage_issues import flag_oversized_body
+
+    cfg = _cfg(spec_truncation=50)
+    with caplog.at_level(logging.WARNING):
+        assert flag_oversized_body({"number": 11, "body": "x" * 50}, cfg) is False
+    assert caplog.text == ""
+
+    with caplog.at_level(logging.WARNING):
+        assert flag_oversized_body({"number": 12, "body": "x" * 51}, cfg) is True
+    assert "#12" in caplog.text
+    assert "spec_truncation" in caplog.text
+
+
+def test_flag_oversized_body_disabled_when_limit_not_positive():
+    from autoloop.triage_issues import flag_oversized_body
+
+    assert flag_oversized_body({"number": 1, "body": "x" * 10}, _cfg(spec_truncation=0)) is False
+
+
+def test_evaluate_issue_warns_for_oversized_body(monkeypatch, caplog):
+    import logging
+
+    cfg = _cfg(spec_truncation=5)
+    monkeypatch.setattr(
+        "autoloop.triage_issues.load_project_context", lambda repo_dir: ("", "# CLAUDE.md")
+    )
+    monkeypatch.setattr("autoloop.triage_issues.fetch_issue_comments", lambda n, c: [])
+    monkeypatch.setattr(
+        "autoloop.triage_issues.run_claude",
+        lambda *a, **k: ClaudeResult(
+            json.dumps({"verdict": "ready", "points": 1, "priority": "p1", "reason": "ok"}),
+            0.0,
+            0,
+            0,
+            0,
+            0,
+            True,
+        ),
+    )
+    from autoloop.triage_issues import evaluate_issue
+
+    with caplog.at_level(logging.WARNING):
+        evaluate_issue({"number": 21, "title": "T", "body": "123456"}, cfg, Path("/fake/repo"))
+    assert "#21" in caplog.text

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -140,3 +141,70 @@ def test_run_preflight_with_ctx_resolves_under_tmp_path(repo_ctx):
     for cwd in captured_cwds:
         assert cwd is not None
         assert str(cwd).startswith(str(repo_ctx.repo_dir))
+
+
+# --- Ready issues over spec_truncation (#578) ---
+
+
+def _gh_issues(issues):
+    def fake_run(cmd, **kwargs):
+        assert cmd[:3] == ["gh", "issue", "list"]
+        assert "ready" in cmd
+        return _ok(stdout=json.dumps(issues))
+
+    return fake_run
+
+
+def test_check_ready_issue_sizes_lists_only_over_limit_issues():
+    from autoloop.preflight import check_ready_issue_sizes
+
+    issues = [
+        {"number": 101, "body": "x" * 21},
+        {"number": 202, "body": "x" * 20},
+        {"number": 303, "body": "short"},
+        {"number": 404, "body": "x" * 500},
+        {"number": 505, "body": None},
+    ]
+    cfg = _cfg(repo="test-owner/test-repo", spec_truncation=20)
+    with patch("autoloop.preflight.subprocess.run", _gh_issues(issues)):
+        output = check_ready_issue_sizes(cfg)
+
+    assert "#101" in output
+    assert "#404" in output
+    for number in ("#202", "#303", "#505"):
+        assert number not in output
+
+
+def test_check_ready_issue_sizes_no_warning_when_all_within_limit():
+    from autoloop.preflight import check_ready_issue_sizes
+
+    issues = [{"number": 1, "body": "x" * 20}, {"number": 2, "body": "ok"}]
+    cfg = _cfg(repo="test-owner/test-repo", spec_truncation=20)
+    with patch("autoloop.preflight.subprocess.run", _gh_issues(issues)):
+        assert check_ready_issue_sizes(cfg) == ""
+
+
+def test_fetch_ready_issues_returns_empty_when_gh_missing():
+    from autoloop.preflight import fetch_ready_issues
+
+    def fake_run(cmd, **kwargs):
+        raise FileNotFoundError("gh")
+
+    with patch("autoloop.preflight.subprocess.run", fake_run):
+        assert fetch_ready_issues(_cfg(repo="test-owner/test-repo")) == []
+
+
+def test_fetch_ready_issues_returns_empty_on_gh_failure():
+    from autoloop.preflight import fetch_ready_issues
+
+    def fake_run(cmd, **kwargs):
+        return _ok(returncode=1, stdout="not json")
+
+    with patch("autoloop.preflight.subprocess.run", fake_run):
+        assert fetch_ready_issues(_cfg(repo="test-owner/test-repo")) == []
+
+
+def test_oversized_issue_numbers_disabled_when_limit_not_positive():
+    from autoloop.preflight import oversized_issue_numbers
+
+    assert oversized_issue_numbers([{"number": 1, "body": "x" * 10}], 0) == []
