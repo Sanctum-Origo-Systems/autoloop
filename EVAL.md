@@ -1,27 +1,25 @@
 # EVAL Report
 
-Report date 2026-12-01: data as of 2026-11-28T15:41:34.228313+00:00, 455 history rows.
-
-**Stale data:** the newest run_history row is more than 48 h older than the report date (or has no timestamp). Check the history source before using these numbers.
+Report date 2026-12-11: data as of 2026-12-11T03:31:54.521865+00:00, 475 history rows.
 
 ## Overall
 
 | Metric | Value | Pending |
 |--------|-------|---------|
-| Total PRs | 204 | — |
-| First-attempt success | 77% (n=241 implement runs) | pending: 0 |
-| Avg cost/run | $1.78 (n=241 implement runs) | included |
-| Avg review cost/run | $0.23 (n=34 implement runs) | included |
-| Human edit rate | 14% (n=204 merged PRs; edited by a human PR within 7 days) | pending: 0 |
+| Total PRs | 215 | — |
+| First-attempt success | 78% (n=252 implement runs) | pending: 0 |
+| Avg cost/run | $1.75 (n=252 implement runs) | included |
+| Avg review cost/run | $0.23 (n=45 implement runs) | included |
+| Human edit rate | 13% (n=215 merged PRs; edited by a human PR within 7 days) | pending: 0 |
 
 ## Charts
 
 ```mermaid
 xychart-beta horizontal
     title "Weekly First-Attempt Success Rate (2026)"
-    x-axis ["7/19 (n=2)", "7/26 (n=9)", "8/2 (n=19)", "8/9 (n=3)", "9/6 (n=15)", "9/13 (n=14)", "9/20 (n=70)", "9/27 (n=32)", "10/4 (n=70)", "10/11 (n=2)", "11/8 (n=1)", "11/15 (n=12)", "11/29 (n=15)"]
+    x-axis ["7/19 (n=2)", "7/26 (n=9)", "8/2 (n=19)", "8/9 (n=3)", "9/6 (n=15)", "9/13 (n=14)", "9/20 (n=70)", "9/27 (n=32)", "10/4 (n=70)", "10/11 (n=2)", "11/8 (n=1)", "11/15 (n=12)", "11/29 (n=15)", "12/11 (n=11)"]
     y-axis "Success %" 0 --> 100
-    bar [100, 78, 68, 100, 60, 86, 57, 78, 81, 50, 100, 100, 100]
+    bar [100, 78, 68, 100, 60, 86, 57, 78, 81, 50, 100, 100, 100, 100]
 ```
 
 > bars before 10/26 count triage runs as implementations (#400)
@@ -29,9 +27,9 @@ xychart-beta horizontal
 ```mermaid
 xychart-beta horizontal
     title "Weekly Avg Cost/PR (2026)"
-    x-axis ["7/19 (n=2)", "7/26 (n=9)", "8/2 (n=19)", "8/9 (n=3)", "9/6 (n=15)", "9/13 (n=14)", "9/20 (n=70)", "9/27 (n=32)", "10/4 (n=70)", "10/11 (n=2)", "11/8 (n=1)", "11/15 (n=12)", "11/29 (n=15)"]
+    x-axis ["7/19 (n=2)", "7/26 (n=9)", "8/2 (n=19)", "8/9 (n=3)", "9/6 (n=15)", "9/13 (n=14)", "9/20 (n=70)", "9/27 (n=32)", "10/4 (n=70)", "10/11 (n=2)", "11/8 (n=1)", "11/15 (n=12)", "11/29 (n=15)", "12/11 (n=11)"]
     y-axis "Cost ($)" 0 --> 3
-    bar [0.61, 0.55, 0.81, 0.28, 0.97, 1.04, 2.00, 1.04, 1.60, 0.26, 1.88, 1.32, 0.73]
+    bar [0.61, 0.55, 0.81, 0.28, 0.97, 1.04, 2.00, 1.04, 1.60, 0.26, 1.88, 1.32, 0.73, 1.09]
 ```
 
 > bars before 10/26 count triage runs as implementations (#400)
@@ -40,7 +38,7 @@ xychart-beta horizontal
 %%{init: {'theme': 'base', 'themeVariables': {'pie1': '#4CAF50', 'pie2': '#2196F3', 'pie3': '#FF9800', 'pie4': '#E91E63', 'pie5': '#9C27B0', 'pie6': '#00BCD4', 'pieTitleTextColor': '#aaa', 'pieLegendTextColor': '#aaa', 'pieSectionTextColor': '#fff'}}}%%
 pie title Attempt Distribution by Module
     "other (75%, 13 impl)" : 13
-    "src/autoloop/ (89%, 203 impl)" : 203
+    "src/autoloop/ (90%, 214 impl)" : 214
 ```
 
 ## Per-Module Breakdown
@@ -48,7 +46,7 @@ pie title Attempt Distribution by Module
 | Module | Success | Avg Cost | Impl | Auto-merge ready? |
 |--------|---------|----------|------|--------------------|
 | other | insufficient data (n=12 runs) | insufficient data (n=12 runs) | 13 | No |
-| src/autoloop/ | 89% (n=192 runs) | $1.68 (n=192 runs) | 203 | No |
+| src/autoloop/ | 90% (n=203 runs) | $1.64 (n=203 runs) | 214 | No |
 
 ## Trend
 
@@ -132,6 +130,16 @@ pie title Attempt Distribution by Module
 | 2026-11-29 | 14 | 100% | $0.81 | 0% |
 | 2026-11-30 | 0 | — | — | — |
 | 2026-12-01 | 0 | — | — | — |
+| 2026-12-02 | 0 | — | — | — |
+| 2026-12-03 | 0 | — | — | — |
+| 2026-12-04 | 0 | — | — | — |
+| 2026-12-05 | 0 | — | — | — |
+| 2026-12-06 | 0 | — | — | — |
+| 2026-12-07 | 0 | — | — | — |
+| 2026-12-08 | 2 | — | $1.78 | — |
+| 2026-12-09 | 1 | 100% | $0.00 | 0% |
+| 2026-12-10 | 1 | — | $1.77 | — |
+| 2026-12-11 | 7 | 100% | $1.05 | 0% |
 
 > Baseline break at 2026-10-26: earlier snapshots counted triage runs as implementations (#400), so their first-attempt and cost values are not comparable with later rows.
 
