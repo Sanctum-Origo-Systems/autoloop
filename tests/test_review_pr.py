@@ -843,6 +843,176 @@ class TestReviewPrIssueTypeDetection:
         assert result["success"] is True
 
 
+def _run_review_capturing(pr_data, overrides=None, review_json=None):
+    """Run review_pr and return (prompt passed to run_claude, list of PR comment bodies)."""
+    if review_json is None:
+        review_json = json.dumps({"approved": True, "summary": "ok"})
+    dispatch = _make_dispatcher(pr_data, overrides)
+    all_calls = []
+
+    def tracking_dispatch(*args, **kwargs):
+        all_calls.append(args[0] if args else kwargs.get("args", []))
+        return dispatch(*args, **kwargs)
+
+    with (
+        patch("subprocess.run", side_effect=tracking_dispatch),
+        patch(
+            "autoloop.claude_runner.run_claude",
+            return_value=_claude_result(text=review_json),
+        ) as mock_claude,
+    ):
+        result = review_pr(42, _cfg())
+
+    comments = [
+        c[c.index("--body") + 1]
+        for c in all_calls
+        if isinstance(c, list) and c[:3] == ["gh", "pr", "comment"]
+    ]
+    return result, mock_claude.call_args[0][0], comments
+
+
+class TestReviewPrPromptUsesLinkedIssue:
+    """Regression for #591: the review prompt carries the linked issue, not the PR body."""
+
+    PR_DATA = json.dumps(
+        {
+            "headRefName": "autoloop/77-add-gadget",
+            "title": "feat: add gadget (#77)",
+            "body": "Closes #77\n\n## Summary\nAdds the gadget. All tests pass.",
+        }
+    )
+
+    def test_prompt_contains_issue_number_title_and_body(self):
+        issue_data = json.dumps(
+            {
+                "title": "Add gadget",
+                "body": "## Acceptance criteria\n- [ ] Gadget logs its serial number",
+            }
+        )
+        _, prompt, _ = _run_review_capturing(
+            self.PR_DATA,
+            {
+                ("gh", "issue", "view"): _ok(stdout=issue_data),
+                ("git", "diff", "--name-only"): _ok(stdout="tests/test_gadget.py"),
+            },
+        )
+        assert "Issue #77: Add gadget" in prompt
+        # The criterion is in the issue but not the PR description.
+        assert "Gadget logs its serial number" in prompt
+        assert "Gadget logs its serial number" not in json.loads(self.PR_DATA)["body"]
+
+    def test_prompt_labels_pr_description_and_never_uses_pr_number_as_issue(self):
+        issue_data = json.dumps({"title": "Add gadget", "body": "- [ ] criterion"})
+        _, prompt, _ = _run_review_capturing(
+            self.PR_DATA, {("gh", "issue", "view"): _ok(stdout=issue_data)}
+        )
+        assert "Issue #42" not in prompt
+        assert "PR description (written by the PR author; this is not the issue):" in prompt
+        assert "Adds the gadget. All tests pass." in prompt
+
+    def test_issue_view_requests_title_and_body(self):
+        issue_data = json.dumps({"title": "Add gadget", "body": ""})
+        dispatch = _make_dispatcher(self.PR_DATA, {("gh", "issue", "view"): _ok(stdout=issue_data)})
+        all_calls = []
+
+        def tracking_dispatch(*args, **kwargs):
+            all_calls.append(args[0])
+            return dispatch(*args, **kwargs)
+
+        with (
+            patch("subprocess.run", side_effect=tracking_dispatch),
+            patch(
+                "autoloop.claude_runner.run_claude",
+                return_value=_claude_result(text=json.dumps({"approved": True})),
+            ),
+        ):
+            review_pr(42, _cfg())
+
+        issue_view = next(c for c in all_calls if c[:3] == ["gh", "issue", "view"])
+        assert issue_view[issue_view.index("--json") + 1] == "title,body"
+
+    def test_linked_issue_comment_has_no_unavailable_note(self):
+        issue_data = json.dumps({"title": "Add gadget", "body": "- [ ] criterion"})
+        _, prompt, comments = _run_review_capturing(
+            self.PR_DATA, {("gh", "issue", "view"): _ok(stdout=issue_data)}
+        )
+        assert "not available" not in prompt
+        assert all("not available" not in c for c in comments)
+
+    def test_no_linked_issue_says_criteria_unavailable(self):
+        pr_data = json.dumps(
+            {"headRefName": "fix/42", "title": "Fix bug", "body": "Just a PR, no issue link"}
+        )
+        result, prompt, comments = _run_review_capturing(pr_data)
+        assert result["success"] is True
+        assert "acceptance criteria were not available" in prompt
+        assert "no linked issue" in prompt
+        assert "Issue #42" not in prompt
+        assert "Just a PR, no issue link" in prompt
+        assert len(comments) == 1
+        assert "acceptance criteria were not available" in comments[0]
+
+    def test_issue_view_failure_says_criteria_unavailable(self):
+        result, prompt, comments = _run_review_capturing(
+            self.PR_DATA, {("gh", "issue", "view"): _ok(returncode=1)}
+        )
+        assert "acceptance criteria were not available" in prompt
+        assert "fetching issue #77 failed" in prompt
+        assert "Issue #77:" not in prompt
+        assert len(comments) == 1
+        assert "acceptance criteria were not available" in comments[0]
+
+    def test_issue_view_invalid_json_says_criteria_unavailable(self):
+        _, prompt, comments = _run_review_capturing(
+            self.PR_DATA, {("gh", "issue", "view"): _ok(stdout="not json")}
+        )
+        assert "acceptance criteria were not available" in prompt
+        assert "acceptance criteria were not available" in comments[0]
+
+    def test_failed_review_comment_also_says_criteria_unavailable(self):
+        review_json = json.dumps({"approved": False, "issues": ["bad"], "summary": "no"})
+        result, _, comments = _run_review_capturing(
+            self.PR_DATA, {("gh", "issue", "view"): _ok(returncode=1)}, review_json
+        )
+        assert result["success"] is False
+        assert "Semantic review failed" in comments[0]
+        assert "acceptance criteria were not available" in comments[0]
+
+
+class TestReviewPrPassedCommentSummary:
+    """The passing comment carries the reviewer's summary so caveats are visible."""
+
+    PR_DATA = json.dumps({"headRefName": "fix/42", "title": "Fix bug", "body": ""})
+
+    def test_passed_comment_includes_summary(self):
+        caveat = "No defects found, but I could not see the issue text."
+        _, _, comments = _run_review_capturing(
+            self.PR_DATA, review_json=json.dumps({"approved": True, "summary": caveat})
+        )
+        assert len(comments) == 1
+        assert comments[0].startswith("**Review passed:**")
+        assert f"**Reviewer summary:** {caveat}" in comments[0]
+
+    @pytest.mark.parametrize(
+        "review_json",
+        [
+            json.dumps({"approved": True, "summary": ""}),
+            json.dumps({"approved": True}),
+            json.dumps({"approved": True, "summary": None}),
+        ],
+    )
+    def test_passed_comment_without_summary_is_valid(self, review_json):
+        result, _, comments = _run_review_capturing(self.PR_DATA, review_json=review_json)
+        assert result["success"] is True
+        assert len(comments) == 1
+        assert comments[0].startswith(
+            "**Review passed:** mutation gate and semantic review both passed."
+        )
+        assert "Reviewer summary" not in comments[0]
+        assert "None" not in comments[0]
+        assert "**Review cost:**" in comments[0]
+
+
 class TestReviewPrJevShadow:
     """Verify Jev auto-merge shadow fires from the standalone review-pr path."""
 

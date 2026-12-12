@@ -1183,9 +1183,8 @@ def verify_implementation(
 REVIEW_PROMPT = """\
 Review this implementation against the original issue.
 
-Issue #{number}: {title}
-{issue_body}
-
+{issue_section}
+{pr_description_section}
 Files changed in this PR ({file_count} files):
 {changed_files}
 
@@ -1210,6 +1209,31 @@ Respond with JSON only:
   "summary": "one line"
 }}
 """
+
+
+ISSUE_UNAVAILABLE_NOTE = "The acceptance criteria were not available for this review"
+
+
+def format_issue_section(number: int, title: str, body: str) -> str:
+    """Format the linked issue for the review prompt."""
+    return f"Issue #{number}: {title}\n{body or ''}"
+
+
+def format_missing_issue_section(reason: str) -> str:
+    """Tell the reviewer that the linked issue could not be loaded, and why."""
+    return (
+        f"Linked issue: not available ({reason}).\n"
+        f"{ISSUE_UNAVAILABLE_NOTE}. Do not treat the PR description as the issue, "
+        "and say in your summary that the acceptance criteria were not checked."
+    )
+
+
+def format_pr_description_section(body: str) -> str:
+    """Format the PR description as its own labelled section of the review prompt."""
+    return (
+        "\nPR description (written by the PR author; this is not the issue):\n"
+        f"{body or '(empty)'}\n"
+    )
 
 
 def build_changed_files_manifest(file_list: list[str]) -> str:
@@ -1291,9 +1315,10 @@ def review_implementation(
     changed_files = [f for f in name_only.strip().split("\n") if f]
 
     prompt = REVIEW_PROMPT.format(
-        number=issue["number"],
-        title=issue["title"],
-        issue_body=issue.get("body", "") or "",
+        issue_section=format_issue_section(
+            issue["number"], issue["title"], issue.get("body", "") or ""
+        ),
+        pr_description_section="",
         changed_files=build_changed_files_manifest(changed_files),
         file_count=len(changed_files),
         diff=diff[:8000],

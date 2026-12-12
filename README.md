@@ -378,8 +378,8 @@ autoloop review-pr 42
 Runs the review stage on an existing PR without merging:
 1. Checks out the PR branch
 2. Runs the mutation gate (tests, lint, test-file check)
-3. Runs a semantic review via Claude using the `review_model`
-4. Posts findings as a PR comment
+3. Runs a semantic review via Claude using the `review_model`. The prompt contains the linked issue (number, title and body), plus the PR description in its own section. If the PR has no linked issue, or the issue can't be fetched, the prompt and the PR comment both say that the acceptance criteria were not available.
+4. Posts findings as a PR comment. A passing review's comment includes the reviewer's one-line summary.
 5. Applies the `needs-human` label if either gate or review fails
 
 Use this to get automated review feedback on PRs that were opened manually or by external contributors. The command never merges — you always make the final call.
