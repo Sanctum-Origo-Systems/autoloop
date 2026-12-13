@@ -594,9 +594,14 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         branch = pr_data["headRefName"]
         body = pr_data.get("body", "") or ""
 
+        # issue_body falls back to the PR description for issue-type detection and Jev,
+        # but the review prompt only ever labels the real issue as the issue.
         issue_body = body
+        issue_section = None
+        missing_issue_reason = "no linked issue found in the PR title or description"
         linked_issue = impl.extract_linked_issue_number(pr_data.get("title", ""), body)
         if linked_issue:
+            missing_issue_reason = f"fetching issue #{linked_issue} failed"
             issue_view = subprocess.run(
                 [
                     "gh",
@@ -606,14 +611,28 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
                     "--repo",
                     cfg.repo,
                     "--json",
-                    "body",
+                    "title,body",
                 ],
                 capture_output=True,
                 text=True,
             )
             if issue_view.returncode == 0:
-                issue_data = json.loads(issue_view.stdout)
-                issue_body = issue_data.get("body", "") or ""
+                try:
+                    issue_data = json.loads(issue_view.stdout)
+                except json.JSONDecodeError:
+                    issue_data = None
+                if isinstance(issue_data, dict):
+                    issue_body = issue_data.get("body", "") or ""
+                    issue_section = impl.format_issue_section(
+                        linked_issue, issue_data.get("title", "") or "", issue_body
+                    )
+        missing_issue_note = ""
+        if issue_section is None:
+            issue_section = impl.format_missing_issue_section(missing_issue_reason)
+            missing_issue_note = (
+                f"\n\n**Note:** {impl.ISSUE_UNAVAILABLE_NOTE} ({missing_issue_reason}); "
+                "the semantic review checked the diff and PR description only."
+            )
 
         gate_passed, gate_errors = impl.verify_implementation(
             branch, issue_body=issue_body, title=pr_data.get("title", ""), repo_dir=repo_dir
@@ -633,9 +652,8 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         changed_files = [f for f in name_only.strip().split("\n") if f]
 
         prompt = impl.REVIEW_PROMPT.format(
-            number=pr_number,
-            title=pr_data["title"],
-            issue_body=body,
+            issue_section=issue_section,
+            pr_description_section=impl.format_pr_description_section(body),
             changed_files=impl.build_changed_files_manifest(changed_files),
             file_count=len(changed_files),
             diff=diff[: cfg.diff_truncation],
@@ -677,7 +695,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         success = not findings
 
         if findings:
-            comment = "\n\n".join(findings) + cost_line
+            comment = "\n\n".join(findings) + missing_issue_note + cost_line
             subprocess.run(
                 [
                     "gh",
@@ -705,8 +723,14 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
                 capture_output=True,
             )
         else:
+            # On approval, review_feedback is the reviewer's one-line summary.
+            summary = str(review_feedback or "").strip()
+            summary_line = f"\n\n**Reviewer summary:** {summary}" if summary else ""
             comment = (
-                "**Review passed:** mutation gate and semantic review both passed." + cost_line
+                "**Review passed:** mutation gate and semantic review both passed."
+                + summary_line
+                + missing_issue_note
+                + cost_line
             )
             subprocess.run(
                 [

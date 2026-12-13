@@ -43,6 +43,9 @@ from autoloop.implement_issue import (
     ensure_worktree,
     extract_linked_issue_number,
     find_protected_changes,
+    format_issue_section,
+    format_missing_issue_section,
+    format_pr_description_section,
     get_issue_by_number,
     has_design_comment,
     has_needs_design_label,
@@ -2170,6 +2173,60 @@ def test_review_implementation_includes_file_manifest(monkeypatch):
     assert "tests/test_foo.py" in prompt_str
     assert "2 files" in prompt_str
     assert "ONLY report issues" in prompt_str
+
+
+def test_review_implementation_prompt_contains_issue_number_title_and_body(monkeypatch):
+    """Regression for #591: the shared prompt still carries the real issue."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(impl_model="haiku"))
+    captured = {}
+
+    def fake_claude(prompt, *args, **kwargs):
+        captured["prompt"] = prompt
+        return ClaudeResult(
+            text='{"approved": true, "issues": [], "summary": "ok"}',
+            cost_usd=0,
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=0,
+            cache_creation_tokens=0,
+            success=True,
+        )
+
+    monkeypatch.setattr(
+        implement_issue.subprocess,
+        "run",
+        lambda *a, **k: type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})(),
+    )
+    monkeypatch.setattr(implement_issue, "run_claude", fake_claude)
+    review_implementation(
+        {"number": 314, "title": "Add gadget", "body": "- [ ] Gadget logs its id"},
+        "branch",
+    )
+
+    prompt = captured["prompt"]
+    assert "Issue #314: Add gadget" in prompt
+    assert "- [ ] Gadget logs its id" in prompt
+    assert "PR description" not in prompt
+
+
+def test_format_issue_section():
+    assert format_issue_section(7, "Title", "Body text") == "Issue #7: Title\nBody text"
+    assert format_issue_section(7, "Title", "") == "Issue #7: Title\n"
+
+
+def test_format_missing_issue_section_states_criteria_unavailable():
+    section = format_missing_issue_section("no linked issue")
+    assert "no linked issue" in section
+    assert "acceptance criteria were not available" in section
+    assert "Issue #" not in section
+
+
+def test_format_pr_description_section_labels_description():
+    section = format_pr_description_section("All tests pass")
+    assert "PR description" in section
+    assert "not the issue" in section
+    assert "All tests pass" in section
+    assert "(empty)" in format_pr_description_section("")
 
 
 def test_review_implementation_uses_gh_pr_diff_when_pr_number_given(monkeypatch):
