@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
 
 from autoloop.fix_pr import (
     COMMENT_PREFIX,
@@ -405,7 +408,7 @@ def test_verify_passes():
     def fake_run(cmd, **kwargs):
         return _ok(stdout="all tests passed")
 
-    with patch("autoloop.fix_pr.subprocess.run", fake_run):
+    with patch("autoloop.fix_pr.run_shell", fake_run):
         passed, output = verify(_cfg(), _REPO_DIR)
 
     assert passed is True
@@ -416,7 +419,7 @@ def test_verify_fails():
     def fake_run(cmd, **kwargs):
         return _ok(returncode=1, stdout="FAILED test_x")
 
-    with patch("autoloop.fix_pr.subprocess.run", fake_run):
+    with patch("autoloop.fix_pr.run_shell", fake_run):
         passed, output = verify(_cfg(), _REPO_DIR)
 
     assert passed is False
@@ -430,11 +433,11 @@ def test_verify_uses_cfg_verify_cmd():
         captured["kwargs"] = kwargs
         return _ok()
 
-    with patch("autoloop.fix_pr.subprocess.run", fake_run):
+    with patch("autoloop.fix_pr.run_shell", fake_run):
         verify(_cfg(verify_cmd="make test"), _REPO_DIR)
 
     assert captured["cmd"] == "make test"
-    assert captured["kwargs"]["shell"] is True
+    assert captured["kwargs"]["cwd"] == _REPO_DIR
 
 
 def test_verify_uses_cfg_test_timeout():
@@ -444,10 +447,19 @@ def test_verify_uses_cfg_test_timeout():
         captured["timeout"] = kwargs.get("timeout")
         return _ok()
 
-    with patch("autoloop.fix_pr.subprocess.run", fake_run):
+    with patch("autoloop.fix_pr.run_shell", fake_run):
         verify(_cfg(test_timeout=30), _REPO_DIR)
 
     assert captured["timeout"] == 30
+
+
+def test_verify_timeout_kills_test_process(orphan_probe, tmp_path):
+    cfg = _cfg(verify_cmd=orphan_probe.command("grandchild"), test_timeout=2)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        verify(cfg, tmp_path)
+
+    assert orphan_probe.alive() == []
 
 
 # --- lint_check ---
@@ -608,6 +620,7 @@ def test_fix_pr_clean_rebase_no_check_failures(capsys):
         patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
         patch("autoloop.fix_pr.is_behind_main", return_value=True),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
     ):
         result = fix_pr(ctx, 42, cfg)
 
@@ -628,6 +641,7 @@ def test_fix_pr_nothing_to_fix(capsys):
         patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
         patch("autoloop.fix_pr.is_behind_main", return_value=False),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
     ):
         result = fix_pr(ctx, 42, cfg)
 
@@ -683,6 +697,7 @@ def test_fix_pr_conflicts_resolved(capsys):
         patch("autoloop.fix_pr.is_behind_main", return_value=True),
         patch("autoloop.fix_pr.resolve_conflicts_with_claude", return_value=True),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
     ):
         result = fix_pr(ctx, 42, cfg)
 
@@ -712,6 +727,7 @@ def test_fix_pr_conflict_resolution_fails(capsys):
         patch("autoloop.fix_pr.is_behind_main", return_value=True),
         patch("autoloop.fix_pr.resolve_conflicts_with_claude", return_value=False),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
     ):
         result = fix_pr(ctx, 42, cfg)
 
@@ -742,6 +758,7 @@ def test_fix_pr_lint_failure_auto_fixed(capsys):
         ),
         patch("autoloop.fix_pr.is_behind_main", return_value=False),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
     ):
         result = fix_pr(ctx, 42, cfg)
 
@@ -773,6 +790,7 @@ def test_fix_pr_test_failure_claude_fixes(capsys):
         patch("autoloop.fix_pr.is_behind_main", return_value=False),
         patch("autoloop.fix_pr.fix_checks_with_claude", return_value=True),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
     ):
         result = fix_pr(ctx, 42, cfg)
 
@@ -796,6 +814,7 @@ def test_fix_pr_push_failure(capsys):
         patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
         patch("autoloop.fix_pr.is_behind_main", return_value=True),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
     ):
         result = fix_pr(ctx, 42, cfg)
 
@@ -842,6 +861,7 @@ def test_fix_pr_posts_success_comment_on_rebase(capsys):
         patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
         patch("autoloop.fix_pr.is_behind_main", return_value=True),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
         patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a)),
     ):
         result = fix_pr(ctx, 42, cfg)
@@ -884,6 +904,7 @@ def test_fix_pr_posts_success_comment_with_conflict_resolution(capsys):
         patch("autoloop.fix_pr.is_behind_main", return_value=True),
         patch("autoloop.fix_pr.resolve_conflicts_with_claude", return_value=True),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
         patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a)),
     ):
         result = fix_pr(ctx, 42, cfg)
@@ -920,6 +941,7 @@ def test_fix_pr_posts_success_comment_with_check_fix(capsys):
         patch("autoloop.fix_pr.is_behind_main", return_value=False),
         patch("autoloop.fix_pr.fix_checks_with_claude", return_value=True),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
         patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a)),
     ):
         result = fix_pr(ctx, 42, cfg)
@@ -972,6 +994,7 @@ def test_fix_pr_posts_failure_comment_on_rebase_fail(capsys):
         patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
         patch("autoloop.fix_pr.is_behind_main", return_value=True),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
         patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a)),
     ):
         result = fix_pr(ctx, 42, cfg)
@@ -1009,6 +1032,7 @@ def test_fix_pr_posts_failure_comment_on_rebase_fail_with_conflicts(capsys):
         patch("autoloop.fix_pr.is_behind_main", return_value=True),
         patch("autoloop.fix_pr.resolve_conflicts_with_claude", return_value=False),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
         patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a)),
     ):
         result = fix_pr(ctx, 42, cfg)
@@ -1037,6 +1061,7 @@ def test_fix_pr_posts_failure_comment_on_checks_fail(capsys):
         patch("autoloop.fix_pr.is_behind_main", return_value=False),
         patch("autoloop.fix_pr.fix_checks_with_claude", return_value=False),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
         patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a)),
     ):
         result = fix_pr(ctx, 42, cfg)
@@ -1066,6 +1091,7 @@ def test_fix_pr_posts_failure_comment_on_push_fail(capsys):
         patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
         patch("autoloop.fix_pr.is_behind_main", return_value=True),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
         patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a)),
     ):
         result = fix_pr(ctx, 42, cfg)
@@ -1112,6 +1138,7 @@ def test_fix_pr_no_comment_when_nothing_to_fix(capsys):
         patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
         patch("autoloop.fix_pr.is_behind_main", return_value=False),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
         patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a)),
     ):
         result = fix_pr(ctx, 42, cfg)
@@ -1276,6 +1303,7 @@ def test_fix_pr_worktree_uses_worktree_path(tmp_path, capsys):
         patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
         patch("autoloop.fix_pr.is_behind_main", return_value=False),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
     ):
         result = fix_pr(ctx, 42, cfg)
 

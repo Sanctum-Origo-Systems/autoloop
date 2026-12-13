@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autoloop.config import AutoLoopConfig
+from autoloop.shell import run_shell
 
 MODULE_PLACEHOLDER = "<module>"
 
@@ -301,9 +302,8 @@ def _test_run_failed(command: str, repo_dir: Path, timeout: int) -> bool:
     with tempfile.TemporaryDirectory(prefix="autoloop-pycache-") as pycache:
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": pycache}
         try:
-            result = subprocess.run(
+            result = run_shell(
                 command,
-                shell=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 cwd=repo_dir,

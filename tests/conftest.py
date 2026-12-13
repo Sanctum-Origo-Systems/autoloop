@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import shlex
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -136,6 +139,83 @@ def repo_ctx(tmp_path: Path) -> RepoContext:
         patch("autoloop.config.subprocess.run", return_value=completed),
     ):
         return RepoContext(repo_dir=tmp_path)
+
+
+_PROBE_SCRIPT = """\
+import os, signal, subprocess, sys, time
+pid_file, grandchild, ignore_sigterm = sys.argv[1], "grandchild" in sys.argv, "nosigterm" in sys.argv
+if ignore_sigterm:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+pids = [os.getpid()]
+if grandchild:
+    pids.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"]).pid)
+with open(pid_file + ".tmp", "w") as f:
+    f.write(" ".join(map(str, pids)))
+os.replace(pid_file + ".tmp", pid_file)
+time.sleep(30)
+"""
+
+
+def _pid_alive(pid: int) -> bool:
+    """True if `pid` is running; a zombie awaiting its reaper counts as gone."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return True
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+class OrphanProbe:
+    """Build a shell command whose child sleeps past any short timeout and records its PIDs."""
+
+    def __init__(self, root: Path):
+        self.script = root / "orphan_probe.py"
+        self.script.write_text(_PROBE_SCRIPT)
+        self.pid_file = root / "orphan_probe.pids"
+
+    def command(self, *flags: str) -> str:
+        """A compound shell command, so the shell cannot exec the child in its own place."""
+        args = shlex.join([sys.executable, str(self.script), str(self.pid_file), *flags])
+        return f"{args} && true"
+
+    def wait_started(self, timeout: float = 10) -> None:
+        deadline = time.monotonic() + timeout
+        while not self.pid_file.exists():
+            assert time.monotonic() < deadline, "probe never started"
+            time.sleep(0.02)
+
+    def pids(self) -> list[int]:
+        if not self.pid_file.exists():
+            return []
+        return [int(p) for p in self.pid_file.read_text().split()]
+
+    def alive(self, settle: float = 5) -> list[int]:
+        """PIDs still running after giving the reaper up to `settle` seconds."""
+        pids = self.pids()
+        assert pids, "probe never started"
+        deadline = time.monotonic() + settle
+        while (alive := [p for p in pids if _pid_alive(p)]) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        return alive
+
+    def kill(self) -> None:
+        for pid in self.pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+@pytest.fixture()
+def orphan_probe(tmp_path: Path):
+    """An OrphanProbe whose processes are killed at teardown if a test left them running."""
+    probe = OrphanProbe(tmp_path)
+    yield probe
+    probe.kill()
 
 
 @pytest.fixture()

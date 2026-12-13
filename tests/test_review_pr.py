@@ -14,6 +14,15 @@ from autoloop.cli import _run_jev_shadow, main, review_pr
 from autoloop.config import AutoLoopConfig, RepoContext
 
 
+@pytest.fixture(autouse=True)
+def _shell_via_subprocess_run(monkeypatch):
+    """Send verify_cmd runs through subprocess.run, which these tests replace with a fake."""
+    monkeypatch.setattr(
+        "autoloop.implement_issue.run_shell",
+        lambda cmd, **kw: subprocess.run(cmd, shell=True, **kw),
+    )
+
+
 def _cfg(**overrides):
     defaults = {
         "repo": "acme-corp/widget",

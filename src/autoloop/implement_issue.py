@@ -30,6 +30,7 @@ from autoloop.mutation import (
 )
 from autoloop.prune import delete_branch, format_report, prune, remove_worktree
 from autoloop.review_queue import parse_dependency_numbers, refresh_review_queue
+from autoloop.shell import run_shell
 
 cfg = None
 
@@ -1019,9 +1020,8 @@ def mutation_gate(
             )
         for f in added:
             os.remove(base / f)
-        result = subprocess.run(
+        result = run_shell(
             cfg.verify_cmd,
-            shell=True,
             capture_output=True,
             text=True,
             cwd=repo_dir,
@@ -1138,9 +1138,8 @@ def verify_implementation(
         text=True,
         cwd=cwd,
     )
-    tests = subprocess.run(
+    tests = run_shell(
         cfg.verify_cmd,
-        shell=True,
         capture_output=True,
         text=True,
         cwd=cwd,
