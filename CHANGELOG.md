@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.23.1
+
+Two fixes. A test command that times out no longer leaves its test process running: the mutation runner and the `verify_cmd` runs in implement and fix-pr now start the command in its own process group and kill the whole group on timeout or interrupt. Before, only the shell was killed, so a mutant that made a loop endless could leave pytest running with no limit on time or memory. `review-pr` now gives the reviewer the linked issue, labelled as the issue, with the PR description in its own section. If the issue can't be loaded, the prompt and the PR comment say the acceptance criteria were not checked. A passing review's comment includes the reviewer's summary.
+
+### Implement
+- fix: kill the whole process group when a test command times out, in the mutation runner and the `verify_cmd` runs of implement and fix-pr (#590) ($2.22)
+
+### Review
+- fix: `review-pr` gives the reviewer the linked issue instead of the PR description, and the passing comment includes the reviewer's summary (#591) ($1.15)
+
+### Docs
+- docs: README install examples and the `templates/autoloop-cleanup.yml` pin point at v0.23.1.
+
+Total: 2 PRs, $3.37
+
 ## v0.23.0
 
 Two opt-in features from running AutoLoop on a consumer repo. The changed-lines mutation stage mutates only the lines a PR changed and reruns the tests, so it catches tests that call new code without checking what it does. It reports surviving mutants in the review comment, and with a non-zero `mutation.threshold` it fails the gate and asks the auto-fix round for a test that kills each survivor. Spec sections let an issue reference part of a committed spec with a `Spec: <path>#<section>` line, and triage and implement add that section to their prompts. Triage and `preflight` also flag issue bodies that implement would cut off at `spec_truncation`. Implement now compares branches with their merge base on `origin/main` instead of the local `main`. The dependency check works again on older `gh` releases.
