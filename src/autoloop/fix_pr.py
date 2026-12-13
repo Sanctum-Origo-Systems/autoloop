@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from autoloop.shell import run_shell
+
 if TYPE_CHECKING:
     from autoloop.config import AutoLoopConfig, RepoContext
 
@@ -261,9 +263,8 @@ def fix_checks_with_claude(
 
 def verify(cfg: AutoLoopConfig, repo_dir: Path) -> tuple[bool, str]:
     """Run verify_cmd and return (passed, output)."""
-    result = subprocess.run(
+    result = run_shell(
         cfg.verify_cmd,
-        shell=True,
         capture_output=True,
         text=True,
         cwd=repo_dir,

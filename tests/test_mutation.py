@@ -522,14 +522,14 @@ class TestStaleBytecode:
             Mutant("calc.py", "is_positive", 2, "comparison `>` -> `<=` (copy)", self.MUTATED),
         ]
         envs: list[dict[str, str]] = []
-        real_run = subprocess.run
+        real_run = mutation.run_shell
 
         def recording_run(*args, **kwargs):
             envs.append(kwargs["env"])
             return real_run(*args, **kwargs)
 
         cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"))
-        with patch("autoloop.mutation.subprocess.run", side_effect=recording_run):
+        with patch("autoloop.mutation.run_shell", side_effect=recording_run):
             result = run_mutants(mutants, repo, cfg)
 
         assert result.killed == 2
@@ -545,19 +545,19 @@ class TestStaleBytecode:
 class TestCommandChoice:
     def test_test_cmd_overrides_verify_cmd(self, repo):
         cfg = AutoLoopConfig(verify_cmd="verify-all", mutation_test_cmd="mutant-tests")
-        with patch("autoloop.mutation.subprocess.run", side_effect=_ok) as run:
+        with patch("autoloop.mutation.run_shell", side_effect=_ok) as run:
             run_mutants(_fake_mutants(1), repo, cfg)
         assert run.call_args.args[0] == "mutant-tests"
         assert run.call_args.kwargs["cwd"] == repo
 
     def test_verify_cmd_used_when_test_cmd_empty(self, repo):
         cfg = AutoLoopConfig(verify_cmd="verify-all", mutation_test_cmd="")
-        with patch("autoloop.mutation.subprocess.run", side_effect=_ok) as run:
+        with patch("autoloop.mutation.run_shell", side_effect=_ok) as run:
             run_mutants(_fake_mutants(1), repo, cfg)
         assert run.call_args.args[0] == "verify-all"
 
     def test_timeout_passed_to_subprocess(self, repo):
-        with patch("autoloop.mutation.subprocess.run", side_effect=_ok) as run:
+        with patch("autoloop.mutation.run_shell", side_effect=_ok) as run:
             run_mutants(_fake_mutants(1), repo, AutoLoopConfig(mutation_timeout=7))
         assert run.call_args.kwargs["timeout"] == 7
 
@@ -565,7 +565,7 @@ class TestCommandChoice:
 class TestMaxMutantsBudget:
     def test_extra_mutants_skipped_not_survivors(self, repo):
         mutants = _fake_mutants(5)
-        with patch("autoloop.mutation.subprocess.run", side_effect=_ok) as run:
+        with patch("autoloop.mutation.run_shell", side_effect=_ok) as run:
             result = run_mutants(mutants, repo, AutoLoopConfig(mutation_max_mutants=2))
         assert run.call_count == 2
         assert result.survived == 2
@@ -590,6 +590,28 @@ class TestTimeout:
         assert result.survivors == [Survivor("mod.py", MODULE_PLACEHOLDER, "constant 1 -> 2")]
         assert _snapshot(repo) == before
 
+    @pytest.mark.parametrize(
+        "flags", [(), ("grandchild", "nosigterm")], ids=["child", "grandchild-ignores-sigterm"]
+    )
+    def test_timed_out_run_leaves_no_process(self, orphan_probe, tmp_path, flags):
+        assert mutation._test_run_failed(orphan_probe.command(*flags), tmp_path, 2) is True
+        assert orphan_probe.alive() == []
+
+    def test_mutant_timeout_kills_test_process_and_restores_file(self, repo, orphan_probe):
+        _commit(repo)
+        before = _snapshot(repo)
+        cfg = AutoLoopConfig(mutation_test_cmd=orphan_probe.command(), mutation_timeout=2)
+        result = run_mutants(_add_mutants(), repo, cfg)
+        assert result.killed == 1
+        assert orphan_probe.alive() == []
+        assert _snapshot(repo) == before
+
+
+class TestTestRunFailed:
+    @pytest.mark.parametrize(("command", "failed"), [("exit 0", False), ("exit 1", True)])
+    def test_exit_code(self, tmp_path, command, failed):
+        assert mutation._test_run_failed(command, tmp_path, 10) is failed
+
 
 class TestKillRate:
     @pytest.mark.parametrize(("threshold", "passed"), [(80, False), (50, True), (0, True)])
@@ -600,7 +622,7 @@ class TestKillRate:
             return subprocess.CompletedProcess(args, next(codes))
 
         cfg = AutoLoopConfig(mutation_threshold=threshold)
-        with patch("autoloop.mutation.subprocess.run", side_effect=run):
+        with patch("autoloop.mutation.run_shell", side_effect=run):
             result = run_mutants(_fake_mutants(2), repo, cfg)
         assert result.killed == 1
         assert result.survived == 1
@@ -608,7 +630,7 @@ class TestKillRate:
         assert result.passed is passed
 
     def test_no_mutants(self, repo):
-        with patch("autoloop.mutation.subprocess.run") as run:
+        with patch("autoloop.mutation.run_shell") as run:
             result = run_mutants([], repo, AutoLoopConfig(mutation_threshold=80))
         run.assert_not_called()
         assert result.kill_rate == 1.0
@@ -627,7 +649,7 @@ class TestWorktreeRestored:
     def test_unchanged_when_test_run_raises(self, repo):
         _commit(repo)
         before = _snapshot(repo)
-        with patch("autoloop.mutation.subprocess.run", side_effect=RuntimeError("boom")):
+        with patch("autoloop.mutation.run_shell", side_effect=RuntimeError("boom")):
             with pytest.raises(RuntimeError, match="boom"):
                 run_mutants(_add_mutants(), repo, AutoLoopConfig())
         assert _snapshot(repo) == before
@@ -636,7 +658,7 @@ class TestWorktreeRestored:
         _commit(repo)
         before = _snapshot(repo)
         timeout = subprocess.TimeoutExpired("tests", 1)
-        with patch("autoloop.mutation.subprocess.run", side_effect=timeout):
+        with patch("autoloop.mutation.run_shell", side_effect=timeout):
             result = run_mutants(_add_mutants(), repo, AutoLoopConfig())
         assert result.killed == 1
         assert _snapshot(repo) == before
@@ -650,7 +672,7 @@ class TestWorktreeRestored:
             return subprocess.CompletedProcess(args, 0)
 
         mutants = _add_mutants()
-        with patch("autoloop.mutation.subprocess.run", side_effect=run):
+        with patch("autoloop.mutation.run_shell", side_effect=run):
             run_mutants(mutants, repo, AutoLoopConfig())
         assert seen == [mutants[0].source]
         assert (repo / "calc.py").read_text() == ADD_SRC
@@ -664,7 +686,7 @@ class TestUnappliableMutant:
         missing = Mutant("missing.py", "f", 1, "return value -> None", "x = 1\n")
         outside = Mutant("../outside.py", "f", 1, "return value -> None", "x = 1\n")
         good = _fake_mutants(1)[0]
-        with patch("autoloop.mutation.subprocess.run", side_effect=_ok) as run:
+        with patch("autoloop.mutation.run_shell", side_effect=_ok) as run:
             result = run_mutants([missing, outside, good], repo, AutoLoopConfig())
         assert run.call_count == 1
         assert result.errored == [missing, outside]

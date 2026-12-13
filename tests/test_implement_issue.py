@@ -76,6 +76,7 @@ from autoloop.implement_issue import (
     wait_for_ci,
 )
 from autoloop.prune import PruneResult
+from autoloop.shell import run_shell
 
 
 @pytest.fixture(autouse=True)
@@ -88,6 +89,17 @@ def _stub_prune(monkeypatch):
 def _stub_refresh_review_queue(monkeypatch):
     """Keep main() and implement_targeted_issue() from calling gh to rebuild the queue."""
     monkeypatch.setattr(implement_issue, "refresh_review_queue", lambda cfg: None)
+
+
+@pytest.fixture(autouse=True)
+def _shell_via_subprocess_run(monkeypatch):
+    """Send verify_cmd runs through subprocess.run, which most tests here replace with a fake.
+
+    Tests of the real process handling patch `run_shell` back to `autoloop.shell.run_shell`.
+    """
+    monkeypatch.setattr(
+        implement_issue, "run_shell", lambda cmd, **kw: subprocess.run(cmd, shell=True, **kw)
+    )
 
 
 def _test_cfg(**overrides):
@@ -1094,6 +1106,20 @@ def test_verify_implementation_uses_cfg_verify_cmd_with_shell(monkeypatch):
     assert len(ruff_calls) == 0
 
     assert valid is True
+
+
+def test_verify_implementation_timeout_kills_test_process(monkeypatch, orphan_probe, tmp_path):
+    monkeypatch.setattr(implement_issue, "run_shell", run_shell)
+    monkeypatch.setattr(
+        implement_issue,
+        "cfg",
+        _test_cfg(verify_cmd=orphan_probe.command("grandchild"), test_timeout=2, lint_command=""),
+    )
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        implement_issue.verify_implementation("branch", repo_dir=tmp_path)
+
+    assert orphan_probe.alive() == []
 
 
 def test_verify_implementation_empty_lint_command_skips_lint(monkeypatch):
@@ -3807,6 +3833,38 @@ def test_mutation_gate_rejects_dead_green_test(monkeypatch):
 
     with pytest.raises(RuntimeError, match="tests pass without the implementation"):
         mutation_gate("autoloop/42-feat", "feat")
+
+
+def test_mutation_gate_timeout_kills_test_process_and_restores(monkeypatch, orphan_probe, tmp_path):
+    """A timed-out verify_cmd leaves no process running and the tree is still restored."""
+    monkeypatch.setattr(implement_issue, "run_shell", run_shell)
+    monkeypatch.setattr(
+        implement_issue,
+        "cfg",
+        _test_cfg(
+            test_pattern="tests/*.py",
+            verify_cmd=orphan_probe.command("grandchild", "nosigterm"),
+            test_timeout=2,
+        ),
+    )
+    restore_calls = []
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:3] == ["git", "diff", "--name-status"]:
+            return type("R", (), {"returncode": 0, "stdout": "M\tsrc/app.py\n"})()
+        if cmd[:2] == ["git", "merge-base"]:
+            return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
+        if cmd[:3] == ["git", "checkout", "autoloop/42-feat"]:
+            restore_calls.append(cmd)
+        return type("R", (), {"returncode": 0})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        mutation_gate("autoloop/42-feat", "feat", repo_dir=tmp_path)
+
+    assert orphan_probe.alive() == []
+    assert restore_calls == [["git", "checkout", "autoloop/42-feat", "--", "src/app.py"]]
 
 
 def test_mutation_gate_accepts_exercising_test(monkeypatch):
