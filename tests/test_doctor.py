@@ -593,11 +593,11 @@ def _completed(stdout="", returncode=0, stderr=""):
 
 
 def test_check_main_settings_pass(repo_ctx):
-    settings = json.dumps({"permissions": {"allow": ["Read", "Edit"]}})
+    settings = json.dumps({"permissions": {"allow": ["Read", "Edit", "Bash(git rm *)"]}})
     with patch("autoloop.doctor.subprocess.run", return_value=_completed(settings)) as mock_run:
         passed, msg = check_main_settings(repo_ctx)
     assert passed is True
-    assert "2 allow rules" in msg
+    assert "3 allow rules" in msg
     cmd = mock_run.call_args[0][0]
     assert cmd == [
         "git",
@@ -645,6 +645,14 @@ def test_check_main_settings_warns_on_missing_permissions(repo_ctx):
         passed, msg = check_main_settings(repo_ctx)
     assert passed == WARN
     assert "permissions.allow" in msg
+
+
+def test_check_main_settings_warns_when_git_rm_not_allowed(repo_ctx):
+    settings = json.dumps({"permissions": {"allow": ["Read", "Edit", "Bash(git add *)"]}})
+    with patch("autoloop.doctor.subprocess.run", return_value=_completed(settings)):
+        passed, msg = check_main_settings(repo_ctx)
+    assert passed == WARN
+    assert "git rm" in msg
 
 
 # --- claude --settings support check ---

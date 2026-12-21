@@ -221,6 +221,7 @@ def build_pr_body(
     output_tokens: int = 0,
     cache_creation_tokens: int = 0,
     cache_read_tokens: int = 0,
+    permission_denials: list[str] | None = None,
 ) -> str:
     """Build the PR description markdown."""
     body = (
@@ -246,8 +247,27 @@ def build_pr_body(
             f"- Total tokens: {total_tokens:,}\n"
             f"- Cost: ${cost_usd:.2f}\n\n"
         )
+    if permission_denials:
+        body += "## Permission Denials\nThe implement agent was denied these tool calls:\n"
+        body += "".join(f"- `{d}`\n" for d in permission_denials)
+        body += "\n"
     body += "Automated implementation by AutoLoop."
     return body
+
+
+def format_permission_denials(denials: list[dict]) -> list[str]:
+    """Render ClaudeResult.permission_denials as one-line `Tool: input` strings."""
+    lines = []
+    for d in denials:
+        if not isinstance(d, dict):
+            continue
+        tool = d.get("tool_name") or "unknown tool"
+        tool_input = d.get("tool_input") or {}
+        detail = ""
+        if isinstance(tool_input, dict):
+            detail = tool_input.get("command") or tool_input.get("file_path") or ""
+        lines.append(f"{tool}: {detail}" if detail else tool)
+    return lines
 
 
 def collect_verification_errors(
@@ -720,6 +740,8 @@ def build_implementation_prompt(issue: dict, repo_dir: Path | None = None) -> st
         f" or loosen tests, and do not add broad exception handlers to force green\n"
         f"- When acceptance criteria are ambiguous, take the most conservative reading,"
         f" state the assumption in the PR body, and label needs-human if criteria conflict\n"
+        f"- When code moves or a file is no longer needed, delete it with `git rm <path>`."
+        f" Do not leave an empty file.\n"
     )
     if cfg.test_pattern or cfg.lint_command:
         skippable = " or ".join(
@@ -1469,6 +1491,7 @@ def create_pr(
     cache_creation_tokens: int = 0,
     cache_read_tokens: int = 0,
     repo_dir: Path | None = None,
+    permission_denials: list[str] | None = None,
 ) -> int | None:
     """Create PR with conventional format. Returns PR number or None."""
     issue_type = detect_issue_type(issue.get("body", ""), issue.get("title", ""))
@@ -1483,6 +1506,7 @@ def create_pr(
         output_tokens=output_tokens,
         cache_creation_tokens=cache_creation_tokens,
         cache_read_tokens=cache_read_tokens,
+        permission_denials=permission_denials,
     )
     result = subprocess.run(
         [
@@ -1950,11 +1974,16 @@ def implement_single_issue(
         timeout_failure = False
         approved = False
         mutation_report = None
+        denials: list[str] = []
         for attempt in range(1, cfg.max_retries + 1):
             print(f"  Attempt {attempt}/{cfg.max_retries}...")
             result = implement(issue, previous_errors=last_errors, repo_dir=work_dir)
             claude_results.append(result)
             final_attempt = attempt
+            attempt_denials = format_permission_denials(result.permission_denials)
+            for denial in attempt_denials:
+                print(f"  Permission denied: {denial}")
+            denials.extend(d for d in attempt_denials if d not in denials)
 
             if result.timed_out:
                 print(f"  Implementation timed out after {cfg.impl_timeout}s.")
@@ -2084,6 +2113,7 @@ def implement_single_issue(
             cache_creation_tokens=total_cache_creation,
             cache_read_tokens=total_cache_read,
             repo_dir=work_dir,
+            permission_denials=denials,
         )
         if pr_number is not None and created_prs is not None:
             created_prs.append(
