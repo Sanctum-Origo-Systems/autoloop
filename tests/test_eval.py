@@ -6,7 +6,9 @@ import json
 import subprocess
 from datetime import UTC, datetime, timedelta
 
-from autoloop.config import RepoContext
+import pytest
+
+from autoloop.config import AutoLoopConfig, RepoContext
 from autoloop.eval import (
     INVALID_RATE,
     METRIC_DEFINITIONS,
@@ -56,6 +58,15 @@ from autoloop.eval import (
     snapshot_resolved_runs,
     snapshot_total_prs,
 )
+
+
+@pytest.fixture(autouse=True)
+def _origin_head_unset(monkeypatch):
+    """Treat origin/HEAD as unset, so the default branch falls back to main.
+
+    The subprocess fakes in this file only answer the commands eval itself runs.
+    """
+    monkeypatch.setattr("autoloop.config._detect_default_branch", lambda repo_dir: "")
 
 
 def _make_ctx(tmp_path):
@@ -5216,10 +5227,84 @@ def test_choose_eval_branch_skips_taken_names(tmp_path, monkeypatch):
 
 def test_choose_eval_branch_errors_when_all_names_taken(tmp_path, monkeypatch):
     ctx = _make_split_ctx(tmp_path)
-    monkeypatch.setattr("autoloop.eval._eval_branch_action", lambda ctx, branch: ("taken", ""))
+    monkeypatch.setattr("autoloop.eval._eval_branch_action", lambda ctx, branch, cfg: ("taken", ""))
     branch, action, detail = _choose_eval_branch(ctx, "2026-10-02")
     assert action == "error"
     assert "no free branch name" in detail
+
+
+# --- default branch resolution ---
+
+
+def _publish_with_branch(tmp_path, monkeypatch, head: str, cfg: AutoLoopConfig | None):
+    """Run main --publish --pr on `head`; a stale local eval branch forces the merge-base check."""
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        stdout = ""
+        if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+            stdout = f"{head}\n"
+        elif cmd[:3] == ["gh", "pr", "list"]:
+            stdout = "[]"
+        elif cmd[:3] == ["gh", "pr", "create"]:
+            stdout = "https://github.com/owner/repo/pull/42\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
+    main(publish=True, pr=True, force=True, ctx=_make_ctx(tmp_path), cfg=cfg)
+    return calls
+
+
+def _assert_uses_branch(calls, branch: str, other: str) -> None:
+    merge_base = [c for c in calls if c[:2] == ["git", "merge-base"]]
+    assert merge_base and all(c[-1] == f"origin/{branch}" for c in merge_base)
+    assert ["git", "checkout", branch] in calls
+    for cmd in calls:
+        assert other not in cmd
+        assert not any(f"origin/{other}" in arg for arg in cmd)
+
+
+def test_main_publish_uses_configured_default_branch(tmp_path, monkeypatch, capsys):
+    calls = _publish_with_branch(
+        tmp_path, monkeypatch, "trunk", AutoLoopConfig(default_branch="trunk")
+    )
+    assert "PR created:" in capsys.readouterr().out
+    _assert_uses_branch(calls, "trunk", "main")
+
+
+def test_main_publish_without_default_branch_uses_main(tmp_path, monkeypatch, capsys):
+    calls = _publish_with_branch(tmp_path, monkeypatch, "main", None)
+    assert "PR created:" in capsys.readouterr().out
+    _assert_uses_branch(calls, "main", "trunk")
+
+
+def test_main_publish_rejects_main_when_default_branch_is_trunk(tmp_path, monkeypatch, capsys):
+    calls = _publish_with_branch(
+        tmp_path, monkeypatch, "main", AutoLoopConfig(default_branch="trunk")
+    )
+    assert "must be run from the trunk branch" in capsys.readouterr().out
+    assert not [c for c in calls if c[:2] == ["git", "checkout"]]
+
+
+def test_eval_branch_action_merge_base_uses_detected_default_branch(tmp_path, monkeypatch):
+    monkeypatch.setattr("autoloop.config._detect_default_branch", lambda repo_dir: "trunk")
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        stdout = "[]" if cmd[:3] == ["gh", "pr", "list"] else ""
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
+    assert _eval_branch_action(_make_ctx(tmp_path), _EVAL_BRANCH) == ("recreate", "")
+    assert calls[-1] == [
+        "git",
+        "merge-base",
+        "--is-ancestor",
+        f"refs/heads/{_EVAL_BRANCH}",
+        "origin/trunk",
+    ]
 
 
 def test_restore_to_head_resets_tracked_and_removes_untracked(tmp_path, monkeypatch):

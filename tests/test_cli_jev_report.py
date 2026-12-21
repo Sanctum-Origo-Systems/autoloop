@@ -51,7 +51,7 @@ def test_jev_report_output_flag():
 def test_jev_report_dispatch_passes_output(tmp_path):
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None, cfg=None):
         called["output"] = output
 
     with (
@@ -71,7 +71,7 @@ def test_jev_report_dispatch_passes_output(tmp_path):
 def test_jev_report_dispatch_calls_main(tmp_path):
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None, cfg=None):
         called["ctx"] = ctx
         called["publish"] = publish
         called["pr"] = pr
@@ -94,7 +94,7 @@ def test_jev_report_dispatch_calls_main(tmp_path):
 def test_jev_report_dispatch_with_publish(tmp_path):
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None, cfg=None):
         called["publish"] = publish
         called["pr"] = pr
 
@@ -116,7 +116,7 @@ def test_jev_report_dispatch_with_publish(tmp_path):
 def test_jev_report_dispatch_with_publish_pr(tmp_path):
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None, cfg=None):
         called["publish"] = publish
         called["pr"] = pr
 
@@ -140,7 +140,7 @@ def test_jev_report_dispatch_passes_configured_band(tmp_path):
 
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None, cfg=None):
         called["gate_low"] = gate_low
         called["gate_high"] = gate_high
 
@@ -165,7 +165,7 @@ def test_jev_report_dispatch_passes_configured_per_probability_bands(tmp_path):
 
     called = {}
 
-    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None):
+    def fake_main(*, ctx, publish, pr, gate_low, gate_high, bands=None, output=None, cfg=None):
         called["bands"] = bands
 
     cfg = AutoLoopConfig(jev_bands={"triage": {"well_formed": {"low": 0.25}}})
@@ -423,12 +423,17 @@ def test_published_jev_md_returns_main_content(tmp_path):
 
     ctx = _make_ctx(tmp_path)
 
+    shows = []
+
     def fake_run(cmd, **kw):
-        assert cmd == ["git", "show", "main:JEV.md"]
+        if cmd[:2] == ["git", "symbolic-ref"]:
+            return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="not a symref")
+        shows.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout="# JEV Report\n", stderr="")
 
     with patch("autoloop.jev_report.subprocess.run", fake_run):
         assert _published_jev_md(ctx) == "# JEV Report\n"
+    assert shows == [["git", "show", "main:JEV.md"]]
 
 
 def test_jev_report_publish_only_commits_directly(tmp_path, capsys):

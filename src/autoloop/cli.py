@@ -385,6 +385,7 @@ def main():
             fixup_window_days=cfg.fixup_window_days,
             fixup_ignore=cfg.fixup_ignore,
             module_prefixes=cfg.module_prefixes,
+            cfg=cfg,
         )
 
     elif args.command == "jev-report":
@@ -400,6 +401,7 @@ def main():
             gate_high=cfg.jev_gate_high,
             bands=cfg.jev_bands,
             output=args.output,
+            cfg=cfg,
         )
 
     elif args.command == "doctor":

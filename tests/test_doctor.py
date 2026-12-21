@@ -188,7 +188,7 @@ def test_check_claude_md_missing_does_not_fail_doctor(repo_ctx, capsys):
 
 def test_get_checks_returns_registered_checks(repo_ctx):
     checks = get_checks(repo_ctx)
-    assert len(checks) == 13
+    assert len(checks) == 14
     assert checks[0].name == "autoloop.toml"
     assert checks[1].name == ".claude/settings.json"
     assert checks[2].name == "claude CLI installed"
@@ -199,9 +199,10 @@ def test_get_checks_returns_registered_checks(repo_ctx):
     assert checks[7].name == "test_pattern"
     assert checks[8].name == "Jev config"
     assert checks[9].name == ".autoloop.lock gitignored"
-    assert checks[10].name == "origin/main settings"
-    assert checks[11].name == "claude --settings support"
-    assert checks[12].name == "CLAUDE.md"
+    assert checks[10].name == "default branch"
+    assert checks[11].name == "default branch settings"
+    assert checks[12].name == "claude --settings support"
+    assert checks[13].name == "CLAUDE.md"
     assert "autoloop init" in checks[0].fix_hint
     assert "autoloop init" in checks[1].fix_hint
     assert "autoloop doctor" in checks[6].fix_hint
@@ -217,7 +218,7 @@ def test_get_checks_all_pass(repo_ctx, capsys):
     checks = get_checks(repo_ctx)
     results = run_checks(checks)
 
-    assert len(results) == 13
+    assert len(results) == 14
     file_results = [r for r in results if r.name in ("autoloop.toml", ".claude/settings.json")]
     assert all(r.passed for r in file_results)
     out = capsys.readouterr().out
@@ -228,7 +229,7 @@ def test_get_checks_all_fail(repo_ctx, capsys):
     checks = get_checks(repo_ctx)
     results = run_checks(checks)
 
-    assert len(results) == 13
+    assert len(results) == 14
     out = capsys.readouterr().out
     assert "✗" in out
 
@@ -611,16 +612,36 @@ def test_get_checks_excludes_worktree_when_off(repo_ctx):
     assert "Worktree isolation" not in names
 
 
-# --- origin/main settings check ---
+# --- default branch settings check ---
 
 
 def _completed(stdout="", returncode=0, stderr=""):
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+def _git_fake(origin_head="", ref_exists=True, show_stdout=""):
+    """Fake subprocess.run for doctor's git calls.
+
+    origin_head is what `git symbolic-ref` prints ("" = unset); ref_exists sets
+    whether `git rev-parse --verify` finds origin/<branch>.
+    """
+    calls = []
+
+    def fake(cmd, **kw):
+        calls.append(cmd)
+        if cmd[:2] == ["git", "symbolic-ref"]:
+            return _completed(f"{origin_head}\n", returncode=0 if origin_head else 128)
+        if "rev-parse" in cmd:
+            return _completed(returncode=0 if ref_exists else 1)
+        return _completed(show_stdout)
+
+    return fake, calls
+
+
 def test_check_main_settings_pass(repo_ctx):
     settings = json.dumps({"permissions": {"allow": ["Read", "Edit", "Bash(git rm *)"]}})
-    with patch("autoloop.doctor.subprocess.run", return_value=_completed(settings)) as mock_run:
+    fake, _ = _git_fake(show_stdout=settings)
+    with patch("autoloop.doctor.subprocess.run", side_effect=fake) as mock_run:
         passed, msg = check_main_settings(repo_ctx)
     assert passed is True
     assert "3 allow rules" in msg
@@ -679,6 +700,96 @@ def test_check_main_settings_warns_when_git_rm_not_allowed(repo_ctx):
         passed, msg = check_main_settings(repo_ctx)
     assert passed == WARN
     assert "git rm" in msg
+
+
+def test_check_main_settings_reads_configured_default_branch(repo_ctx):
+    (repo_ctx.repo_dir / "autoloop.toml").write_text('default_branch = "trunk"\n')
+    settings = json.dumps({"permissions": {"allow": ["Bash(git rm *)"]}})
+    fake, calls = _git_fake(show_stdout=settings)
+    with patch("autoloop.doctor.subprocess.run", side_effect=fake):
+        passed, msg = check_main_settings(repo_ctx)
+    assert passed is True
+    assert "origin/trunk:.claude/settings.json" in msg
+    assert calls[-1][-1] == "origin/trunk:.claude/settings.json"
+
+
+# --- default branch check ---
+
+
+def _run_default_branch_check(repo_ctx, **fake_kwargs):
+    check = next(c for c in get_checks(repo_ctx) if c.name == "default branch")
+    fake, calls = _git_fake(**fake_kwargs)
+    with patch("autoloop.doctor.subprocess.run", side_effect=fake):
+        results = run_checks([check])
+    return results[0], calls
+
+
+def test_doctor_reports_configured_default_branch(repo_ctx, capsys):
+    (repo_ctx.repo_dir / "autoloop.toml").write_text('default_branch = "trunk"\n')
+    result, calls = _run_default_branch_check(repo_ctx)
+    out = capsys.readouterr().out
+    assert "default branch trunk" in out
+    assert "origin/trunk" in out
+    assert result.passed is True
+    assert [c for c in calls if "rev-parse" in c] == [
+        [
+            "git",
+            "-C",
+            str(repo_ctx.repo_dir),
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/trunk",
+        ]
+    ]
+
+
+def test_doctor_fails_when_default_branch_ref_missing(repo_ctx, capsys, monkeypatch):
+    from autoloop.cli import main
+
+    monkeypatch.chdir(repo_ctx.repo_dir)
+    (repo_ctx.repo_dir / "autoloop.toml").write_text('default_branch = "trunk"\n')
+    result, _ = _run_default_branch_check(repo_ctx, ref_exists=False)
+    assert result.passed is False
+    assert result.warned is False
+    assert "origin/trunk not found" in result.message
+    assert "✗ default branch: default branch trunk: origin/trunk not found" in (
+        capsys.readouterr().out.replace("\033[31m", "").replace("\033[0m", "")
+    )
+
+    check = next(c for c in get_checks(repo_ctx) if c.name == "default branch")
+    fake, _ = _git_fake(ref_exists=False)
+    with (
+        patch("sys.argv", ["autoloop", "doctor"]),
+        patch("autoloop.doctor.get_checks", return_value=[check]),
+        patch("autoloop.doctor.subprocess.run", side_effect=fake),
+        pytest.raises(SystemExit) as exc,
+    ):
+        main()
+    assert exc.value.code == 1
+
+
+def test_doctor_passes_when_default_branch_ref_present(repo_ctx, capsys):
+    (repo_ctx.repo_dir / "autoloop.toml").write_text('default_branch = "trunk"\n')
+    result, _ = _run_default_branch_check(repo_ctx, ref_exists=True)
+    assert result.passed is True
+    assert result.warned is False
+    assert result.message == "default branch trunk (origin/trunk found)"
+
+
+def test_doctor_uses_detected_default_branch(repo_ctx, capsys):
+    result, _ = _run_default_branch_check(repo_ctx, origin_head="origin/trunk")
+    assert result.passed is True
+    assert result.message == "default branch trunk (origin/trunk found)"
+
+
+def test_doctor_without_default_branch_reports_main(repo_ctx, capsys):
+    (repo_ctx.repo_dir / "autoloop.toml").write_text('repo = "acme/widgets"\n')
+    result, calls = _run_default_branch_check(repo_ctx, origin_head="origin/main")
+    assert result.passed is True
+    assert result.message == "default branch main (origin/main found)"
+    assert "default branch main" in capsys.readouterr().out
+    assert [c[-1] for c in calls if "rev-parse" in c] == ["refs/remotes/origin/main"]
 
 
 # --- claude --settings support check ---

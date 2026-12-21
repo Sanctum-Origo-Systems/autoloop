@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from autoloop.config import RepoContext
+from autoloop.config import AutoLoopConfig, RepoContext, default_branch_name
 from autoloop.jev import GATE_HIGH, GATE_LOW, JEV_POINTS, _in_middle_band, band_for
 from autoloop.jev_log import HUMAN_EDIT_WINDOW_DAYS, human_edited_within, load_run_history
 
@@ -1064,11 +1064,17 @@ def _without_footer(text: str) -> str:
     return text.partition(FOOTER_PREFIX)[0].rstrip()
 
 
-def _published_jev_md(ctx: RepoContext) -> str | None:
-    """Return JEV.md as committed on main, or None if main has no JEV.md."""
+def _resolve_cfg(ctx: RepoContext, cfg: AutoLoopConfig | None) -> AutoLoopConfig:
+    """Return cfg, or defaults rooted at ctx.repo_dir so the default branch is detected there."""
+    return cfg or AutoLoopConfig(project_dir=str(ctx.repo_dir))
+
+
+def _published_jev_md(ctx: RepoContext, cfg: AutoLoopConfig | None = None) -> str | None:
+    """Return JEV.md as committed on the default branch, or None if it has no JEV.md."""
+    branch = default_branch_name(_resolve_cfg(ctx, cfg))
     try:
         result = subprocess.run(
-            ["git", "show", "main:JEV.md"],
+            ["git", "show", f"{branch}:JEV.md"],
             capture_output=True,
             text=True,
             cwd=str(ctx.repo_dir),
@@ -1144,7 +1150,10 @@ def _close_superseded_report_prs(ctx: RepoContext, new_pr: int, new_branch: str)
     return "\n".join(notes)
 
 
-def _publish_via_pr(ctx: RepoContext, jev_path: Path, date: str) -> str:
+def _publish_via_pr(
+    ctx: RepoContext, jev_path: Path, date: str, cfg: AutoLoopConfig | None = None
+) -> str:
+    default_branch = default_branch_name(_resolve_cfg(ctx, cfg))
     branch_name = f"{REPORT_BRANCH_PREFIX}{date}"
     pr_created = False
     repo_dir = str(ctx.repo_dir)
@@ -1231,7 +1240,7 @@ def _publish_via_pr(ctx: RepoContext, jev_path: Path, date: str) -> str:
     finally:
         try:
             subprocess.run(
-                ["git", "checkout", "main"],
+                ["git", "checkout", default_branch],
                 capture_output=True,
                 cwd=repo_dir,
             )
@@ -1305,6 +1314,7 @@ def main(
     gate_high: float = GATE_HIGH,
     bands: dict | None = None,
     output: str | Path | None = None,
+    cfg: AutoLoopConfig | None = None,
 ):
     decisions_path = ctx.data_dir / "jev_decisions.jsonl"
     parsed = parse_jev_decisions(decisions_path)
@@ -1328,6 +1338,8 @@ def main(
     jev_path = ctx.repo_dir / "JEV.md"
 
     repo_dir = str(ctx.repo_dir)
+    cfg = _resolve_cfg(ctx, cfg)
+    default_branch = default_branch_name(cfg)
 
     try:
         branch_result = subprocess.run(
@@ -1339,14 +1351,14 @@ def main(
     except FileNotFoundError:
         print("Error: git not found")
         return
-    if branch_result.returncode != 0 or branch_result.stdout.strip() != "main":
-        print("Error: --publish must be run from the main branch")
+    if branch_result.returncode != 0 or branch_result.stdout.strip() != default_branch:
+        print(f"Error: --publish must be run from the {default_branch} branch")
         return
 
-    published = _published_jev_md(ctx)
+    published = _published_jev_md(ctx, cfg)
     if published is not None and _without_footer(published) == _without_footer(content):
         # Only the generated-at footer would change; don't open an identical PR (#482).
-        print("JEV.md unchanged from main, skipping publish")
+        print(f"JEV.md unchanged from {default_branch}, skipping publish")
         return
 
     jev_path.write_text(content)
@@ -1355,7 +1367,7 @@ def main(
     date = datetime.now().strftime("%Y-%m-%d")
 
     if pr:
-        print(_publish_via_pr(ctx, jev_path, date))
+        print(_publish_via_pr(ctx, jev_path, date, cfg))
         return
 
     try:
