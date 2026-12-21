@@ -1235,6 +1235,18 @@ def format_pr_description_section(body: str) -> str:
     )
 
 
+def truncate_review_diff(diff: str, limit: int) -> str:
+    """Cut the diff to limit characters, noting the cut so the reviewer does not
+    report code that was only truncated as missing."""
+    if len(diff) <= limit:
+        return diff
+    return (
+        f"{diff[:limit]}\n\n"
+        f"[Diff truncated: showing the first {limit} of {len(diff)} characters. "
+        "Do not report code as missing if it could be in the truncated part.]"
+    )
+
+
 def build_changed_files_manifest(file_list: list[str]) -> str:
     """Format a list of changed files as a bulleted manifest for the review prompt."""
     if not file_list:
@@ -1320,9 +1332,9 @@ def review_implementation(
         pr_description_section="",
         changed_files=build_changed_files_manifest(changed_files),
         file_count=len(changed_files),
-        diff=diff[:8000],
+        diff=truncate_review_diff(diff, cfg.diff_truncation),
     )
-    result = run_claude(prompt, cfg.impl_model, cfg.impl_timeout, repo_dir=repo_dir)
+    result = run_claude(prompt, cfg.review_model, cfg.impl_timeout, repo_dir=repo_dir)
     if not result.success:
         approved, feedback = False, "Review call failed (timeout or non-zero exit)."
     else:

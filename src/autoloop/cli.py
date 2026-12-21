@@ -656,7 +656,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             pr_description_section=impl.format_pr_description_section(body),
             changed_files=impl.build_changed_files_manifest(changed_files),
             file_count=len(changed_files),
-            diff=diff[: cfg.diff_truncation],
+            diff=impl.truncate_review_diff(diff, cfg.diff_truncation),
         )
         result = run_claude(prompt, cfg.review_model, cfg.impl_timeout, repo_dir=repo_dir)
         if result.success:
