@@ -379,8 +379,10 @@ Runs the review stage on an existing PR without merging:
 1. Checks out the PR branch
 2. Runs the mutation gate (tests, lint, test-file check)
 3. Runs a semantic review via Claude using the `review_model`. The prompt contains the linked issue (number, title and body), plus the PR description in its own section. If the PR has no linked issue, or the issue can't be fetched, the prompt and the PR comment both say that the acceptance criteria were not available.
-4. Posts findings as a PR comment. A passing review's comment includes the reviewer's one-line summary.
+4. Posts findings as a PR comment. A passing review's comment includes the reviewer's one-line summary. Every failure comment starts with the hidden marker `<!-- autoloop:review-pr-failed -->`; the auto-fix loop uses it to find the latest review findings and ignores Fix-PR comments.
 5. Applies the `needs-human` label if either gate or review fails
+
+The reviewer's verdict JSON is accepted bare, in a fenced code block, or after prose or code. `--json` prints the full result (success, cost, tokens and `findings`) to stdout. `--findings-json` prints only `{"success": ..., "findings": [...]}`, where `findings` is the reviewer's list of issues (`[]` when there are none). Without either flag, nothing is printed to stdout.
 
 Use this to get automated review feedback on PRs that were opened manually or by external contributors. The command never merges — you always make the final call.
 
