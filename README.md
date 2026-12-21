@@ -551,6 +551,7 @@ Example workflow from your phone:
 | `triage_timeout` | `90` | Triage timeout (seconds) |
 | `test_timeout` | `120` | Test command timeout (seconds) |
 | `pr_reviewer` | (none) | GitHub username assigned to PRs |
+| `default_branch` | `""` (auto-detect) | Branch that PRs target and worktrees branch from (e.g. `"trunk"`). Empty (default) auto-detects it from `origin/HEAD` (`git symbolic-ref refs/remotes/origin/HEAD`), and falls back to `main` when that is unset or git fails. Run `git remote set-head origin --auto` if detection picks the wrong branch |
 | `max_retries` | `3` | Retry attempts per issue |
 | `max_story_points` | `3` | Issues above this are decomposed |
 | `max_decomposition_depth` | `2` | Max nesting depth before decomposition is blocked (`needs-human`) |
