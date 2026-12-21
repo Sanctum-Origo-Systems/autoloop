@@ -17,7 +17,7 @@ Config-driven AI pipeline that triages GitHub issues, implements them via Claude
 ## TLDR: First PR in 5 Minutes
 
 ```bash
-uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.23.1
+uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.24.0
 cd your-repo
 autoloop init --repo your-org/your-repo --verify-cmd "npm test"
 autoloop doctor                           # verify environment
@@ -97,7 +97,7 @@ Most users start local. Graduate to unattended when you trust it.
 
 ### As a CLI tool (recommended)
 
-Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.23.1`). Pinning a tag is recommended; `@main` tracks unreleased changes:
+Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.24.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
 
 ```bash
 uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@<tag>
@@ -136,6 +136,8 @@ Verify: `autoloop version`
 If you use the MCP server, include the `mcp` extra when you upgrade: `uv tool install --force "autoloop[mcp] @ git+https://github.com/Sanctum-Origo-Systems/autoloop@v<new-version>"`. `--force` rebuilds the tool environment with only the extras you name, so leaving it out removes `fastmcp` and `autoloop-mcp` stops starting.
 
 If running on a VPS with systemd timers, reinstall there too and restart any Claude Code sessions in tmux to pick up the new MCP tools.
+
+**Upgrading to v0.24.0 from an earlier release:** add `"Bash(git rm *)"` to `permissions.allow` in each repo's `.claude/settings.json` and merge it to the default branch. Implement agents can now delete files that a change makes empty, and `autoloop init` adds the rule to new repos, but `init` never rewrites an existing settings file. Implement reads that file from `origin/<default branch>`, so a local edit has no effect, and `autoloop doctor` warns until the rule is there. Three behaviour changes: a batch `implement` run now tries each issue at most once and counts failures toward `--max-issues`, and it skips ready issues labelled `needs-human` or `needs-design`. The in-build review now uses `review_model` and `diff_truncation` instead of `impl_model` and a fixed 8,000-character diff, so set `review_model` if you want a cheaper reviewer. Triage now sees every tracked file (`git ls-files`); set `tree_paths` to narrow it. Repos whose default branch is not `main` work without setup when `origin/HEAD` is set; otherwise set `default_branch`. `autoloop doctor` shows which branch it resolved.
 
 **Upgrading to v0.23.0 from an earlier release:** no manual steps. The new settings are opt-in: `[mutation] mode = "changed-lines"` turns on the changed-lines mutation stage (report-only while `threshold` is `0`), and `context_paths` lets issues pull in committed spec sections with `Spec: <path>#<section>` lines. Implement now compares branches with their merge base on `origin/main`, so a local `main` that is behind no longer leaks other merged changes into its checks.
 
