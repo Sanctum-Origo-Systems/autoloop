@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -1709,17 +1710,80 @@ def _get_last_review_comment(pr_number: int, repo: str) -> str:
     return ""
 
 
+def parse_review_pr_findings(stdout: str) -> list:
+    """Return the findings list from `autoloop review-pr --json` stdout, or [] if absent.
+
+    review-pr prints progress before the JSON result, so the last JSON object line wins.
+    """
+    for line in reversed((stdout or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(data, dict):
+            findings = data.get("findings")
+            return list(findings) if isinstance(findings, list) else []
+    return []
+
+
+def format_findings(findings: list) -> str:
+    """Render review findings as a bulleted list, one finding per line."""
+    return "\n".join(f"- {f}" for f in findings if str(f).strip())
+
+
+def _get_pr_head_sha(pr_number: int, repo: str) -> str | None:
+    """Return the PR head commit SHA, or None if it can't be determined."""
+    result = subprocess.run(
+        ["gh", "pr", "view", str(pr_number), "--repo", repo, "--json", "headRefOid"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        sha = json.loads(result.stdout).get("headRefOid")
+    except (json.JSONDecodeError, ValueError, AttributeError):
+        return None
+    return sha or None
+
+
+def _run_fix_pr(pr_number: int, findings: str, repo_dir: Path | None) -> None:
+    """Run `autoloop fix-pr`, passing findings via a temp file that is always removed."""
+    cmd = ["autoloop", "fix-pr", str(pr_number)]
+    if not findings:
+        subprocess.run(cmd, capture_output=True, text=True, cwd=repo_dir)
+        return
+    fd, path = tempfile.mkstemp(prefix="autoloop-findings-", suffix=".md")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(findings)
+        subprocess.run(
+            [*cmd, "--findings-file", path], capture_output=True, text=True, cwd=repo_dir
+        )
+    finally:
+        Path(path).unlink(missing_ok=True)
+
+
 def run_auto_fix_loop(
     pr_number: int, issue: dict, cfg: AutoLoopConfig, repo_dir: Path | None = None
 ) -> None:
-    """Bounded review→fix loop on a PR. Labels needs-human on exhaustion."""
+    """Bounded review→fix loop on a PR. Labels needs-human on exhaustion.
+
+    Each round's review-pr findings are handed to fix-pr. The loop stops early when a
+    fix round leaves the PR head commit unchanged.
+    """
     labels = {lbl["name"] for lbl in issue.get("labels", [])}
     if "needs-human" in labels:
         return
 
+    findings = ""
+    no_change_round = None
     for round_num in range(1, cfg.max_pr_review_rounds + 1):
         review = subprocess.run(
-            ["autoloop", "review-pr", str(pr_number)],
+            ["autoloop", "review-pr", str(pr_number), "--json"],
             capture_output=True,
             text=True,
             cwd=repo_dir,
@@ -1732,13 +1796,16 @@ def run_auto_fix_loop(
         if review.returncode == 0:
             return
 
+        findings = format_findings(parse_review_pr_findings(review.stdout))
+
         if round_num < cfg.max_pr_review_rounds:
-            subprocess.run(
-                ["autoloop", "fix-pr", str(pr_number)],
-                capture_output=True,
-                text=True,
-                cwd=repo_dir,
-            )
+            head_before = _get_pr_head_sha(pr_number, cfg.repo)
+            _run_fix_pr(pr_number, findings, repo_dir)
+            head_after = _get_pr_head_sha(pr_number, cfg.repo)
+            if head_before is not None and head_before == head_after:
+                print(f"  Auto-fix round {round_num}: fix made no change, stopping")
+                no_change_round = round_num
+                break
 
     subprocess.run(
         [
@@ -1764,13 +1831,20 @@ def run_auto_fix_loop(
             "needs-human",
         ],
     )
-    findings = _get_last_review_comment(pr_number, cfg.repo).replace(REVIEW_FAILURE_MARKER, "")
-    findings = findings.strip()
+    if not findings:
+        findings = _get_last_review_comment(pr_number, cfg.repo).replace(REVIEW_FAILURE_MARKER, "")
+        findings = findings.strip()
     if findings:
         body = f"```\n{findings[-2000:]}\n```"
     else:
         body = "No review findings available."
-    comment = f"**AutoLoop auto-fix exhausted ({cfg.max_pr_review_rounds} rounds):**\n\n{body}"
+    if no_change_round is not None:
+        comment = (
+            f"**AutoLoop auto-fix stopped (round {no_change_round}):** the fix made no change "
+            f"(no new commit on the PR). Last review findings:\n\n{body}"
+        )
+    else:
+        comment = f"**AutoLoop auto-fix exhausted ({cfg.max_pr_review_rounds} rounds):**\n\n{body}"
     subprocess.run(
         [
             "gh",
