@@ -219,9 +219,10 @@ Checks that everything is set up correctly before your first run:
 ✓ .autoloop.lock is ignored and untracked
 ✓ origin/main:.claude/settings.json valid (12 allow rules)
 ✓ claude CLI supports --settings
+✓ CLAUDE.md found
 ```
 
-Implement runs pass `origin/main:.claude/settings.json` to `claude -p` via `--settings`. Doctor fails if that file can't be read or the installed CLI lacks `--settings`, because implement runs would then have no permission rules. It warns if `permissions.allow` is empty, and warns if `test_pattern` is empty (the test-file and mutation gates are then off).
+Implement runs pass `origin/main:.claude/settings.json` to `claude -p` via `--settings`. Doctor fails if that file can't be read or the installed CLI lacks `--settings`, because implement runs would then have no permission rules. It warns if `permissions.allow` is empty, warns if `test_pattern` is empty (the test-file and mutation gates are then off), and warns if the repo has no `CLAUDE.md` (triage and implement prompts then say so in place of the project conventions).
 
 `autoloop doctor --live` also runs a paid probe (off by default): it calls `claude -p` in a throwaway worktree of `origin/main` and passes if the agent can write and commit a file and its `git push` to a nonexistent remote is denied. The worktree and branch are removed afterwards, and the probe's cost is printed.
 

@@ -652,10 +652,21 @@ def create_worktree_branch(issue: dict, ctx: RepoContext) -> tuple[str, Path]:
     return branch, wt_path
 
 
+NO_CONVENTIONS_NOTE = "(This repo has no CLAUDE.md.)"
+
+
+def read_conventions(repo_dir: Path | None = None) -> str:
+    """Return the repo's CLAUDE.md text, or a short note when the file is missing."""
+    try:
+        return ((repo_dir or Path()) / "CLAUDE.md").read_text()
+    except FileNotFoundError:
+        return NO_CONVENTIONS_NOTE
+
+
 def build_implementation_prompt(issue: dict, repo_dir: Path | None = None) -> str:
     """Build the full prompt for the implementation agent."""
     base = repo_dir or Path()
-    claude_md = (base / "CLAUDE.md").read_text()
+    claude_md = read_conventions(base)
 
     from autoloop.triage_issues import fetch_issue_comments, format_comments_for_prompt
 
@@ -749,8 +760,7 @@ DESIGN_COMMENT_MARKER = "Implementation Design:"
 
 def design_issue(issue: dict, repo_dir: Path | None = None) -> str:
     """Generate an implementation design proposal for the issue via Claude."""
-    base = repo_dir or Path()
-    claude_md = (base / "CLAUDE.md").read_text()
+    claude_md = read_conventions(repo_dir)
     prompt = DESIGN_PROMPT.format(
         number=issue["number"],
         title=issue["title"],
@@ -802,7 +812,7 @@ def add_needs_design_label(number: int):
     )
 
 
-def design_gate(issue: dict, require_design: bool = False) -> bool:
+def design_gate(issue: dict, require_design: bool = False, *, repo_dir: Path | None = None) -> bool:
     """Enforce the optional design review before implementation.
 
     Returns True if implementation should proceed, False if it should be
@@ -819,7 +829,7 @@ def design_gate(issue: dict, require_design: bool = False) -> bool:
         return True
 
     print(f"#{number}: no design found, generating implementation design.")
-    design = design_issue(issue)
+    design = design_issue(issue, repo_dir=repo_dir)
     if design:
         post_design(number, design)
     add_needs_design_label(number)
@@ -859,7 +869,7 @@ def implement(
     issue: dict, previous_errors: str | None = None, *, repo_dir: Path | None = None
 ) -> ClaudeResult:
     """Run Claude to implement the issue. Optionally includes prior failure context."""
-    prompt = build_implementation_prompt(issue)
+    prompt = build_implementation_prompt(issue, repo_dir=repo_dir)
     if previous_errors:
         prompt += (
             f"\n\n## Previous Attempt Failed\n\n"
@@ -1872,7 +1882,7 @@ def implement_single_issue(
         else:
             ensure_clean_main(repo_dir)
 
-        if not design_gate(issue, require_design):
+        if not design_gate(issue, require_design, repo_dir=repo_dir):
             return False
 
         start_time = time.time()

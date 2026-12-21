@@ -18,6 +18,7 @@ from autoloop.doctor import (
     Result,
     check_autoloop_toml,
     check_claude_cli_authenticated,
+    check_claude_md,
     check_claude_cli_installed,
     check_claude_session,
     check_claude_settings,
@@ -158,12 +159,36 @@ def test_check_claude_settings_missing(repo_ctx):
     assert "not found" in msg
 
 
+# --- CLAUDE.md check ---
+
+
+def test_check_claude_md_present(repo_ctx):
+    (repo_ctx.repo_dir / "CLAUDE.md").write_text("# Project")
+    status, msg = check_claude_md(repo_ctx)
+    assert status is True
+    assert "found" in msg
+
+
+def test_check_claude_md_missing_warns(repo_ctx):
+    status, msg = check_claude_md(repo_ctx)
+    assert status == WARN
+    assert "CLAUDE.md not found" in msg
+
+
+def test_check_claude_md_missing_does_not_fail_doctor(repo_ctx, capsys):
+    check = next(c for c in get_checks(repo_ctx) if c.name == "CLAUDE.md")
+    [result] = run_checks([check])
+    assert result.passed is True
+    assert result.warned is True
+    assert "CLAUDE.md not found" in capsys.readouterr().out
+
+
 # --- get_checks integration ---
 
 
 def test_get_checks_returns_registered_checks(repo_ctx):
     checks = get_checks(repo_ctx)
-    assert len(checks) == 12
+    assert len(checks) == 13
     assert checks[0].name == "autoloop.toml"
     assert checks[1].name == ".claude/settings.json"
     assert checks[2].name == "claude CLI installed"
@@ -176,6 +201,7 @@ def test_get_checks_returns_registered_checks(repo_ctx):
     assert checks[9].name == ".autoloop.lock gitignored"
     assert checks[10].name == "origin/main settings"
     assert checks[11].name == "claude --settings support"
+    assert checks[12].name == "CLAUDE.md"
     assert "autoloop init" in checks[0].fix_hint
     assert "autoloop init" in checks[1].fix_hint
     assert "autoloop doctor" in checks[6].fix_hint
@@ -191,7 +217,7 @@ def test_get_checks_all_pass(repo_ctx, capsys):
     checks = get_checks(repo_ctx)
     results = run_checks(checks)
 
-    assert len(results) == 12
+    assert len(results) == 13
     file_results = [r for r in results if r.name in ("autoloop.toml", ".claude/settings.json")]
     assert all(r.passed for r in file_results)
     out = capsys.readouterr().out
@@ -202,7 +228,7 @@ def test_get_checks_all_fail(repo_ctx, capsys):
     checks = get_checks(repo_ctx)
     results = run_checks(checks)
 
-    assert len(results) == 12
+    assert len(results) == 13
     out = capsys.readouterr().out
     assert "✗" in out
 

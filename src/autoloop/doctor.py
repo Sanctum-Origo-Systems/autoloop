@@ -343,6 +343,13 @@ def check_test_pattern(ctx: RepoContext) -> tuple[bool | Literal["warn"], str]:
     return True, f'test_pattern = "{cfg.test_pattern}"'
 
 
+def check_claude_md(ctx: RepoContext) -> tuple[bool | Literal["warn"], str]:
+    """Warn when CLAUDE.md is missing, since triage and implement prompts then lack conventions."""
+    if not (ctx.repo_dir / "CLAUDE.md").is_file():
+        return WARN, "CLAUDE.md not found; prompts will have no project conventions"
+    return True, "CLAUDE.md found"
+
+
 def check_lockfile_ignored(ctx: RepoContext) -> tuple[bool, str]:
     """Check that .autoloop.lock is gitignored and not tracked by git."""
     lock = ".autoloop.lock"
@@ -439,6 +446,11 @@ def get_checks(ctx: RepoContext, live: bool = False) -> list[Check]:
             name="claude --settings support",
             fn=check_claude_settings_flag,
             fix_hint="npm install -g @anthropic-ai/claude-code@latest",
+        ),
+        Check(
+            name="CLAUDE.md",
+            fn=lambda: check_claude_md(ctx),
+            fix_hint="add a CLAUDE.md describing the repo's structure, commands and conventions",
         ),
     ]
 
