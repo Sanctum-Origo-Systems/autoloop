@@ -8,6 +8,8 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from autoloop.config import AutoLoopConfig, default_branch_ref
+
 
 @dataclass
 class ClaudeResult:
@@ -24,11 +26,16 @@ class ClaudeResult:
     permission_denials: list[dict] = field(default_factory=list)
 
 
-def _fetch_main_settings(repo_dir: Path) -> str | None:
-    """Return origin/main:.claude/settings.json content, or None on failure."""
+def _fetch_main_settings(repo_dir: Path, cfg: AutoLoopConfig | None = None) -> str | None:
+    """Return .claude/settings.json from origin/<default branch>, or None on failure.
+
+    The default branch comes from *cfg*, or is detected in *repo_dir* when no
+    config is given.
+    """
+    ref = default_branch_ref(cfg or AutoLoopConfig(project_dir=str(repo_dir)))
     try:
         result = subprocess.run(
-            ["git", "-C", str(repo_dir), "show", "origin/main:.claude/settings.json"],
+            ["git", "-C", str(repo_dir), "show", f"{ref}:.claude/settings.json"],
             capture_output=True,
             text=True,
             timeout=30,
@@ -45,12 +52,18 @@ def _fetch_main_settings(repo_dir: Path) -> str | None:
 
 
 def run_claude(
-    prompt: str, model: str, timeout: int, *, repo_dir: Path | None = None
+    prompt: str,
+    model: str,
+    timeout: int,
+    *,
+    repo_dir: Path | None = None,
+    cfg: AutoLoopConfig | None = None,
 ) -> ClaudeResult:
     """Run `claude -p` with JSON output and parse the response.
 
-    When repo_dir is set, fetches .claude/settings.json from origin/main and
-    passes it via --settings so allow/deny rules apply in untrusted worktrees.
+    When repo_dir is set, fetches .claude/settings.json from origin/<default
+    branch> (resolved from cfg, else detected in repo_dir) and passes it via
+    --settings so allow/deny rules apply in untrusted worktrees.
 
     Returns ClaudeResult(success=False) on timeout or non-zero exit without
     raising. Falls back to success=True with zeroed usage if the response is
@@ -59,7 +72,7 @@ def run_claude(
     settings_file: Path | None = None
     try:
         if repo_dir is not None:
-            settings_content = _fetch_main_settings(repo_dir)
+            settings_content = _fetch_main_settings(repo_dir, cfg)
             if settings_content is not None:
                 tmp = tempfile.NamedTemporaryFile(
                     mode="w", suffix=".json", prefix="autoloop-settings-", delete=False

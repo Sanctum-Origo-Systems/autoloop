@@ -5406,3 +5406,42 @@ def test_evaluate_issue_warns_for_oversized_body(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING):
         evaluate_issue({"number": 21, "title": "T", "body": "123456"}, cfg, Path("/fake/repo"))
     assert "#21" in caplog.text
+
+
+def test_load_project_context_without_claude_md(tmp_path):
+    """No CLAUDE.md: load_project_context returns the missing-file note instead of raising."""
+    from autoloop.implement_issue import NO_CONVENTIONS_NOTE
+
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "main.ts").write_text("export {}\n")
+
+    _tree, claude_md = load_project_context(tmp_path)
+
+    assert claude_md == NO_CONVENTIONS_NOTE
+
+
+def test_evaluate_issue_without_claude_md_puts_note_in_prompt(tmp_path, monkeypatch):
+    from autoloop.implement_issue import NO_CONVENTIONS_NOTE
+    from autoloop.triage_issues import evaluate_issue
+
+    captured = {}
+
+    def fake_run_claude(prompt, *a, **k):
+        captured["prompt"] = prompt
+        return ClaudeResult(
+            json.dumps({"verdict": "ready", "points": 1, "priority": "p1", "reason": "ok"}),
+            0.0,
+            0,
+            0,
+            0,
+            0,
+            True,
+        )
+
+    monkeypatch.setattr("autoloop.triage_issues.fetch_issue_comments", lambda n, c: [])
+    monkeypatch.setattr("autoloop.triage_issues.run_claude", fake_run_claude)
+
+    verdict, _ = evaluate_issue({"number": 1, "title": "T", "body": ""}, _cfg(), tmp_path)
+
+    assert verdict["verdict"] == "ready"
+    assert f"CLAUDE.md:\n{NO_CONVENTIONS_NOTE}" in captured["prompt"]

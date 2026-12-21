@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 from autoloop.claude_runner import ClaudeResult, run_claude
 from autoloop.config import REVIEW_QUEUE_LABEL
 from autoloop.create_issue import build_issue_body
-from autoloop.implement_issue import detect_issue_type, parse_spec_references
+from autoloop.implement_issue import detect_issue_type, parse_spec_references, read_conventions
 from autoloop.review_queue import _DEPENDS_ON_RE, parse_dependency_numbers
 
 
@@ -842,7 +842,7 @@ def load_project_context(
     """Return the project file tree and CLAUDE.md contents for prompt context."""
     files = list_project_files(repo_dir, tree_paths)
     tree = "".join(f + "\n" for f in files)
-    claude_md = (repo_dir / "CLAUDE.md").read_text()
+    claude_md = read_conventions(repo_dir)
     return tree, claude_md
 
 
