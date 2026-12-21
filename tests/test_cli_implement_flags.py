@@ -1,6 +1,11 @@
 from __future__ import annotations
 
-from autoloop.cli import build_parser
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from autoloop.cli import build_parser, main
 
 
 def test_implement_auto_fix_flag():
@@ -41,3 +46,81 @@ def test_implement_existing_flags_unchanged():
     assert args.max_issues == 3
     assert args.auto_fix is True
     assert args.require_design is False
+
+
+# --- fix-pr --findings-file ---
+
+
+def _fix_pr_cfg():
+    return SimpleNamespace(
+        repo="test-owner/test-repo", project_dir="", implement_isolation="worktree"
+    )
+
+
+def test_fix_pr_findings_file_flag_parsed():
+    parser = build_parser()
+    args = parser.parse_args(["fix-pr", "42", "--findings-file", "findings.md"])
+    assert args.pr_number == 42
+    assert args.findings_file == "findings.md"
+
+
+def test_fix_pr_findings_file_default_is_none():
+    parser = build_parser()
+    args = parser.parse_args(["fix-pr", "42"])
+    assert args.findings_file is None
+
+
+def test_fix_pr_findings_file_contents_passed_to_fix_pr(monkeypatch, tmp_path):
+    findings_path = tmp_path / "findings.md"
+    findings_path.write_text("The quick brown fox is not handled\n")
+    monkeypatch.setattr(
+        "sys.argv", ["autoloop", "fix-pr", "42", "--findings-file", str(findings_path)]
+    )
+    with (
+        patch("autoloop.config.load_config", return_value=_fix_pr_cfg()),
+        patch("autoloop.fix_pr.fix_pr", return_value=True) as mock_fix,
+    ):
+        main()
+    mock_fix.assert_called_once()
+    assert mock_fix.call_args[0][1] == 42
+    assert mock_fix.call_args.kwargs["findings"] == "The quick brown fox is not handled\n"
+
+
+def test_fix_pr_without_findings_file_passes_no_findings(monkeypatch):
+    monkeypatch.setattr("sys.argv", ["autoloop", "fix-pr", "42"])
+    with (
+        patch("autoloop.config.load_config", return_value=_fix_pr_cfg()),
+        patch("autoloop.fix_pr.fix_pr", return_value=True) as mock_fix,
+    ):
+        main()
+    mock_fix.assert_called_once()
+    assert mock_fix.call_args.kwargs.get("findings") is None
+
+
+def test_fix_pr_missing_findings_file_exits_with_error(monkeypatch, tmp_path, capsys):
+    missing = tmp_path / "does-not-exist.md"
+    monkeypatch.setattr("sys.argv", ["autoloop", "fix-pr", "42", "--findings-file", str(missing)])
+    with (
+        patch("autoloop.config.load_config", return_value=_fix_pr_cfg()),
+        patch("autoloop.fix_pr.fix_pr", return_value=True) as mock_fix,
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+    assert exc_info.value.code != 0
+    err = capsys.readouterr().err
+    assert "Could not read findings file" in err
+    assert str(missing) in err
+    mock_fix.assert_not_called()
+
+
+def test_fix_pr_unreadable_findings_file_exits_with_error(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr("sys.argv", ["autoloop", "fix-pr", "42", "--findings-file", str(tmp_path)])
+    with (
+        patch("autoloop.config.load_config", return_value=_fix_pr_cfg()),
+        patch("autoloop.fix_pr.fix_pr", return_value=True) as mock_fix,
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+    assert exc_info.value.code != 0
+    assert "Could not read findings file" in capsys.readouterr().err
+    mock_fix.assert_not_called()

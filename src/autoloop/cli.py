@@ -103,6 +103,12 @@ def build_parser():
         "fix-pr", help="Fix a PR by rebasing on main and resolving conflicts"
     )
     fix_parser.add_argument("pr_number", type=int, help="PR number to fix")
+    fix_parser.add_argument(
+        "--findings-file",
+        metavar="PATH",
+        default=None,
+        help="File of review findings for Claude to address, even when checks pass",
+    )
 
     # review-pr
     review_parser = subparsers.add_parser(
@@ -282,6 +288,14 @@ def main():
         from autoloop.config import load_config
         from autoloop.implement_issue import detect_active_claude_session
 
+        findings = None
+        if args.findings_file is not None:
+            try:
+                findings = Path(args.findings_file).read_text()
+            except (OSError, UnicodeDecodeError) as exc:
+                print(f"Could not read findings file {args.findings_file}: {exc}", file=sys.stderr)
+                sys.exit(1)
+
         cfg = load_config()
         if cfg.implement_isolation != "worktree":
             session_detected = detect_active_claude_session(cfg.project_dir)
@@ -293,7 +307,7 @@ def main():
                 sys.exit(1)
         from autoloop.fix_pr import fix_pr
 
-        success = fix_pr(ctx, args.pr_number, cfg)
+        success = fix_pr(ctx, args.pr_number, cfg, findings=findings)
         if not success:
             sys.exit(1)
 
