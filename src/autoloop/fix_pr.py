@@ -5,6 +5,7 @@ Detects what's wrong with a PR and applies the appropriate fix:
 - Merge conflicts: rebase, Claude resolves conflicts, push
 - Lint/format failures: run ruff fix + format, commit, push
 - Test failures: Claude fixes the code, verify, commit, push
+- Review findings: Claude addresses them, even when checks are green
 - Combinations: rebase first, then fix checks
 """
 
@@ -44,11 +45,22 @@ described below. Do not change the intent of the code — only fix what's broken
 
 Failing checks:
 {errors}
-
+{findings}
 After fixing, run `{verify_cmd}` and `{lint_cmd}` to confirm everything passes.
-Stage and commit the fixes with message: "fix: resolve failing checks after rebase"
+Stage and commit the fixes with message: "{commit_msg}"
 Do not run git push.
 """
+
+FINDINGS_SECTION = """
+A reviewer also reported the findings below. Address each one, even if no
+checks are failing. Keep the changes scoped to what the findings ask for.
+
+Review findings:
+{findings}
+"""
+
+CHECKS_COMMIT_MSG = "fix: resolve failing checks after rebase"
+FINDINGS_COMMIT_MSG = "fix: address review findings"
 
 
 @dataclass
@@ -246,17 +258,29 @@ def run_lint_fix(cfg: AutoLoopConfig, repo_dir: Path) -> tuple[bool, str]:
     return check_result.returncode == 0, output
 
 
-def fix_checks_with_claude(
-    errors: str, cfg: AutoLoopConfig, *, repo_dir: Path | None = None
-) -> bool:
-    """Use Claude to fix failing test/lint issues. Returns True if successful."""
-    from autoloop.claude_runner import run_claude
-
-    prompt = FIX_CHECKS_PROMPT.format(
-        errors=errors[-2000:],
+def build_fix_checks_prompt(errors: str, cfg: AutoLoopConfig, findings: str | None = None) -> str:
+    """Format FIX_CHECKS_PROMPT with check errors and, if given, review findings."""
+    findings = (findings or "").strip()
+    return FIX_CHECKS_PROMPT.format(
+        errors=errors[-2000:] or "(none)",
+        findings=FINDINGS_SECTION.format(findings=findings) if findings else "",
         verify_cmd=cfg.verify_cmd,
         lint_cmd=cfg.lint_command,
+        commit_msg=FINDINGS_COMMIT_MSG if findings else CHECKS_COMMIT_MSG,
     )
+
+
+def fix_checks_with_claude(
+    errors: str,
+    cfg: AutoLoopConfig,
+    *,
+    repo_dir: Path | None = None,
+    findings: str | None = None,
+) -> bool:
+    """Use Claude to fix failing test/lint issues and review findings. True if successful."""
+    from autoloop.claude_runner import run_claude
+
+    prompt = build_fix_checks_prompt(errors, cfg, findings)
     result = run_claude(prompt, cfg.impl_model, cfg.impl_timeout, repo_dir=repo_dir)
     return result.success
 
@@ -300,7 +324,7 @@ def commit_fixes(repo_dir: Path) -> bool:
     """Stage all changes and commit."""
     subprocess.run(["git", "add", "-A"], cwd=repo_dir, capture_output=True)
     result = subprocess.run(
-        ["git", "commit", "-m", "fix: resolve failing checks after rebase"],
+        ["git", "commit", "-m", CHECKS_COMMIT_MSG],
         cwd=repo_dir,
         capture_output=True,
         text=True,
@@ -367,30 +391,39 @@ def _handle_rebase(cfg: AutoLoopConfig, repo_dir: Path) -> bool:
     return True
 
 
-def _handle_checks(cfg: AutoLoopConfig, repo_dir: Path) -> bool:
-    """Fix lint and test failures. Returns True on success."""
+def _handle_checks(cfg: AutoLoopConfig, repo_dir: Path, findings: str = "") -> bool:
+    """Fix lint and test failures, plus review findings if given. Returns True on success."""
     lint_ok, lint_output = lint_check(cfg, repo_dir)
     test_ok, test_output = verify(cfg, repo_dir)
 
-    if lint_ok and test_ok:
+    if lint_ok and test_ok and not findings:
         return True
 
-    if not lint_ok:
-        print("  Lint check failed. Running auto-fix...")
-        fixed, fix_output = run_lint_fix(cfg, repo_dir)
-        if fixed:
-            print("  Lint auto-fixed.")
-        else:
-            print("  Lint auto-fix insufficient. Asking Claude...")
-            if not fix_checks_with_claude(lint_output, cfg, repo_dir=repo_dir):
-                print("  Claude could not fix lint issues.")
-                return False
-
-    if not test_ok:
-        print("  Tests failed. Asking Claude to fix...")
-        if not fix_checks_with_claude(test_output, cfg, repo_dir=repo_dir):
-            print("  Claude could not fix test failures.")
+    if findings:
+        print("  Addressing review findings with Claude...")
+        errors = "\n".join(
+            output for ok, output in ((lint_ok, lint_output), (test_ok, test_output)) if not ok
+        )
+        if not fix_checks_with_claude(errors, cfg, repo_dir=repo_dir, findings=findings):
+            print("  Claude could not address review findings.")
             return False
+    else:
+        if not lint_ok:
+            print("  Lint check failed. Running auto-fix...")
+            fixed, fix_output = run_lint_fix(cfg, repo_dir)
+            if fixed:
+                print("  Lint auto-fixed.")
+            else:
+                print("  Lint auto-fix insufficient. Asking Claude...")
+                if not fix_checks_with_claude(lint_output, cfg, repo_dir=repo_dir):
+                    print("  Claude could not fix lint issues.")
+                    return False
+
+        if not test_ok:
+            print("  Tests failed. Asking Claude to fix...")
+            if not fix_checks_with_claude(test_output, cfg, repo_dir=repo_dir):
+                print("  Claude could not fix test failures.")
+                return False
 
     print("  Re-verifying after fixes...")
     lint_ok, _ = lint_check(cfg, repo_dir)
@@ -403,13 +436,17 @@ def _handle_checks(cfg: AutoLoopConfig, repo_dir: Path) -> bool:
     return True
 
 
-def fix_pr(ctx: RepoContext, pr_number: int, cfg: AutoLoopConfig) -> bool:
+def fix_pr(
+    ctx: RepoContext, pr_number: int, cfg: AutoLoopConfig, findings: str | None = None
+) -> bool:
     """Fix a PR by detecting issues and applying appropriate fixes.
 
     Handles: stale base, merge conflicts, lint failures, test failures,
-    and combinations thereof. Returns True if the PR was fixed and pushed.
-    Posts a GitHub comment on the PR describing the outcome.
+    and combinations thereof. When review findings are given, Claude addresses
+    them even if the PR is up to date with green checks. Returns True if the
+    PR was fixed and pushed. Posts a GitHub comment on the PR describing the outcome.
     """
+    findings = (findings or "").strip()
     repo_dir = ctx.repo_dir
     print(f"Fixing PR #{pr_number}...")
 
@@ -442,7 +479,7 @@ def fix_pr(ctx: RepoContext, pr_number: int, cfg: AutoLoopConfig) -> bool:
         needs_rebase = is_behind_main(pr.branch, repo_dir)
         needs_check_fix = bool(pr.failing_checks)
 
-        if not needs_rebase and not needs_check_fix:
+        if not needs_rebase and not needs_check_fix and not findings:
             print("  PR is up-to-date and checks pass. Nothing to fix.")
             restore_main(repo_dir)
             return True
@@ -463,16 +500,23 @@ def fix_pr(ctx: RepoContext, pr_number: int, cfg: AutoLoopConfig) -> bool:
             )
 
         print("  Running checks...")
-        if not _handle_checks(cfg, repo_dir):
+        if not _handle_checks(cfg, repo_dir, findings):
             failing = ", ".join(pr.failing_checks) if pr.failing_checks else "lint/tests"
+            reason = (
+                "could not address review findings"
+                if findings
+                else f"could not fix failing checks ({failing})"
+            )
             post_pr_comment(
                 pr_number,
                 cfg.repo,
-                f"{COMMENT_PREFIX} Failed — could not fix failing checks ({failing})."
-                " Manual intervention required.",
+                f"{COMMENT_PREFIX} Failed — {reason}. Manual intervention required.",
             )
             restore_main(repo_dir)
             return False
+
+        if findings:
+            actions.append("addressed review findings")
 
         if has_staged_changes(repo_dir):
             print("  Committing fixes...")

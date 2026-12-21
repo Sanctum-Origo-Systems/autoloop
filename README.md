@@ -370,6 +370,12 @@ Detects and fixes:
 - **Lint failures**: runs ruff fix/format, falls back to Claude
 - **Test failures**: Claude fixes the code, re-verifies
 
+Pass `--findings-file PATH` to hand Claude a file of review findings. Claude addresses them even when the PR is up to date and its checks pass. Without the flag, or with an empty file, an up-to-date PR with passing checks is left alone. A missing or unreadable file exits with an error.
+
+```bash
+autoloop fix-pr 42 --findings-file findings.md
+```
+
 ### 9. Review a PR
 
 ```bash
@@ -720,7 +726,7 @@ The commands above backfill autoloop's own repo. For another repo, run the scrip
 | `autoloop plan` | Create issues from a spec file |
 | `autoloop triage` | Triage untriaged issues |
 | `autoloop implement` | Implement top ready issue |
-| `autoloop fix-pr` | Fix a PR (rebase, resolve conflicts, fix checks) |
+| `autoloop fix-pr` | Fix a PR (rebase, resolve conflicts, fix checks). `--findings-file PATH` also has Claude address review findings, even when checks pass |
 | `autoloop review-pr` | Review a PR (mutation gate + semantic review, no merge) |
 | `autoloop status` | Show last run, ready issues, timers |
 | `autoloop auto-close-parent` | Close parent when all sub-issues done |

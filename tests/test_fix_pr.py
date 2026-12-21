@@ -15,6 +15,7 @@ from autoloop.fix_pr import (
     _get_unmerged_files,
     _parse_conflicting_files,
     abort_rebase,
+    build_fix_checks_prompt,
     checkout_branch,
     commit_fixes,
     continue_rebase,
@@ -821,6 +822,168 @@ def test_fix_pr_push_failure(capsys):
     assert result is False
     out = capsys.readouterr().out
     assert "Push failed" in out
+
+
+# --- review findings ---
+
+_FINDING = "The quick brown fox is not handled"
+
+
+def _recording_run(calls, *, dirty=False, verify_fail_first=False):
+    """Fake subprocess.run/run_shell that records list commands and simulates git state."""
+    verify_calls = [0]
+
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, list):
+            calls.append(cmd)
+            if cmd[:2] == ["git", "status"] and dirty:
+                return _ok(stdout=" M src/a.py\n")
+            return _ok()
+        if cmd == "echo ok":
+            verify_calls[0] += 1
+            if verify_fail_first and verify_calls[0] == 1:
+                return _ok(returncode=1, stdout="FAILED test_widget_spins")
+        return _ok(stdout="ok")
+
+    return fake_run
+
+
+def test_fix_pr_findings_run_claude_on_green_up_to_date_pr(capsys):
+    cfg = _cfg()
+    ctx = _ctx()
+    calls = []
+    fake_run = _recording_run(calls)
+
+    with (
+        patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
+        patch("autoloop.fix_pr.is_behind_main", return_value=False),
+        patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
+        patch(
+            "autoloop.claude_runner.run_claude", return_value=SimpleNamespace(success=True)
+        ) as mock_claude,
+    ):
+        result = fix_pr(ctx, 42, cfg, findings=_FINDING)
+
+    assert result is True
+    mock_claude.assert_called_once()
+    assert _FINDING in mock_claude.call_args[0][0]
+    assert "Nothing to fix" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("findings", [None, "", "  \n\t "])
+def test_fix_pr_no_findings_green_pr_does_nothing(findings, capsys):
+    cfg = _cfg()
+    ctx = _ctx()
+    calls = []
+    fake_run = _recording_run(calls)
+
+    with (
+        patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
+        patch("autoloop.fix_pr.is_behind_main", return_value=False),
+        patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
+        patch("autoloop.claude_runner.run_claude") as mock_claude,
+    ):
+        result = fix_pr(ctx, 42, cfg, findings=findings)
+
+    assert result is True
+    assert "Nothing to fix." in capsys.readouterr().out
+    mock_claude.assert_not_called()
+    assert not any("push" in c for c in calls)
+
+
+def test_fix_pr_findings_with_changes_pushes_and_returns_true(capsys):
+    cfg = _cfg()
+    ctx = _ctx()
+    calls = []
+    fake_run = _recording_run(calls, dirty=True)
+
+    with (
+        patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
+        patch("autoloop.fix_pr.is_behind_main", return_value=False),
+        patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
+        patch("autoloop.claude_runner.run_claude", return_value=SimpleNamespace(success=True)),
+    ):
+        result = fix_pr(ctx, 42, cfg, findings=_FINDING)
+
+    assert result is True
+    assert ["git", "push", "--force-with-lease", "origin", "autoloop/42-fix"] in calls
+    comments = [c for c in calls if c[:3] == ["gh", "pr", "comment"]]
+    assert "addressed review findings" in comments[-1][-1]
+    assert "fixed and pushed" in capsys.readouterr().out
+
+
+def test_fix_pr_findings_claude_failure_returns_false(capsys):
+    cfg = _cfg()
+    ctx = _ctx()
+    calls = []
+    fake_run = _recording_run(calls)
+
+    with (
+        patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
+        patch("autoloop.fix_pr.is_behind_main", return_value=False),
+        patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
+        patch("autoloop.claude_runner.run_claude", return_value=SimpleNamespace(success=False)),
+    ):
+        result = fix_pr(ctx, 42, cfg, findings=_FINDING)
+
+    assert result is False
+    assert not any("push" in c for c in calls)
+    comments = [c for c in calls if c[:3] == ["gh", "pr", "comment"]]
+    assert "could not address review findings" in comments[-1][-1]
+    assert "could not address review findings" in capsys.readouterr().out
+
+
+def test_fix_pr_findings_with_failing_checks_prompt_has_both():
+    cfg = _cfg()
+    ctx = _ctx()
+    calls = []
+    fake_run = _recording_run(calls, verify_fail_first=True)
+
+    with (
+        patch(
+            "autoloop.fix_pr.get_pr_info",
+            return_value=_fake_pr_info(failing_checks=["test"]),
+        ),
+        patch("autoloop.fix_pr.is_behind_main", return_value=False),
+        patch("autoloop.fix_pr.subprocess.run", fake_run),
+        patch("autoloop.fix_pr.run_shell", fake_run),
+        patch(
+            "autoloop.claude_runner.run_claude", return_value=SimpleNamespace(success=True)
+        ) as mock_claude,
+    ):
+        result = fix_pr(ctx, 42, cfg, findings=_FINDING)
+
+    assert result is True
+    mock_claude.assert_called_once()
+    prompt = mock_claude.call_args[0][0]
+    assert _FINDING in prompt
+    assert "FAILED test_widget_spins" in prompt
+
+
+def test_build_fix_checks_prompt_includes_findings():
+    prompt = build_fix_checks_prompt("", _cfg(), findings=_FINDING)
+    assert _FINDING in prompt
+    assert "fix: address review findings" in prompt
+
+
+def test_build_fix_checks_prompt_includes_errors_alongside_findings():
+    prompt = build_fix_checks_prompt("FAILED test_widget_spins", _cfg(), findings=_FINDING)
+    assert _FINDING in prompt
+    assert "FAILED test_widget_spins" in prompt
+    assert "echo ok" in prompt
+    assert "echo lint-ok" in prompt
+
+
+@pytest.mark.parametrize("findings", [None, "", "   "])
+def test_build_fix_checks_prompt_without_findings_unchanged(findings):
+    prompt = build_fix_checks_prompt("FAILED test_widget_spins", _cfg(), findings=findings)
+    assert "FAILED test_widget_spins" in prompt
+    assert "Review findings" not in prompt
+    assert "fix: resolve failing checks after rebase" in prompt
 
 
 # --- post_pr_comment ---
