@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import dataclasses
+
 import json
 import logging
 import os
@@ -15,14 +17,6 @@ import autoloop.implement_issue as implement_issue
 from autoloop.claude_runner import ClaudeResult
 from autoloop.config import AutoLoopConfig, RepoContext
 from autoloop.implement_issue import (
-    EMPTY_BRANCH_DIAGNOSTIC,
-    REVIEW_FAILURE_MARKER,
-    REVIEW_PROMPT,
-    SystemicError,
-    _get_last_review_comment,
-    _get_own_pid_chain,
-    _get_ppid_via_proc,
-    _get_ppid_via_ps,
     acquire_lock,
     build_branch_name,
     build_changed_files_manifest,
@@ -41,6 +35,7 @@ from autoloop.implement_issue import (
     design_required,
     detect_active_claude_session,
     detect_issue_type,
+    EMPTY_BRANCH_DIAGNOSTIC,
     ensure_clean_main,
     ensure_worktree,
     extract_linked_issue_number,
@@ -49,6 +44,10 @@ from autoloop.implement_issue import (
     format_missing_issue_section,
     format_pr_description_section,
     get_issue_by_number,
+    _get_last_review_comment,
+    _get_own_pid_chain,
+    _get_ppid_via_proc,
+    _get_ppid_via_ps,
     has_design_comment,
     has_needs_design_label,
     implement,
@@ -57,6 +56,7 @@ from autoloop.implement_issue import (
     is_branch_empty,
     log_run,
     mutation_gate,
+    NO_CONVENTIONS_NOTE,
     parent_issue_number,
     parse_and_strip_metric_targets,
     parse_dependency_numbers,
@@ -65,14 +65,18 @@ from autoloop.implement_issue import (
     post_in_progress_comment,
     post_timeout_failure,
     priority_rank,
+    read_conventions,
     release_lock,
     reset_worktree_branch,
     resolve_working_dir,
+    REVIEW_FAILURE_MARKER,
     review_implementation,
+    REVIEW_PROMPT,
     run_auto_fix_loop,
     scan_test_integrity_violations,
     select_top_issue,
     strip_type_prefix,
+    SystemicError,
     truncate_spec,
     try_auto_merge,
     unblock_ready_issues,
@@ -1057,7 +1061,9 @@ def test_implement_uses_cfg_model_and_timeout(monkeypatch):
         captured["timeout"] = kwargs.get("timeout")
         return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
-    monkeypatch.setattr(implement_issue, "build_implementation_prompt", lambda issue: "prompt")
+    monkeypatch.setattr(
+        implement_issue, "build_implementation_prompt", lambda issue, repo_dir=None: "prompt"
+    )
     monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
 
     implement({"number": 1, "title": "Test", "body": ""})
@@ -1875,7 +1881,9 @@ def test_implement_single_issue_reports_permission_denials_in_pr_body(
         }
     ]
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
-    monkeypatch.setattr(implement_issue, "build_implementation_prompt", lambda issue: "prompt")
+    monkeypatch.setattr(
+        implement_issue, "build_implementation_prompt", lambda issue, repo_dir=None: "prompt"
+    )
     monkeypatch.setattr(implement_issue, "run_claude", lambda *a, **kw: impl_result)
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-add-feature"
@@ -1965,7 +1973,7 @@ def test_implement_single_issue_raises_systemic_error_on_unexpected_exception(mo
 
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     monkeypatch.setattr(implement_issue, "ensure_clean_main", lambda repo_dir=None: None)
-    monkeypatch.setattr(implement_issue, "design_gate", lambda i, require_design=False: True)
+    monkeypatch.setattr(implement_issue, "design_gate", lambda i, require_design=False, **kw: True)
 
     def exploding_run(cmd, **kwargs):
         raise RuntimeError("unexpected failure")
@@ -2051,7 +2059,9 @@ def test_implement_appends_previous_errors_to_prompt(monkeypatch):
         captured["cmd"] = cmd
         return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
-    monkeypatch.setattr(implement_issue, "build_implementation_prompt", lambda issue: "BASE_PROMPT")
+    monkeypatch.setattr(
+        implement_issue, "build_implementation_prompt", lambda issue, repo_dir=None: "BASE_PROMPT"
+    )
     monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
 
     implement({"number": 1, "title": "Test", "body": ""}, previous_errors="test failure output")
@@ -2069,7 +2079,9 @@ def test_implement_no_previous_errors_omits_section(monkeypatch):
         captured["cmd"] = cmd
         return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
-    monkeypatch.setattr(implement_issue, "build_implementation_prompt", lambda issue: "BASE_PROMPT")
+    monkeypatch.setattr(
+        implement_issue, "build_implementation_prompt", lambda issue, repo_dir=None: "BASE_PROMPT"
+    )
     monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
 
     implement({"number": 1, "title": "Test", "body": ""})
@@ -2205,7 +2217,9 @@ def test_design_gate_generates_design_when_missing(monkeypatch):
     events = {}
 
     monkeypatch.setattr(implement_issue, "has_design_comment", lambda n: False)
-    monkeypatch.setattr(implement_issue, "design_issue", lambda i: "generated design")
+    monkeypatch.setattr(
+        implement_issue, "design_issue", lambda i, repo_dir=None: "generated design"
+    )
     monkeypatch.setattr(implement_issue, "post_design", lambda n, d: events.update(posted=(n, d)))
     monkeypatch.setattr(
         implement_issue, "add_needs_design_label", lambda n: events.update(labeled=n)
@@ -4827,7 +4841,9 @@ def _patch_single_issue(monkeypatch, mutation_gate_fn, calls, prompts=None, appr
     if prompts is None:
         monkeypatch.setattr(implement_issue, "implement", lambda *a, **kw: _claude_result())
     else:
-        monkeypatch.setattr(implement_issue, "build_implementation_prompt", lambda issue: "BASE")
+        monkeypatch.setattr(
+            implement_issue, "build_implementation_prompt", lambda issue, repo_dir=None: "BASE"
+        )
         monkeypatch.setattr(
             implement_issue,
             "run_claude",
@@ -7202,7 +7218,7 @@ def test_cleanup_worktree_branch_removes_worktree_then_branch(monkeypatch, tmp_p
 
 def _patch_single_issue_steps(monkeypatch, ctx, wt_path, received, *, verify_ok=True):
     """Stub implement_single_issue's steps, recording the repo_dir/cwd each one receives."""
-    monkeypatch.setattr(implement_issue, "design_gate", lambda issue, rd=False: True)
+    monkeypatch.setattr(implement_issue, "design_gate", lambda issue, rd=False, **kw: True)
     monkeypatch.setattr(implement_issue, "post_in_progress_comment", lambda n: None)
     monkeypatch.setattr(implement_issue, "label_in_review", lambda n: None)
     monkeypatch.setattr(implement_issue, "ensure_clean_main", lambda repo_dir=None: None)
@@ -7496,7 +7512,7 @@ def test_implement_single_issue_worktree_keeps_main_checkout_on_main(monkeypatch
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     monkeypatch.setattr(implement_issue, "implement", fake_implement)
-    monkeypatch.setattr(implement_issue, "design_gate", lambda issue, rd=False: True)
+    monkeypatch.setattr(implement_issue, "design_gate", lambda issue, rd=False, **kw: True)
     monkeypatch.setattr(implement_issue, "post_in_progress_comment", lambda n: None)
     monkeypatch.setattr(implement_issue, "label_in_review", lambda n: None)
     monkeypatch.setattr(
@@ -7992,3 +8008,106 @@ def test_remove_merged_worktree_warns_when_branch_delete_fails(monkeypatch, tmp_
         remove_merged_worktree(ctx, ctx.worktree_dir / _MERGE_BRANCH, _MERGE_BRANCH)
 
     assert any("Could not delete local branch" in r.getMessage() for r in caplog.records)
+
+
+def test_read_conventions_returns_file_text(tmp_path):
+    (tmp_path / "CLAUDE.md").write_text("# Project\nConventions here")
+    assert read_conventions(tmp_path) == "# Project\nConventions here"
+
+
+def test_read_conventions_returns_note_when_missing(tmp_path):
+    assert read_conventions(tmp_path) == NO_CONVENTIONS_NOTE
+
+
+def test_build_implementation_prompt_without_claude_md(monkeypatch, tmp_path):
+    """No CLAUDE.md: the prompt builds and carries the missing-file note."""
+    import autoloop.triage_issues as triage_issues
+
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    monkeypatch.setattr(triage_issues, "fetch_issue_comments", lambda n, c: [])
+    (tmp_path / "app").mkdir()
+    (tmp_path / "app" / "main.ts").write_text("export {}\n")
+
+    issue = {"number": 1, "title": "fix: The quick brown fox", "body": ""}
+    prompt = implement_issue.build_implementation_prompt(issue, repo_dir=tmp_path)
+
+    assert f"## Project Conventions\n\n{NO_CONVENTIONS_NOTE}\n\n" in prompt
+
+
+def test_build_implementation_prompt_with_claude_md_has_no_note(monkeypatch, tmp_path):
+    import autoloop.triage_issues as triage_issues
+
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    monkeypatch.setattr(triage_issues, "fetch_issue_comments", lambda n, c: [])
+    (tmp_path / "CLAUDE.md").write_text("# Widget conventions")
+
+    issue = {"number": 1, "title": "fix: The quick brown fox", "body": ""}
+    prompt = implement_issue.build_implementation_prompt(issue, repo_dir=tmp_path)
+
+    assert "## Project Conventions\n\n# Widget conventions\n\n" in prompt
+    assert NO_CONVENTIONS_NOTE not in prompt
+
+
+def test_design_issue_without_claude_md(monkeypatch, tmp_path):
+    """No CLAUDE.md: design_issue runs and its prompt carries the missing-file note."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    captured = {}
+
+    def fake_run_claude(prompt, *a, **kw):
+        captured["prompt"] = prompt
+        return dataclasses.replace(_claude_result(), text="design proposal")
+
+    monkeypatch.setattr(implement_issue, "run_claude", fake_run_claude)
+
+    design = design_issue({"number": 1, "title": "T", "body": ""}, repo_dir=tmp_path)
+
+    assert design == "design proposal"
+    assert f"## Project Conventions\n\n{NO_CONVENTIONS_NOTE}\n\n" in captured["prompt"]
+
+
+def test_design_gate_passes_repo_dir_to_design_issue(monkeypatch, tmp_path):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    monkeypatch.setattr(implement_issue, "has_design_comment", lambda n: False)
+    monkeypatch.setattr(implement_issue, "post_design", lambda n, d: None)
+    monkeypatch.setattr(implement_issue, "add_needs_design_label", lambda n: None)
+    received = {}
+
+    def fake_design_issue(issue, repo_dir=None):
+        received["repo_dir"] = repo_dir
+        return "design"
+
+    monkeypatch.setattr(implement_issue, "design_issue", fake_design_issue)
+    issue = {"number": 44, "title": "T", "body": "b", "labels": []}
+
+    assert design_gate(issue, require_design=True, repo_dir=tmp_path) is False
+    assert received["repo_dir"] == tmp_path
+
+
+def test_implement_uses_worktree_claude_md(monkeypatch, tmp_path):
+    """implement() builds its prompt from the worktree's CLAUDE.md, not the cwd's."""
+    import autoloop.triage_issues as triage_issues
+
+    main_checkout = tmp_path / "main"
+    worktree = tmp_path / "worktree"
+    main_checkout.mkdir()
+    worktree.mkdir()
+    (main_checkout / "CLAUDE.md").write_text("MAIN CHECKOUT CONVENTIONS")
+    (worktree / "CLAUDE.md").write_text("WORKTREE CONVENTIONS")
+    monkeypatch.chdir(main_checkout)
+
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    monkeypatch.setattr(triage_issues, "fetch_issue_comments", lambda n, c: [])
+    captured = {}
+
+    def fake_run_claude(prompt, *a, **kw):
+        captured["prompt"] = prompt
+        captured["repo_dir"] = kw.get("repo_dir")
+        return _claude_result()
+
+    monkeypatch.setattr(implement_issue, "run_claude", fake_run_claude)
+
+    implement({"number": 1, "title": "T", "body": ""}, repo_dir=worktree)
+
+    assert "WORKTREE CONVENTIONS" in captured["prompt"]
+    assert "MAIN CHECKOUT CONVENTIONS" not in captured["prompt"]
+    assert captured["repo_dir"] == worktree
