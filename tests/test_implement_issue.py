@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import ast
 import dataclasses
-
 import json
 import logging
 import os
@@ -119,6 +119,8 @@ def _test_cfg(**overrides):
         "pr_reviewer": "review-bot",
         "max_retries": 3,
         "verify_cmd": "echo ok",
+        # Pinned so faked subprocess.run calls never see an origin/HEAD detection probe.
+        "default_branch": "main",
     }
     defaults.update(overrides)
     return AutoLoopConfig(**defaults)
@@ -1847,6 +1849,7 @@ def test_create_branch_ignores_remote_delete_failure(monkeypatch):
 
 
 def test_ensure_clean_main_calls_three_git_commands(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     calls = []
 
     def fake_run(cmd, **kwargs):
@@ -3072,6 +3075,8 @@ def test_label_in_review_uses_cfg_repo(monkeypatch):
 
 
 def test_is_branch_empty_true_when_zero_commits(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+
     def fake_run(cmd, **kwargs):
         return type("R", (), {"returncode": 0, "stdout": "0\n", "stderr": ""})()
 
@@ -3080,6 +3085,8 @@ def test_is_branch_empty_true_when_zero_commits(monkeypatch):
 
 
 def test_is_branch_empty_true_when_command_fails(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+
     def fake_run(cmd, **kwargs):
         return type("R", (), {"returncode": 1, "stdout": "", "stderr": "error"})()
 
@@ -3088,6 +3095,8 @@ def test_is_branch_empty_true_when_command_fails(monkeypatch):
 
 
 def test_is_branch_empty_false_when_commits_exist(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+
     def fake_run(cmd, **kwargs):
         return type("R", (), {"returncode": 0, "stdout": "3\n", "stderr": ""})()
 
@@ -4838,6 +4847,7 @@ def test_is_branch_empty_true_when_local_main_is_behind(monkeypatch, tmp_path):
     """Regression (#585): a branch with no commits of its own is empty even when the
     local main lags origin/main."""
     repo = _stale_main_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     _git("checkout", "-q", "-b", "untouched", "origin/main", cwd=repo)
 
     assert is_branch_empty("untouched", repo) is True
@@ -7094,6 +7104,7 @@ def test_verify_implementation_uses_repo_dir(monkeypatch, tmp_path):
 
 def test_ensure_worktree_creates_worktree(monkeypatch, tmp_path):
     """ensure_worktree calls git worktree add when path doesn't exist."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path)
     captured = {}
 
@@ -7143,6 +7154,7 @@ def test_ensure_worktree_path_under_worktree_dir(tmp_path):
 
 def test_reset_worktree_branch_runs_checkout(monkeypatch, tmp_path):
     """reset_worktree_branch discards leftovers, then runs git checkout -B, all in the worktree."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     calls = []
 
     def fake_run(cmd, **kwargs):
@@ -7171,6 +7183,7 @@ def test_resolve_working_dir_off_returns_cwd(monkeypatch, tmp_path):
 
 def test_resolve_working_dir_worktree_returns_worktree_path(monkeypatch, tmp_path):
     """resolve_working_dir creates/reuses worktree when isolation is 'worktree'."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path)
     calls = []
 
@@ -7190,6 +7203,7 @@ def test_resolve_working_dir_worktree_returns_worktree_path(monkeypatch, tmp_pat
 
 def test_resolve_working_dir_worktree_does_not_create_under_cwd(monkeypatch, tmp_path):
     """The worktree path should never be under cwd."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     data_dir = tmp_path / "data"
     cwd = tmp_path / "project"
     cwd.mkdir()
@@ -8163,3 +8177,321 @@ def test_implement_uses_worktree_claude_md(monkeypatch, tmp_path):
     assert "WORKTREE CONVENTIONS" in captured["prompt"]
     assert "MAIN CHECKOUT CONVENTIONS" not in captured["prompt"]
     assert captured["repo_dir"] == worktree
+
+
+@pytest.fixture(autouse=True)
+def _reset_cfg(monkeypatch):
+    """Start each test with no module cfg; review_pr elsewhere sets it without restoring it."""
+    monkeypatch.setattr(implement_issue, "cfg", None)
+
+
+# --- Resolved default branch (#605) ---
+
+
+def _cloned_repo(tmp_path: Path, monkeypatch, default: str) -> Path:
+    """Clone a bare origin whose only branch, *default*, is its HEAD.
+
+    The clone's origin/HEAD points at origin/<default>; no other branch exists anywhere.
+    """
+    for var, val in {
+        "GIT_AUTHOR_NAME": "Test Bot",
+        "GIT_AUTHOR_EMAIL": "bot@example.com",
+        "GIT_COMMITTER_NAME": "Test Bot",
+        "GIT_COMMITTER_EMAIL": "bot@example.com",
+    }.items():
+        monkeypatch.setenv(var, val)
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    checkout = tmp_path / "checkout"
+    _git("init", "-q", "--bare", "-b", default, str(origin), cwd=tmp_path)
+    _git("init", "-q", "-b", default, str(seed), cwd=tmp_path)
+    (seed / "README.md").write_text("widget\n")
+    _git("add", "README.md", cwd=seed)
+    _git("commit", "-q", "-m", "init", cwd=seed)
+    _git("remote", "add", "origin", str(origin), cwd=seed)
+    _git("push", "-q", "-u", "origin", default, cwd=seed)
+    _git("clone", "-q", str(origin), str(checkout), cwd=tmp_path)
+    return checkout
+
+
+def _push_upstream_commit(tmp_path: Path, default: str) -> str:
+    """Advance origin/<default> from the seed clone; return the new commit."""
+    seed = tmp_path / "seed"
+    (seed / "CHANGELOG.md").write_text("upstream\n")
+    _git("add", "CHANGELOG.md", cwd=seed)
+    _git("commit", "-q", "-m", "upstream", cwd=seed)
+    _git("push", "-q", "origin", default, cwd=seed)
+    return _git("rev-parse", "HEAD", cwd=seed)
+
+
+def _record_subprocess(monkeypatch, stdout: str = "") -> list:
+    """Replace subprocess.run with a fake that records each command and returns *stdout*."""
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return type("R", (), {"returncode": 0, "stdout": stdout, "stderr": ""})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    return calls
+
+
+def _flat_args(calls: list) -> list[str]:
+    return [str(arg) for cmd in calls if isinstance(cmd, list) for arg in cmd]
+
+
+def test_ensure_worktree_uses_configured_trunk(monkeypatch, tmp_path):
+    """With default_branch = "trunk", the worktree is created from origin/trunk."""
+    checkout = _cloned_repo(tmp_path, monkeypatch, "trunk")
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
+    ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=checkout)
+
+    wt_path = ensure_worktree(ctx, "fix/1-x")
+
+    assert _git("rev-parse", "HEAD", cwd=wt_path) == _git("rev-parse", "origin/trunk", cwd=checkout)
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=wt_path) == "fix/1-x"
+
+
+def test_ensure_worktree_detects_trunk_from_origin_head(monkeypatch, tmp_path):
+    """With default_branch unset, origin/HEAD -> origin/trunk is used instead of origin/main."""
+    checkout = _cloned_repo(tmp_path, monkeypatch, "trunk")
+    monkeypatch.setattr(
+        implement_issue, "cfg", _test_cfg(default_branch="", project_dir=str(checkout))
+    )
+    ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=checkout)
+
+    wt_path = ensure_worktree(ctx, "fix/1-x")
+
+    assert _git("rev-parse", "HEAD", cwd=wt_path) == _git("rev-parse", "origin/trunk", cwd=checkout)
+
+
+def test_reset_worktree_branch_resets_to_origin_trunk(monkeypatch, tmp_path):
+    """reset_worktree_branch drops earlier commits and dirt and resets to origin/trunk."""
+    checkout = _cloned_repo(tmp_path, monkeypatch, "trunk")
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
+    ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=checkout)
+    wt_path = ensure_worktree(ctx, "fix/1-x")
+    (wt_path / "stale.py").write_text("x = 1\n")
+    _git("add", "stale.py", cwd=wt_path)
+    _git("commit", "-q", "-m", "earlier attempt", cwd=wt_path)
+    (wt_path / "README.md").write_text("dirty\n")
+    (wt_path / "untracked.txt").write_text("leftover\n")
+
+    reset_worktree_branch(wt_path, "fix/1-x")
+
+    assert _git("rev-parse", "HEAD", cwd=wt_path) == _git("rev-parse", "origin/trunk", cwd=checkout)
+    assert _git("status", "--porcelain", cwd=wt_path) == ""
+
+
+def test_ensure_worktree_uses_origin_main_when_unset(monkeypatch, tmp_path):
+    """Unchanged behaviour: with default_branch unset in a main repo, origin/main is used."""
+    checkout = _cloned_repo(tmp_path, monkeypatch, "main")
+    monkeypatch.setattr(
+        implement_issue, "cfg", _test_cfg(default_branch="", project_dir=str(checkout))
+    )
+    ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=checkout)
+    calls = []
+    real_run = subprocess.run
+
+    def tracking_run(cmd, **kwargs):
+        calls.append(cmd)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", tracking_run)
+
+    wt_path = ensure_worktree(ctx, "fix/1-x")
+
+    worktree_add = [c for c in calls if c[:3] == ["git", "worktree", "add"]]
+    assert worktree_add == [
+        ["git", "worktree", "add", str(wt_path), "-B", "fix/1-x", "origin/main"]
+    ]
+    assert _git("rev-parse", "HEAD", cwd=wt_path) == _git("rev-parse", "origin/main", cwd=checkout)
+
+
+def test_create_pr_uses_trunk_base(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
+    calls = _record_subprocess(monkeypatch)
+
+    create_pr({"number": 42, "title": "Add feature", "body": "## Type\nfeature"}, "autoloop/42-x")
+
+    pr_calls = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+    assert len(pr_calls) == 1
+    cmd = pr_calls[0]
+    assert cmd[cmd.index("--base") + 1] == "trunk"
+    assert "main" not in cmd
+
+
+def test_create_pr_uses_main_base_when_unset(monkeypatch, tmp_path):
+    """Unchanged behaviour: default_branch unset and origin/HEAD -> main gives --base main."""
+    checkout = _cloned_repo(tmp_path, monkeypatch, "main")
+    monkeypatch.setattr(
+        implement_issue, "cfg", _test_cfg(default_branch="", project_dir=str(checkout))
+    )
+    gh_calls = []
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "gh":
+            gh_calls.append(cmd)
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    create_pr({"number": 42, "title": "Add feature", "body": "## Type\nfeature"}, "autoloop/42-x")
+
+    cmd = next(c for c in gh_calls if c[:3] == ["gh", "pr", "create"])
+    assert cmd[cmd.index("--base") + 1] == "main"
+
+
+def test_review_implementation_diffs_against_trunk(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
+    review = _free_review()
+    review.text = '{"approved": true, "issues": [], "summary": "ok"}'
+    monkeypatch.setattr(implement_issue, "run_claude", lambda *a, **kw: review)
+    calls = _record_subprocess(monkeypatch)
+
+    review_implementation({"number": 1, "title": "T", "body": ""}, "fix/1-x")
+
+    assert ["git", "fetch", "origin", "trunk"] in calls
+    assert ["git", "diff", "origin/trunk...fix/1-x"] in calls
+    assert ["git", "diff", "--name-only", "origin/trunk...fix/1-x"] in calls
+    assert not any("main" in arg for arg in _flat_args(calls))
+
+
+def test_verify_implementation_diffs_against_trunk(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk", lint_command=""))
+    calls = _record_subprocess(monkeypatch, stdout="1\n")
+
+    implement_issue.verify_implementation("fix/1-x")
+
+    assert ["git", "rev-list", "--count", "origin/trunk..fix/1-x"] in calls
+    assert ["git", "diff", "--name-only", "origin/trunk...fix/1-x"] in calls
+    assert not any("main" in arg for arg in _flat_args(calls))
+
+
+def test_check_test_integrity_diffs_against_trunk(monkeypatch):
+    monkeypatch.setattr(
+        implement_issue,
+        "cfg",
+        _test_cfg(default_branch="trunk", test_integrity_guard=True, test_pattern="tests/*.py"),
+    )
+    calls = _record_subprocess(monkeypatch, stdout="tests/test_foo.py\n")
+
+    check_test_integrity("fix/1-x")
+
+    assert ["git", "diff", "--name-only", "origin/trunk...fix/1-x"] in calls
+    assert ["git", "diff", "origin/trunk...fix/1-x", "--", "tests/test_foo.py"] in calls
+    assert not any("main" in arg for arg in _flat_args(calls))
+
+
+def test_find_protected_changes_diffs_against_trunk(monkeypatch):
+    monkeypatch.setattr(
+        implement_issue, "cfg", _test_cfg(default_branch="trunk", protected_paths=["ci/"])
+    )
+    calls = _record_subprocess(monkeypatch, stdout="ci/deploy.yml\n")
+
+    assert find_protected_changes("fix/1-x") == ["ci/deploy.yml"]
+    assert calls == [["git", "diff", "--name-only", "origin/trunk...fix/1-x"]]
+
+
+def test_is_branch_empty_counts_against_trunk(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
+    calls = _record_subprocess(monkeypatch, stdout="2\n")
+
+    assert is_branch_empty("fix/1-x") is False
+    assert calls == [["git", "rev-list", "--count", "origin/trunk..fix/1-x"]]
+
+
+def test_mutation_gate_diffs_against_trunk(monkeypatch):
+    """The revert gate, its merge base and the changed-lines diff all use origin/trunk."""
+    monkeypatch.setattr(
+        implement_issue,
+        "cfg",
+        _test_cfg(
+            default_branch="trunk",
+            test_pattern="tests/*",
+            verify_cmd="false",
+            mutation_mode="changed-lines",
+        ),
+    )
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        stdout = ""
+        if cmd[:3] == ["git", "diff", "--name-status"]:
+            stdout = "M\tsrc/app.py\n"
+        elif cmd[:2] == ["git", "merge-base"]:
+            stdout = "abc123\n"
+        returncode = 1 if isinstance(cmd, str) else 0
+        return type("R", (), {"returncode": returncode, "stdout": stdout, "stderr": ""})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    mutation_gate("fix/1-x", "feature")
+
+    assert ["git", "diff", "--name-status", "origin/trunk...fix/1-x"] in calls
+    assert ["git", "merge-base", "origin/trunk", "fix/1-x"] in calls
+    assert ["git", "diff", "origin/trunk...fix/1-x"] in calls
+    assert not any("main" in arg for arg in _flat_args(calls))
+
+
+def test_ensure_clean_main_returns_to_trunk(monkeypatch, tmp_path):
+    """ensure_clean_main checks out trunk and pulls the latest origin/trunk."""
+    checkout = _cloned_repo(tmp_path, monkeypatch, "trunk")
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
+    _git("checkout", "-q", "-b", "leftover", cwd=checkout)
+    (checkout / "README.md").write_text("dirty\n")
+    upstream = _push_upstream_commit(tmp_path, "trunk")
+
+    ensure_clean_main(checkout)
+
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout) == "trunk"
+    assert _git("rev-parse", "HEAD", cwd=checkout) == upstream
+    assert _git("status", "--porcelain", cwd=checkout) == ""
+
+
+def test_create_branch_branches_from_trunk(monkeypatch, tmp_path):
+    """create_branch pulls trunk and branches from its latest commit."""
+    checkout = _cloned_repo(tmp_path, monkeypatch, "trunk")
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
+    upstream = _push_upstream_commit(tmp_path, "trunk")
+
+    branch = create_branch({"number": 1, "title": "x"}, repo_dir=checkout)
+
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout) == branch
+    assert _git("rev-parse", "HEAD", cwd=checkout) == upstream
+    assert _git("rev-parse", "trunk", cwd=checkout) == upstream
+
+
+def test_cleanup_branch_leaves_repo_on_trunk(monkeypatch, tmp_path):
+    """cleanup_branch returns to trunk and deletes the failed branch."""
+    checkout = _cloned_repo(tmp_path, monkeypatch, "trunk")
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
+    branch = create_branch({"number": 1, "title": "x"}, repo_dir=checkout)
+
+    implement_issue.cleanup_branch(branch, checkout)
+
+    assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout) == "trunk"
+    assert _git("branch", "--list", branch, cwd=checkout) == ""
+
+
+def test_implement_issue_has_no_hardcoded_main_branch():
+    """The default branch comes from the config helpers, never a literal in this module."""
+    source = Path(implement_issue.__file__).read_text()
+    assert "origin/main" not in source
+
+    offenders = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.List) or not node.elts:
+            continue
+        first = node.elts[0]
+        if not (isinstance(first, ast.Constant) and first.value in ("git", "gh")):
+            continue
+        offenders += [
+            node.lineno
+            for elt in node.elts
+            if isinstance(elt, ast.Constant) and elt.value == "main"
+        ]
+    assert offenders == []

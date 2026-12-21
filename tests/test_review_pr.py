@@ -35,6 +35,8 @@ def _cfg(**overrides):
         "test_pattern": "tests/*.py",
         "test_gate_skip_types": ["refactor", "docs", "chore"],
         "diff_truncation": 8000,
+        # Pinned so faked subprocess.run calls never see an origin/HEAD detection probe.
+        "default_branch": "main",
     }
     defaults.update(overrides)
     return AutoLoopConfig(**defaults)

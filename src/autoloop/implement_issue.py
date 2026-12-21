@@ -19,7 +19,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from autoloop.claude_runner import ClaudeResult, run_claude
-from autoloop.config import AutoLoopConfig, RepoContext, load_config
+from autoloop.config import (
+    AutoLoopConfig,
+    RepoContext,
+    default_branch_name,
+    default_branch_ref,
+    load_config,
+)
 from autoloop.context import resolve_section
 from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
 from autoloop.mutation import (
@@ -67,7 +73,7 @@ def ensure_worktree(ctx: RepoContext, branch: str) -> Path:
         return wt_path
     ctx.worktree_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run(
-        ["git", "worktree", "add", str(wt_path), "-B", branch, "origin/main"],
+        ["git", "worktree", "add", str(wt_path), "-B", branch, default_branch_ref(cfg)],
         cwd=ctx.repo_dir,
         check=True,
     )
@@ -75,11 +81,11 @@ def ensure_worktree(ctx: RepoContext, branch: str) -> Path:
 
 
 def reset_worktree_branch(worktree_path: Path, branch: str) -> None:
-    """Discard leftovers from earlier attempts, then reset the branch to origin/main."""
+    """Discard leftovers from earlier attempts, then reset the branch to the default branch."""
     subprocess.run(["git", "reset", "--hard"], cwd=worktree_path, check=True)
     subprocess.run(["git", "clean", "-fd"], cwd=worktree_path, check=True)
     subprocess.run(
-        ["git", "checkout", "-B", branch, "origin/main"],
+        ["git", "checkout", "-B", branch, default_branch_ref(cfg)],
         cwd=worktree_path,
         check=True,
     )
@@ -648,10 +654,11 @@ def dependencies_met(issue: dict) -> bool:
 
 
 def create_branch(issue: dict, repo_dir: Path | None = None) -> str:
-    """Create feature branch from latest main, cleaning up any stale branch first."""
+    """Create feature branch from the latest default branch, cleaning up any stale branch first."""
     branch = build_branch_name(issue)
-    subprocess.run(["git", "checkout", "main"], cwd=repo_dir, check=True)
-    subprocess.run(["git", "pull", "origin", "main"], cwd=repo_dir, check=True)
+    base = default_branch_name(cfg)
+    subprocess.run(["git", "checkout", base], cwd=repo_dir, check=True)
+    subprocess.run(["git", "pull", "origin", base], cwd=repo_dir, check=True)
     subprocess.run(
         ["git", "push", "origin", "--delete", branch],
         cwd=repo_dir,
@@ -908,9 +915,9 @@ def implement(
 
 
 def is_branch_empty(branch: str, repo_dir: Path | None = None) -> bool:
-    """Return True if the branch has zero commits ahead of origin/main."""
+    """Return True if the branch has zero commits ahead of the default branch on origin."""
     result = subprocess.run(
-        ["git", "rev-list", "--count", f"origin/main..{branch}"],
+        ["git", "rev-list", "--count", f"{default_branch_ref(cfg)}..{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -952,7 +959,7 @@ def describe_survivor(survivor: Survivor) -> str:
 def run_changed_lines_stage(branch: str, repo_dir: Path | None = None) -> MutationReport:
     """Mutate the lines changed on `branch` and run the tests against each mutant."""
     base = repo_dir or Path()
-    diff = collect_diff(branch, repo_dir)
+    diff = collect_diff(branch, repo_dir, cfg)
     mutants, skipped_files = generate_mutants(diff, base, cfg.test_pattern)
     return MutationReport(run_mutants(mutants, base, cfg), skipped_files)
 
@@ -1016,7 +1023,7 @@ def mutation_gate(
         return
 
     diff_result = subprocess.run(
-        ["git", "diff", "--name-status", f"origin/main...{branch}"],
+        ["git", "diff", "--name-status", f"{default_branch_ref(cfg)}...{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -1043,7 +1050,7 @@ def mutation_gate(
     try:
         if modified:
             merge_base = subprocess.run(
-                ["git", "merge-base", "origin/main", branch],
+                ["git", "merge-base", default_branch_ref(cfg), branch],
                 capture_output=True,
                 text=True,
                 cwd=repo_dir,
@@ -1117,7 +1124,7 @@ def check_test_integrity(branch: str, repo_dir: Path | None = None) -> list[str]
         return []
 
     diff_files = subprocess.run(
-        ["git", "diff", "--name-only", f"origin/main...{branch}"],
+        ["git", "diff", "--name-only", f"{default_branch_ref(cfg)}...{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -1131,7 +1138,7 @@ def check_test_integrity(branch: str, repo_dir: Path | None = None) -> list[str]
         return []
 
     diff = subprocess.run(
-        ["git", "diff", f"origin/main...{branch}", "--"] + test_files,
+        ["git", "diff", f"{default_branch_ref(cfg)}...{branch}", "--"] + test_files,
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -1140,11 +1147,11 @@ def check_test_integrity(branch: str, repo_dir: Path | None = None) -> list[str]
 
 
 def find_protected_changes(branch: str, repo_dir: Path | None = None) -> list[str]:
-    """Return the files changed on *branch* (vs origin/main) that fall under ``cfg.protected_paths``."""
+    """Return the files changed on *branch* (vs the default branch) that fall under ``cfg.protected_paths``."""
     from autoloop.config import touches_protected_path
 
     diff = subprocess.run(
-        ["git", "diff", "--name-only", f"origin/main...{branch}"],
+        ["git", "diff", "--name-only", f"{default_branch_ref(cfg)}...{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -1169,7 +1176,7 @@ def verify_implementation(
     """Verify the agent actually produced valid work."""
     cwd = repo_dir or Path()
     ahead = subprocess.run(
-        ["git", "rev-list", "--count", f"origin/main..{branch}"],
+        ["git", "rev-list", "--count", f"{default_branch_ref(cfg)}..{branch}"],
         capture_output=True,
         text=True,
         cwd=cwd,
@@ -1193,7 +1200,7 @@ def verify_implementation(
     else:
         lint_rc = 0
     diff = subprocess.run(
-        ["git", "diff", "--name-only", f"origin/main...{branch}"],
+        ["git", "diff", "--name-only", f"{default_branch_ref(cfg)}...{branch}"],
         capture_output=True,
         text=True,
         cwd=cwd,
@@ -1370,19 +1377,19 @@ def review_implementation(
         ).stdout
     else:
         subprocess.run(
-            ["git", "fetch", "origin", "main"],
+            ["git", "fetch", "origin", default_branch_name(cfg)],
             capture_output=True,
             cwd=repo_dir,
         )
         diff = subprocess.run(
-            ["git", "diff", f"origin/main...{branch}"],
+            ["git", "diff", f"{default_branch_ref(cfg)}...{branch}"],
             capture_output=True,
             text=True,
             cwd=repo_dir,
         ).stdout
 
         name_only = subprocess.run(
-            ["git", "diff", "--name-only", f"origin/main...{branch}"],
+            ["git", "diff", "--name-only", f"{default_branch_ref(cfg)}...{branch}"],
             capture_output=True,
             text=True,
             cwd=repo_dir,
@@ -1451,15 +1458,16 @@ def review_implementation(
 
 
 def ensure_clean_main(repo_dir: Path | None = None):
-    """Reset to a clean main branch, discarding any leftover state."""
+    """Reset to a clean default branch, discarding any leftover state."""
+    base = default_branch_name(cfg)
     subprocess.run(["git", "checkout", "--", "."], cwd=repo_dir)
-    subprocess.run(["git", "checkout", "main"], cwd=repo_dir)
-    subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=repo_dir)
+    subprocess.run(["git", "checkout", base], cwd=repo_dir)
+    subprocess.run(["git", "pull", "--ff-only", "origin", base], cwd=repo_dir)
 
 
 def cleanup_branch(branch: str, repo_dir: Path | None = None):
     """Delete failed branch locally and remotely."""
-    subprocess.run(["git", "checkout", "main"], cwd=repo_dir)
+    subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir)
     subprocess.run(["git", "branch", "-D", branch], cwd=repo_dir)
     subprocess.run(
         ["git", "push", "origin", "--delete", branch],
@@ -1544,7 +1552,7 @@ def create_pr(
             "--head",
             branch,
             "--base",
-            "main",
+            default_branch_name(cfg),
             "--assignee",
             cfg.pr_reviewer,
         ],
@@ -1873,7 +1881,7 @@ def try_auto_merge(
     from autoloop.config import touches_protected_path
 
     diff = subprocess.run(
-        ["git", "diff", "--name-only", f"origin/main...{branch}"],
+        ["git", "diff", "--name-only", f"{default_branch_ref(cfg)}...{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
@@ -1941,13 +1949,13 @@ def implement_single_issue(
             return False
 
         # With worktree isolation the main checkout may hold someone's uncommitted work,
-        # so leave it alone and only refresh origin/main for the worktree reset.
+        # so leave it alone and only refresh the default branch for the worktree reset.
         use_worktree = cfg.implement_isolation == "worktree"
         if use_worktree:
             if ctx is None:
                 raise ValueError("implement.isolation = 'worktree' requires a RepoContext (ctx)")
             subprocess.run(
-                ["git", "fetch", "origin", "main"],
+                ["git", "fetch", "origin", default_branch_name(cfg)],
                 cwd=repo_dir,
                 capture_output=True,
             )
@@ -2262,7 +2270,7 @@ def implement_single_issue(
             print(f"  Auto-merge: {auto_merge_decision}")
 
         if not use_worktree:
-            subprocess.run(["git", "checkout", "main"], cwd=repo_dir)
+            subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir)
 
         print(f"\n--- AutoLoop Run Stats (#{issue['number']}) ---")
         print(f"  Duration: {elapsed:.0f}s")
