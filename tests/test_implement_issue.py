@@ -1536,33 +1536,85 @@ def test_build_implementation_prompt_has_ambiguity_rule(monkeypatch, tmp_path):
     assert "criteria conflict" in prompt
 
 
-# --- Config-driven tests: review_implementation uses cfg.impl_model ---
+# --- Config-driven tests: review_implementation uses cfg.review_model and diff_truncation ---
 
 
-def test_review_implementation_uses_cfg_model(monkeypatch):
-    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(impl_model="haiku"))
-    captured = {}
+def _run_review_implementation_capturing(monkeypatch, diff, **cfg_overrides):
+    """Run review_implementation with a stubbed git diff; return the run_claude args."""
+    defaults = {"impl_model": "impl-model-x", "review_model": "review-model-y", "jev_mode": "off"}
+    defaults.update(cfg_overrides)
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(**defaults))
 
     def fake_run(cmd, **kwargs):
-        if isinstance(cmd, list) and cmd[0] == "git":
-            return type("R", (), {"returncode": 0, "stdout": "diff content", "stderr": ""})()
-        captured["cmd"] = cmd
-        return type(
-            "R",
-            (),
-            {
-                "returncode": 0,
-                "stdout": json.dumps(
-                    {"result": '{"approved": true, "issues": [], "summary": "ok"}'}
-                ),
-                "stderr": "",
-            },
-        )()
+        if "--name-only" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="src/x.py\n", stderr="")
+        if cmd[:2] == ["git", "diff"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout=diff, stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    captured = {}
+
+    def fake_claude(prompt, model, timeout, *, repo_dir=None):
+        captured["prompt"] = prompt
+        captured["model"] = model
+        return ClaudeResult(
+            text='{"approved": true, "issues": [], "summary": "ok"}',
+            cost_usd=0,
+            input_tokens=0,
+            output_tokens=0,
+            cache_read_tokens=0,
+            cache_creation_tokens=0,
+            success=True,
+        )
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
-    review_implementation({"number": 1, "title": "T", "body": ""}, "branch")
+    monkeypatch.setattr(implement_issue, "run_claude", fake_claude)
+    review_implementation(
+        {"number": 1, "title": "fix: The quick brown fox", "body": "- [ ] criterion"},
+        "fix/1-x",
+        repo_dir=Path("."),
+    )
+    return captured
 
-    assert captured["cmd"][captured["cmd"].index("--model") + 1] == "haiku"
+
+def test_review_implementation_uses_cfg_review_model(monkeypatch):
+    """Regression for #598: the in-build review uses review_model, not impl_model."""
+    captured = _run_review_implementation_capturing(monkeypatch, "diff content")
+    assert captured["model"] == "review-model-y"
+
+
+def test_review_implementation_includes_whole_diff_within_truncation(monkeypatch):
+    """Regression for #598: a diff under diff_truncation is not cut at 8000 characters."""
+    diff = "a" * 14_999 + "Z"
+    captured = _run_review_implementation_capturing(monkeypatch, diff, diff_truncation=20_000)
+    assert diff in captured["prompt"]
+    assert "Diff truncated" not in captured["prompt"]
+
+
+def test_review_implementation_truncates_diff_to_cfg_limit(monkeypatch):
+    diff = "a" * 100 + "b" * 14_900
+    captured = _run_review_implementation_capturing(monkeypatch, diff, diff_truncation=100)
+    assert "a" * 100 in captured["prompt"]
+    assert "a" * 100 + "b" not in captured["prompt"]
+    assert "bbb" not in captured["prompt"]
+    assert "Diff truncated: showing the first 100 of 15000 characters" in captured["prompt"]
+
+
+def test_review_implementation_has_no_hardcoded_diff_limit():
+    import inspect
+
+    assert "8000" not in inspect.getsource(review_implementation)
+
+
+def test_truncate_review_diff_returns_short_diff_unchanged():
+    assert implement_issue.truncate_review_diff("abc", 3) == "abc"
+
+
+def test_truncate_review_diff_cuts_and_notes_long_diff():
+    out = implement_issue.truncate_review_diff("abcdef", 4)
+    assert out.startswith("abcd\n")
+    assert "ef" not in out
+    assert "Diff truncated: showing the first 4 of 6 characters" in out
 
 
 # --- Lockfile tests ---

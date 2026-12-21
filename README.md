@@ -549,7 +549,7 @@ Example workflow from your phone:
 | `repo` | (required) | GitHub `owner/repo` (required) |
 | `triage_model` | `sonnet` | Claude model for triage |
 | `impl_model` | `claude-opus-5-5` | Claude model for implementation. Must be supported by the installed `claude` CLI (Opus 5.5 needs v2.1.310+) |
-| `review_model` | (defaults to `impl_model`) | Claude model for semantic PR review. Falls back to `impl_model` when omitted |
+| `review_model` | (defaults to `impl_model`) | Claude model for semantic review, both in `review-pr` and in the review during `implement`. Falls back to `impl_model` when omitted |
 | `impl_timeout` | `900` | Implementation timeout (seconds) |
 | `triage_timeout` | `90` | Triage timeout (seconds) |
 | `test_timeout` | `120` | Test command timeout (seconds) |
@@ -564,6 +564,7 @@ Example workflow from your phone:
 | `protected_paths` | `["autoloop/"]` | Paths the bot must never modify |
 | `context_paths` | `[]` (list of strings) | Repo-relative files, directories, or globs (e.g. `["docs/specs/*.md"]`) that `path#section` context references may read. Issue lines like `Spec: docs/specs/01.md#admission` add that section to the triage and implement prompts. Empty (default) allows none: implement warns on every reference, and triage ignores `Spec:` lines |
 | `context_truncation` | `4000` (int) | Character budget for referenced spec sections in the triage and implement prompts, shared across all `Spec:` references and separate from `spec_truncation`. Longer sections are cut to fit |
+| `diff_truncation` | `8000` (int) | Character limit for the diff in the semantic review prompt (`review-pr` and the review during `implement`). A longer diff is cut, and the prompt says so |
 | `tree_paths` | `[]` (list of strings) | Repo-relative folders or files (e.g. `["app/", "lib/"]`) that limit the project tree shown to triage. The tree lists tracked files from `git ls-files`, sorted, and is cut at `tree_truncation` characters with a "N more files not shown" line. Empty (default) lists the whole repo. Outside a git repo, triage falls back to the `.py` files under `src/` and `tests/` and ignores this setting |
 | `test_gate_skip_types` | `["refactor", "docs", "chore"]` | Issue types that skip the "must add test files" verification check |
 | `test_integrity_guard` | `false` | Opt-in guard that flags diffs weakening tests (deleted tests, skip markers, removed assertions) |

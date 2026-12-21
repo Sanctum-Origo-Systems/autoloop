@@ -852,7 +852,7 @@ class TestReviewPrIssueTypeDetection:
         assert result["success"] is True
 
 
-def _run_review_capturing(pr_data, overrides=None, review_json=None):
+def _run_review_capturing(pr_data, overrides=None, review_json=None, cfg=None):
     """Run review_pr and return (prompt passed to run_claude, list of PR comment bodies)."""
     if review_json is None:
         review_json = json.dumps({"approved": True, "summary": "ok"})
@@ -870,7 +870,7 @@ def _run_review_capturing(pr_data, overrides=None, review_json=None):
             return_value=_claude_result(text=review_json),
         ) as mock_claude,
     ):
-        result = review_pr(42, _cfg())
+        result = review_pr(42, cfg or _cfg())
 
     comments = [
         c[c.index("--body") + 1]
@@ -986,6 +986,32 @@ class TestReviewPrPromptUsesLinkedIssue:
         assert result["success"] is False
         assert "Semantic review failed" in comments[0]
         assert "acceptance criteria were not available" in comments[0]
+
+
+class TestReviewPrDiffTruncationNote:
+    """Regression for #598: the prompt says when the diff was cut at diff_truncation."""
+
+    PR_DATA = json.dumps({"headRefName": "fix/42", "title": "Fix bug", "body": ""})
+
+    def test_prompt_notes_truncated_diff(self):
+        diff = "a" * 100 + "b" * 400
+        _, prompt, _ = _run_review_capturing(
+            self.PR_DATA,
+            {("gh", "pr", "diff"): _ok(stdout=diff)},
+            cfg=_cfg(diff_truncation=100),
+        )
+        assert "a" * 100 in prompt
+        assert "bbb" not in prompt
+        assert "Diff truncated: showing the first 100 of 500 characters" in prompt
+
+    def test_prompt_has_no_note_when_diff_fits(self):
+        _, prompt, _ = _run_review_capturing(
+            self.PR_DATA,
+            {("gh", "pr", "diff"): _ok(stdout="a" * 100)},
+            cfg=_cfg(diff_truncation=100),
+        )
+        assert "a" * 100 in prompt
+        assert "Diff truncated" not in prompt
 
 
 class TestReviewPrPassedCommentSummary:
