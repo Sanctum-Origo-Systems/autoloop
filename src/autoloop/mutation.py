@@ -16,7 +16,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from autoloop.config import AutoLoopConfig
+from autoloop.config import FALLBACK_DEFAULT_BRANCH, AutoLoopConfig
 from autoloop.shell import run_shell
 
 MODULE_PLACEHOLDER = "<module>"
@@ -71,16 +71,18 @@ class Mutant:
     source: str
 
 
-def collect_diff(branch: str, repo_dir: Path | None = None) -> str:
-    """Return the unified diff of `origin/main...branch`. Raises RuntimeError if git fails."""
+def collect_diff(
+    branch: str, repo_dir: Path | None = None, base_ref: str = f"origin/{FALLBACK_DEFAULT_BRANCH}"
+) -> str:
+    """Return the unified diff of `base_ref...branch`. Raises RuntimeError if git fails."""
     result = subprocess.run(
-        ["git", "diff", f"origin/main...{branch}"],
+        ["git", "diff", f"{base_ref}...{branch}"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
     )
     if result.returncode != 0:
-        raise RuntimeError(f"git diff origin/main...{branch} failed: {result.stderr.strip()}")
+        raise RuntimeError(f"git diff {base_ref}...{branch} failed: {result.stderr.strip()}")
     return result.stdout
 
 

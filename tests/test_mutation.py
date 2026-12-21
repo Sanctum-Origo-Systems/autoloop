@@ -155,6 +155,12 @@ class TestCollectDiff:
         assert run.call_args.args[0] == ["git", "diff", "origin/main...feature"]
         assert run.call_args.kwargs["cwd"] == tmp_path
 
+    def test_diffs_against_given_base_ref(self, tmp_path):
+        fake = subprocess.CompletedProcess([], 0, stdout="diff text", stderr="")
+        with patch.object(mutation.subprocess, "run", return_value=fake) as run:
+            collect_diff("feature", tmp_path, base_ref="origin/trunk")
+        assert run.call_args.args[0] == ["git", "diff", "origin/trunk...feature"]
+
     def test_raises_on_git_failure(self):
         fake = subprocess.CompletedProcess([], 128, stdout="", stderr="bad revision")
         with patch.object(mutation.subprocess, "run", return_value=fake):
