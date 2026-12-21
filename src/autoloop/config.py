@@ -93,6 +93,7 @@ class AutoLoopConfig:
     timer_prefix: str = "autoloop"
     protected_paths: list[str] = field(default_factory=lambda: ["autoloop/"])
     context_paths: list[str] = field(default_factory=list)
+    tree_paths: list[str] = field(default_factory=list)
     test_gate_skip_types: list[str] = field(default_factory=lambda: ["refactor", "docs", "chore"])
     triage_labels: list[str] = field(
         default_factory=lambda: [
@@ -295,6 +296,9 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
 
     if "context_paths" in data:
         config.context_paths = list(data["context_paths"])
+
+    if "tree_paths" in data:
+        config.tree_paths = list(data["tree_paths"])
 
     if "test_gate_skip_types" in data:
         config.test_gate_skip_types = list(data["test_gate_skip_types"])

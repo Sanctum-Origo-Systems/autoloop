@@ -62,6 +62,7 @@ def _cfg(**overrides):
         "spec_truncation": 4000,
         "context_truncation": 4000,
         "context_paths": [],
+        "tree_paths": [],
         "protected_paths": ["autoloop/"],
         "triage_labels": [
             "ready",
@@ -658,7 +659,7 @@ def test_evaluate_issue_uses_cfg_triage_model(monkeypatch):
     cfg = _cfg(triage_model="opus")
     captured = {}
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/patina/store.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -697,7 +698,7 @@ def test_evaluate_issue_uses_cfg_triage_model(monkeypatch):
 def test_evaluate_issue_uses_cfg_triage_timeout(monkeypatch):
     cfg = _cfg(triage_timeout=45)
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/patina/store.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -728,7 +729,7 @@ def test_evaluate_issue_uses_cfg_tree_truncation(monkeypatch):
     cfg = _cfg(tree_truncation=10)
     long_tree = "a" * 100
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return long_tree, "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -1508,7 +1509,7 @@ def test_triage_issue_caps_depth_2_routes_to_needs_human(monkeypatch):
     """A depth-2 sub-issue with needs-decomposition verdict should be labeled needs-human."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -1569,7 +1570,7 @@ def test_triage_issue_caps_depth_1_small_points_routes_to_ready(monkeypatch):
     """A depth-1 sub-issue with <=5 points should be approved instead of decomposed."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -1631,7 +1632,7 @@ def test_triage_issue_allows_decomposition_depth_0(monkeypatch):
     """A root issue (depth 0) should still be decomposed normally."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -1690,7 +1691,7 @@ def test_triage_issue_custom_max_decomposition_depth(monkeypatch):
     """max_decomposition_depth=3 allows depth-2 to decompose, blocks depth-3."""
     cfg = _cfg(max_decomposition_depth=3)
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -1996,7 +1997,7 @@ def test_triage_issue_collapsed_decomposition_routes_to_ready(monkeypatch):
     """End-to-end: triage_issue with decomposition that collapses to 1 step."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -2500,7 +2501,7 @@ def test_triage_issue_detects_duplicate_routes_to_needs_human(monkeypatch):
     """When a ready issue overlaps with an existing ready issue, route to needs-human."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/autoloop/config.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -2573,7 +2574,7 @@ def test_triage_issue_no_duplicate_approves_normally(monkeypatch):
     """When no duplicate exists, a ready issue is approved as usual."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/autoloop/config.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -2634,7 +2635,7 @@ def test_triage_issue_duplicate_check_excludes_self(monkeypatch):
     """The candidate issue should not be flagged as a duplicate of itself."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/autoloop/config.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -2702,7 +2703,7 @@ def test_triage_issue_uses_discovered_files_for_duplicate_check(monkeypatch):
     """Discovered files from file discovery should be used in duplicate detection."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/autoloop/config.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -2776,7 +2777,7 @@ def test_triage_issue_excludes_sibling_sub_issues_from_duplicate_check(monkeypat
     """Sub-issues sharing a parent should not flag each other as duplicates."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/autoloop/config.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -2850,7 +2851,7 @@ def test_triage_issue_genuine_duplicate_still_fires_without_shared_parent(monkey
     """Issues with no shared parent that overlap should still be flagged as duplicates."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/autoloop/config.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -2924,7 +2925,7 @@ def test_triage_issue_duplicate_assigns_priority_label(monkeypatch):
     """Priority label should be assigned even when routing to needs-human for duplicates."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/autoloop/config.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -3078,7 +3079,8 @@ def _run_triage_with_confirm(monkeypatch, confirm_text, existing=None):
     """Run triage_issue where the eval call is ready and later calls answer confirm_text."""
     cfg = _cfg()
     monkeypatch.setattr(
-        "autoloop.triage_issues.load_project_context", lambda repo_dir: ("tree", "# CLAUDE.md")
+        "autoloop.triage_issues.load_project_context",
+        lambda repo_dir, tree_paths=(): ("tree", "# CLAUDE.md"),
     )
     prompts: list[str] = []
 
@@ -3748,7 +3750,7 @@ def test_triage_issue_jev_off_no_jev_call(monkeypatch, tmp_path):
     """With jev_mode='off', no Jev calls are made and no log is written."""
     cfg = _cfg(jev_mode="off")
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -3799,7 +3801,7 @@ def test_triage_issue_jev_shadow_logs_decision(monkeypatch, tmp_path):
     """With jev_mode='shadow', Jev is called and the decision is logged."""
     cfg = _cfg(jev_mode="shadow", jev_api_key_env="OPENROUTER_API_KEY")
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -3867,7 +3869,7 @@ def test_triage_issue_jev_shadow_uses_incumbent_verdict(monkeypatch, tmp_path):
     """With jev_mode='shadow', the pipeline outcome is determined by the incumbent only."""
     cfg = _cfg(jev_mode="shadow", jev_api_key_env="OPENROUTER_API_KEY")
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -3919,7 +3921,7 @@ def test_triage_issue_jev_shadow_failure_continues(monkeypatch, tmp_path):
     """Jev failure in shadow mode does not affect the triage pipeline."""
     cfg = _cfg(jev_mode="shadow", jev_api_key_env="OPENROUTER_API_KEY")
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -4492,12 +4494,157 @@ def test_load_project_context_uses_repo_dir(tmp_path):
     assert claude_md == "# Test project"
 
 
+# --- project tree from git ls-files ---
+
+_TRACKED = ["app/main.ts", "lib/util.py", "src/x.py", "tests/test_x.py", ".github/workflows/ci.yml"]
+
+
+def _git_tree_repo(tmp_path):
+    """Make a git repo with tracked files of several kinds, one untracked and one ignored."""
+    import subprocess
+
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / "CLAUDE.md").write_text("# Test project")
+    (tmp_path / ".gitignore").write_text("__pycache__/\n")
+    for rel in _TRACKED:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).touch()
+    subprocess.run(["git", "add", *_TRACKED], cwd=tmp_path, check=True)
+    (tmp_path / "src" / "__pycache__").mkdir()
+    (tmp_path / "src" / "__pycache__" / "x.cpython-313.pyc").touch()
+    (tmp_path / "scratch.txt").touch()
+    return tmp_path
+
+
+def test_load_project_context_lists_tracked_files_sorted(tmp_path):
+    repo = _git_tree_repo(tmp_path)
+    tree, _ = load_project_context(repo)
+    assert tree.splitlines() == sorted(_TRACKED)
+
+
+def test_load_project_context_skips_untracked_and_ignored(tmp_path):
+    repo = _git_tree_repo(tmp_path)
+    tree, _ = load_project_context(repo)
+    assert "__pycache__" not in tree
+    assert "scratch.txt" not in tree
+    assert ".gitignore" not in tree
+
+
+def test_load_project_context_limited_to_tree_paths(tmp_path):
+    repo = _git_tree_repo(tmp_path)
+    tree, _ = load_project_context(repo, ["app/"])
+    assert tree == "app/main.ts\n"
+
+
+def test_load_project_context_non_python_layout_outside_git(tmp_path):
+    """Outside a git repo the old find over src/ and tests/ .py files is used."""
+    (tmp_path / "CLAUDE.md").write_text("# Test project")
+    for rel in ["app/main.ts", "lib/util.py", "src/b.py", "src/a.py", "src/notes.md"]:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).touch()
+    tree, _ = load_project_context(tmp_path, ["app/"])
+    assert tree == "src/a.py\nsrc/b.py\n"
+
+
+def test_list_project_files_falls_back_when_git_missing(tmp_path, monkeypatch):
+    import subprocess
+
+    from autoloop.triage_issues import list_project_files
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").touch()
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "git":
+            raise FileNotFoundError("git")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr("autoloop.triage_issues.subprocess.run", fake_run)
+    assert list_project_files(tmp_path) == ["src/a.py"]
+
+
+def test_truncate_tree_unchanged_within_limit():
+    from autoloop.triage_issues import truncate_tree
+
+    tree = "a.py\nb.py\n"
+    assert truncate_tree(tree, len(tree)) == tree
+
+
+def test_truncate_tree_cuts_on_line_and_counts_omitted():
+    from autoloop.triage_issues import truncate_tree
+
+    tree = "a.py\nb.py\nc.py\nd.py\n"
+    assert truncate_tree(tree, 12) == "a.py\nb.py\n... 2 more files not shown\n"
+
+
+def test_truncate_tree_single_long_line():
+    from autoloop.triage_issues import truncate_tree
+
+    assert truncate_tree("a" * 100, 10) == "a" * 10 + "\n... 1 more files not shown\n"
+
+
+def test_evaluate_issue_notes_files_cut_from_tree(monkeypatch):
+    cfg = _cfg(tree_truncation=10, tree_paths=["app/"])
+    seen = {}
+
+    def fake_load(repo_dir, tree_paths=()):
+        seen["tree_paths"] = tree_paths
+        return "app/a.ts\napp/b.ts\napp/c.ts\n", "# CLAUDE.md"
+
+    monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
+    monkeypatch.setattr("autoloop.triage_issues.fetch_issue_comments", lambda n, c: [])
+
+    def fake_run_claude(prompt, model, timeout, **kwargs):
+        seen["prompt"] = prompt
+        return ClaudeResult(
+            json.dumps({"verdict": "ready", "points": 1, "priority": "p1", "reason": "ok"}),
+            0.01,
+            100,
+            50,
+            0,
+            0,
+            True,
+        )
+
+    monkeypatch.setattr("autoloop.triage_issues.run_claude", fake_run_claude)
+
+    from autoloop.triage_issues import evaluate_issue
+
+    evaluate_issue({"number": 1, "title": "T", "body": "b"}, cfg, Path("/fake/repo"))
+    assert seen["tree_paths"] == ["app/"]
+    assert "PROJECT STRUCTURE:\napp/a.ts\n... 2 more files not shown\n" in seen["prompt"]
+
+
+def test_discover_files_notes_files_cut_from_tree(monkeypatch):
+    from autoloop.triage_issues import discover_files
+
+    cfg = _cfg(tree_truncation=10, tree_paths=["app/"])
+    seen = {}
+
+    def fake_load(repo_dir, tree_paths=()):
+        seen["tree_paths"] = tree_paths
+        return "app/a.ts\napp/b.ts\napp/c.ts\n", "# CLAUDE.md"
+
+    monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
+
+    def fake_run_claude(prompt, model, timeout, **kwargs):
+        seen["prompt"] = prompt
+        return ClaudeResult(json.dumps({"files_to_modify": []}), 0.01, 100, 50, 0, 0, True)
+
+    monkeypatch.setattr("autoloop.triage_issues.run_claude", fake_run_claude)
+
+    discover_files({"number": 1, "title": "T", "body": "b"}, cfg, Path("/fake/repo"))
+    assert seen["tree_paths"] == ["app/"]
+    assert "Project structure:\napp/a.ts\n... 2 more files not shown\n" in seen["prompt"]
+
+
 def test_triage_issue_accepts_repo_context(tmp_path, monkeypatch):
     """triage_issue accepts a RepoContext as its first parameter and threads repo_dir."""
     cfg = _cfg()
     captured = {}
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         captured["repo_dir"] = repo_dir
         return "src/module.py\n", "# CLAUDE.md"
 
@@ -4547,7 +4694,7 @@ def test_triage_issue_repo_context_overrides_cwd(tmp_path, monkeypatch):
 
     captured = {}
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         captured["repo_dir"] = repo_dir
         return "src/module.py\n", "# CLAUDE.md"
 
@@ -4597,7 +4744,7 @@ def test_discover_files_uses_repo_dir(tmp_path, monkeypatch):
     (repo_dir / "src").mkdir()
     (repo_dir / "src" / "real.py").touch()
 
-    def fake_load(rd):
+    def fake_load(rd, tree_paths=()):
         return "src/real.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -4807,7 +4954,7 @@ def test_evaluate_issue_includes_comments_in_prompt(monkeypatch):
     """Comments fetched from the issue should appear in the triage prompt."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -4847,7 +4994,7 @@ def test_evaluate_issue_comment_changes_requirement_appears_verbatim(monkeypatch
     """When a comment changes a requirement, it must appear verbatim in the prompt."""
     cfg = _cfg()
 
-    def fake_load(repo_dir):
+    def fake_load(repo_dir, tree_paths=()):
         return "src/module.py\n", "# CLAUDE.md"
 
     monkeypatch.setattr("autoloop.triage_issues.load_project_context", fake_load)
@@ -5238,7 +5385,8 @@ def test_evaluate_issue_warns_for_oversized_body(monkeypatch, caplog):
 
     cfg = _cfg(spec_truncation=5)
     monkeypatch.setattr(
-        "autoloop.triage_issues.load_project_context", lambda repo_dir: ("", "# CLAUDE.md")
+        "autoloop.triage_issues.load_project_context",
+        lambda repo_dir, tree_paths=(): ("", "# CLAUDE.md"),
     )
     monkeypatch.setattr("autoloop.triage_issues.fetch_issue_comments", lambda n, c: [])
     monkeypatch.setattr(

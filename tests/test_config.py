@@ -500,6 +500,27 @@ def test_context_paths_default_not_shared():
     assert AutoLoopConfig().context_paths == []
 
 
+def test_tree_paths_default_and_from_toml(tmp_path, monkeypatch):
+    for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
+        monkeypatch.delenv(var, raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('repo = "acme-corp/widget"\n')
+    assert load_config(toml_path).tree_paths == []
+    toml_path.write_text('tree_paths = ["app/", "lib/"]\n')
+    assert load_config(toml_path).tree_paths == ["app/", "lib/"]
+
+
+def test_tree_paths_default_not_shared():
+    a = AutoLoopConfig()
+    a.tree_paths.append("app/")
+    assert AutoLoopConfig().tree_paths == []
+
+
+def test_readme_documents_tree_paths():
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    assert "| `tree_paths` | `[]`" in readme
+
+
 def test_readme_documents_context_keys():
     readme = (Path(__file__).parent.parent / "README.md").read_text()
     assert "| `context_paths` | `[]`" in readme
