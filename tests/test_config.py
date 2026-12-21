@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
@@ -9,6 +10,8 @@ import pytest
 from autoloop.config import (
     AutoLoopConfig,
     RepoContext,
+    default_branch_name,
+    default_branch_ref,
     load_config,
     touches_protected_path,
     verify_implementation,
@@ -1251,3 +1254,136 @@ def test_repo_context_no_migration_no_mkdir(tmp_path, fake_home):
         ctx = RepoContext(repo_dir=tmp_path)
 
     assert not ctx.data_dir.exists()
+
+
+# --- default_branch config field and resolution helpers ---
+
+
+def test_default_branch_from_toml(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('repo = "acme-corp/widget"\ndefault_branch = "trunk"\n')
+    assert load_config(toml_path).default_branch == "trunk"
+
+
+def test_default_branch_absent_from_toml_is_empty(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('repo = "acme-corp/widget"\n')
+    assert load_config(toml_path).default_branch == ""
+    assert AutoLoopConfig().default_branch == ""
+
+
+def test_default_branch_name_configured_skips_git():
+    cfg = AutoLoopConfig(default_branch="trunk")
+    with patch("autoloop.config.subprocess.run") as mock_run:
+        assert default_branch_name(cfg) == "trunk"
+        assert default_branch_ref(cfg) == "origin/trunk"
+    mock_run.assert_not_called()
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, check=True)
+
+
+def _make_clone(tmp_path: Path, branch: str, monkeypatch) -> Path:
+    """Bare remote with HEAD on *branch* and a work clone with origin/HEAD set."""
+    for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        monkeypatch.setenv(var, "Test Bot")
+    for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.setenv(var, "bot@example.com")
+    origin = tmp_path / "origin.git"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", branch, str(origin)], capture_output=True, check=True
+    )
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _git(seed, "init", "-b", branch)
+    (seed / "README.md").write_text("seed\n")
+    _git(seed, "add", "README.md")
+    _git(seed, "commit", "-m", "init")
+    _git(seed, "push", str(origin), branch)
+    work = tmp_path / "work"
+    subprocess.run(["git", "clone", str(origin), str(work)], capture_output=True, check=True)
+    _git(work, "remote", "set-head", "origin", "--auto")
+    return work
+
+
+def test_default_branch_detected_from_origin_head(tmp_path, monkeypatch):
+    work = _make_clone(tmp_path, "trunk", monkeypatch)
+    cfg = AutoLoopConfig(project_dir=str(work))
+    assert default_branch_name(cfg) == "trunk"
+    assert default_branch_ref(cfg) == "origin/trunk"
+
+
+def test_default_branch_detection_uses_cwd_without_project_dir(tmp_path, monkeypatch):
+    work = _make_clone(tmp_path, "trunk", monkeypatch)
+    monkeypatch.chdir(work)
+    assert default_branch_name(AutoLoopConfig()) == "trunk"
+
+
+def test_default_branch_unset_in_main_repo_resolves_main(tmp_path, monkeypatch):
+    work = _make_clone(tmp_path, "main", monkeypatch)
+    cfg = AutoLoopConfig(project_dir=str(work))
+    assert default_branch_name(cfg) == "main"
+    assert default_branch_ref(cfg) == "origin/main"
+
+
+def _completed(returncode: int, stdout: str) -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
+
+
+@pytest.mark.parametrize(
+    "run_kwargs",
+    [
+        {"return_value": _completed(128, "")},
+        {"return_value": _completed(0, "")},
+        {"return_value": _completed(0, "\n")},
+        {"side_effect": FileNotFoundError("git")},
+    ],
+    ids=["nonzero-exit", "empty-output", "blank-output", "git-missing"],
+)
+def test_default_branch_falls_back_to_main(tmp_path, run_kwargs):
+    cfg = AutoLoopConfig(project_dir=str(tmp_path))
+    with patch("autoloop.config.subprocess.run", **run_kwargs):
+        assert default_branch_name(cfg) == "main"
+        assert default_branch_ref(cfg) == "origin/main"
+
+
+def test_default_branch_falls_back_to_main_without_origin_head(tmp_path):
+    _git(tmp_path, "init", "-b", "trunk")
+    cfg = AutoLoopConfig(project_dir=str(tmp_path))
+    assert default_branch_name(cfg) == "main"
+    assert default_branch_ref(cfg) == "origin/main"
+
+
+def test_default_branch_detection_runs_once(tmp_path):
+    cfg = AutoLoopConfig(project_dir=str(tmp_path))
+    with patch(
+        "autoloop.config.subprocess.run", return_value=_completed(0, "origin/trunk\n")
+    ) as mock_run:
+        assert default_branch_name(cfg) == "trunk"
+        assert default_branch_name(cfg) == "trunk"
+        assert default_branch_ref(cfg) == "origin/trunk"
+    mock_run.assert_called_once()
+    args, kwargs = mock_run.call_args
+    assert args[0] == ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"]
+    assert kwargs["cwd"] == tmp_path
+
+
+def test_default_branch_fallback_is_cached(tmp_path):
+    cfg = AutoLoopConfig(project_dir=str(tmp_path))
+    with patch("autoloop.config.subprocess.run", return_value=_completed(128, "")) as mock_run:
+        default_branch_name(cfg)
+        default_branch_name(cfg)
+    mock_run.assert_called_once()
+
+
+def test_default_branch_cache_not_shared_between_configs(tmp_path):
+    with patch("autoloop.config.subprocess.run", return_value=_completed(0, "origin/trunk\n")):
+        assert default_branch_name(AutoLoopConfig(project_dir=str(tmp_path))) == "trunk"
+    with patch("autoloop.config.subprocess.run", return_value=_completed(0, "origin/dev\n")):
+        assert default_branch_name(AutoLoopConfig(project_dir=str(tmp_path))) == "dev"
+
+
+def test_readme_documents_default_branch():
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    assert '| `default_branch` | `""` (auto-detect) |' in readme
