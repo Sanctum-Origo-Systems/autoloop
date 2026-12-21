@@ -147,19 +147,72 @@ class TestParseDiffHunks:
         assert parse_diff_hunks(diff) == {"x.py": [(1, 1)]}
 
 
+def _fake_git(origin_head: str | None = None, diff_rc: int = 0):
+    """Fake subprocess.run: answers origin/HEAD lookups, returns "diff text" for git diff."""
+
+    def fake_run(cmd, **kwargs):
+        if cmd[:2] == ["git", "symbolic-ref"]:
+            if origin_head is None:
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="not a symref")
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"origin/{origin_head}\n", stderr="")
+        return subprocess.CompletedProcess(cmd, diff_rc, stdout="diff text", stderr="bad revision")
+
+    return fake_run
+
+
 class TestCollectDiff:
     def test_runs_git_diff_against_origin_main_merge_base(self, tmp_path):
-        fake = subprocess.CompletedProcess([], 0, stdout="diff text", stderr="")
-        with patch.object(mutation.subprocess, "run", return_value=fake) as run:
+        with patch.object(mutation.subprocess, "run", side_effect=_fake_git()) as run:
             assert collect_diff("feature", tmp_path) == "diff text"
         assert run.call_args.args[0] == ["git", "diff", "origin/main...feature"]
         assert run.call_args.kwargs["cwd"] == tmp_path
 
     def test_raises_on_git_failure(self):
-        fake = subprocess.CompletedProcess([], 128, stdout="", stderr="bad revision")
-        with patch.object(mutation.subprocess, "run", return_value=fake):
+        with patch.object(mutation.subprocess, "run", side_effect=_fake_git(diff_rc=128)):
             with pytest.raises(RuntimeError, match="bad revision"):
                 collect_diff("missing")
+
+    def test_diffs_against_configured_default_branch(self, tmp_path):
+        cfg = AutoLoopConfig(default_branch="trunk")
+        with patch.object(mutation.subprocess, "run", side_effect=_fake_git()) as run:
+            collect_diff("feature", tmp_path, cfg)
+        assert run.call_args.args[0] == ["git", "diff", "origin/trunk...feature"]
+
+    def test_diffs_against_detected_origin_head(self, tmp_path):
+        with patch.object(mutation.subprocess, "run", side_effect=_fake_git("trunk")) as run:
+            collect_diff("feature", tmp_path)
+        assert run.call_args.args[0] == ["git", "diff", "origin/trunk...feature"]
+
+    def test_unset_config_without_origin_head_diffs_against_main(self, tmp_path):
+        with patch.object(mutation.subprocess, "run", side_effect=_fake_git()) as run:
+            collect_diff("feature", tmp_path, AutoLoopConfig(project_dir=str(tmp_path)))
+        assert run.call_args.args[0] == ["git", "diff", "origin/main...feature"]
+
+    def test_failure_message_names_resolved_base(self, tmp_path):
+        cfg = AutoLoopConfig(default_branch="trunk")
+        fake = _fake_git(diff_rc=128)
+        with patch.object(mutation.subprocess, "run", side_effect=fake):
+            with pytest.raises(RuntimeError, match=r"origin/trunk\.\.\.missing"):
+                collect_diff("missing", tmp_path, cfg)
+
+    def test_real_trunk_repo_returns_branch_diff(self, repo):
+        """Regression (#604): a trunk-based repo diffs against origin/trunk, not origin/main."""
+        _git(repo, "checkout", "-q", "-b", "trunk")
+        _commit(repo)
+        _git(repo, "update-ref", "refs/remotes/origin/trunk", "trunk")
+        _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/trunk")
+        _git(repo, "checkout", "-q", "-b", "feature")
+        _write(repo, "calc.py", ADD_SRC.replace("a + b", "b + a"))
+        _commit(repo)
+
+        diff = collect_diff("feature", repo)
+
+        assert list(parse_diff_hunks(diff)) == ["calc.py"]
+
+    def test_no_hardcoded_origin_main_in_source(self):
+        source = Path(mutation.__file__).read_text()
+        assert "origin/main" not in source
+        assert '"main"' not in source
 
     def test_ignores_commits_missing_from_stale_local_main(self, repo):
         """Regression (#585): commits on origin/main that local main lacks stay out of the diff."""
