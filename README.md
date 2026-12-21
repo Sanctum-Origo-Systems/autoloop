@@ -379,8 +379,10 @@ Runs the review stage on an existing PR without merging:
 1. Checks out the PR branch
 2. Runs the mutation gate (tests, lint, test-file check)
 3. Runs a semantic review via Claude using the `review_model`. The prompt contains the linked issue (number, title and body), plus the PR description in its own section. If the PR has no linked issue, or the issue can't be fetched, the prompt and the PR comment both say that the acceptance criteria were not available.
-4. Posts findings as a PR comment. A passing review's comment includes the reviewer's one-line summary.
+4. Posts findings as a PR comment. A passing review's comment includes the reviewer's one-line summary. Every failure comment starts with the hidden marker `<!-- autoloop:review-pr-failed -->`; the auto-fix loop uses it to find the latest review findings and ignores Fix-PR comments.
 5. Applies the `needs-human` label if either gate or review fails
+
+The reviewer's verdict JSON is accepted bare, in a fenced code block, or after prose or code. `--json` prints the full result (success, cost, tokens and `findings`) to stdout. `--findings-json` prints only `{"success": ..., "findings": [...]}`, where `findings` is the reviewer's list of issues (`[]` when there are none). Without either flag, nothing is printed to stdout.
 
 Use this to get automated review feedback on PRs that were opened manually or by external contributors. The command never merges — you always make the final call.
 
@@ -551,6 +553,7 @@ Example workflow from your phone:
 | `triage_timeout` | `90` | Triage timeout (seconds) |
 | `test_timeout` | `120` | Test command timeout (seconds) |
 | `pr_reviewer` | (none) | GitHub username assigned to PRs |
+| `default_branch` | `""` (auto-detect) | Branch that PRs target and worktrees branch from (e.g. `"trunk"`). Empty (default) auto-detects it from `origin/HEAD` (`git symbolic-ref refs/remotes/origin/HEAD`), and falls back to `main` when that is unset or git fails. Run `git remote set-head origin --auto` if detection picks the wrong branch |
 | `max_retries` | `3` | Retry attempts per issue |
 | `max_story_points` | `3` | Issues above this are decomposed |
 | `max_decomposition_depth` | `2` | Max nesting depth before decomposition is blocked (`needs-human`) |
@@ -561,6 +564,7 @@ Example workflow from your phone:
 | `context_paths` | `[]` (list of strings) | Repo-relative files, directories, or globs (e.g. `["docs/specs/*.md"]`) that `path#section` context references may read. Issue lines like `Spec: docs/specs/01.md#admission` add that section to the triage and implement prompts. Empty (default) allows none: implement warns on every reference, and triage ignores `Spec:` lines |
 | `context_truncation` | `4000` (int) | Character budget for referenced spec sections in the triage and implement prompts, shared across all `Spec:` references and separate from `spec_truncation`. Longer sections are cut to fit |
 | `diff_truncation` | `8000` (int) | Character limit for the diff in the semantic review prompt (`review-pr` and the review during `implement`). A longer diff is cut, and the prompt says so |
+| `tree_paths` | `[]` (list of strings) | Repo-relative folders or files (e.g. `["app/", "lib/"]`) that limit the project tree shown to triage. The tree lists tracked files from `git ls-files`, sorted, and is cut at `tree_truncation` characters with a "N more files not shown" line. Empty (default) lists the whole repo. Outside a git repo, triage falls back to the `.py` files under `src/` and `tests/` and ignores this setting |
 | `test_gate_skip_types` | `["refactor", "docs", "chore"]` | Issue types that skip the "must add test files" verification check |
 | `test_integrity_guard` | `false` | Opt-in guard that flags diffs weakening tests (deleted tests, skip markers, removed assertions) |
 | `test_integrity_patterns` | `["pytest.mark.skip", "pytest.mark.xfail"]` | Patterns to detect in added test lines that indicate weakening |

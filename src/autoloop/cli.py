@@ -109,7 +109,13 @@ def build_parser():
         "review-pr", help="Review a PR (mutation gate + semantic review, no merge)"
     )
     review_parser.add_argument("pr_number", type=int, help="PR number to review")
-    review_parser.add_argument("--json", action="store_true", help="Output JSON result to stdout")
+    review_output = review_parser.add_mutually_exclusive_group()
+    review_output.add_argument("--json", action="store_true", help="Output JSON result to stdout")
+    review_output.add_argument(
+        "--findings-json",
+        action="store_true",
+        help='Output {"success": ..., "findings": [...]} as JSON to stdout',
+    )
 
     # auto-close-parent
     acp_parser = subparsers.add_parser(
@@ -333,6 +339,9 @@ def main():
         if args.json:
             json.dump(result, sys.stdout)
             print()
+        elif args.findings_json:
+            json.dump({"success": result["success"], "findings": result["findings"]}, sys.stdout)
+            print()
         if not result["success"]:
             sys.exit(1)
 
@@ -494,7 +503,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
     Review rows are logged to ctx.data_dir; ctx is the main checkout's context, so
     pass it explicitly when repo_dir is a worktree.
     Returns a dict with keys: success, cost_usd, input_tokens, output_tokens,
-    cache_read_tokens, cache_creation_tokens.
+    cache_read_tokens, cache_creation_tokens, findings (the reviewer's parsed issues).
     """
     import autoloop.implement_issue as impl
     from autoloop.claude_runner import run_claude
@@ -507,6 +516,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         "output_tokens": 0,
         "cache_read_tokens": 0,
         "cache_creation_tokens": 0,
+        "findings": [],
     }
 
     cwd = repo_dir or Path.cwd()
@@ -659,8 +669,10 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             diff=impl.truncate_review_diff(diff, cfg.diff_truncation),
         )
         result = run_claude(prompt, cfg.review_model, cfg.impl_timeout, repo_dir=repo_dir)
+        review_findings = []
         if result.success:
             review_passed, review_feedback = impl.parse_review_response(result.text)
+            review_findings = impl.parse_review_findings(result.text)
         else:
             review_passed, review_feedback = (
                 False,
@@ -695,7 +707,13 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         success = not findings
 
         if findings:
-            comment = "\n\n".join(findings) + missing_issue_note + cost_line
+            comment = (
+                impl.REVIEW_FAILURE_MARKER
+                + "\n"
+                + "\n\n".join(findings)
+                + missing_issue_note
+                + cost_line
+            )
             subprocess.run(
                 [
                     "gh",
@@ -784,6 +802,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             "output_tokens": result.output_tokens,
             "cache_read_tokens": result.cache_read_tokens,
             "cache_creation_tokens": result.cache_creation_tokens,
+            "findings": review_findings,
         }
     finally:
         subprocess.run(

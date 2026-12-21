@@ -16,8 +16,10 @@ from autoloop.claude_runner import ClaudeResult
 from autoloop.config import AutoLoopConfig, RepoContext
 from autoloop.implement_issue import (
     EMPTY_BRANCH_DIAGNOSTIC,
+    REVIEW_FAILURE_MARKER,
     REVIEW_PROMPT,
     SystemicError,
+    _get_last_review_comment,
     _get_own_pid_chain,
     _get_ppid_via_proc,
     _get_ppid_via_ps,
@@ -58,6 +60,7 @@ from autoloop.implement_issue import (
     parent_issue_number,
     parse_and_strip_metric_targets,
     parse_dependency_numbers,
+    parse_review_findings,
     parse_review_response,
     post_in_progress_comment,
     post_timeout_failure,
@@ -608,6 +611,33 @@ def test_build_pr_body_uses_cfg_lint_command(monkeypatch):
 
     assert "`eslint . && prettier --check .`" in body
     assert "ruff" not in body
+
+
+def test_build_pr_body_lists_permission_denials(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    body = build_pr_body({"number": 42, "title": "Add flag"}, permission_denials=["Bash: rm a.py"])
+    assert "## Permission Denials" in body
+    assert "- `Bash: rm a.py`" in body
+
+
+def test_build_pr_body_omits_denials_section_when_none(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    body = build_pr_body({"number": 42, "title": "Add flag"})
+    assert "Permission Denials" not in body
+
+
+def test_format_permission_denials():
+    denials = [
+        {"tool_name": "Bash", "tool_input": {"command": "rm src/pkg/old_fox.py"}},
+        {"tool_name": "Write", "tool_input": {"file_path": "/etc/hosts"}},
+        {"tool_name": "WebFetch", "tool_input": {"url": "https://example.com"}},
+        "not a dict",
+    ]
+    assert implement_issue.format_permission_denials(denials) == [
+        "Bash: rm src/pkg/old_fox.py",
+        "Write: /etc/hosts",
+        "WebFetch",
+    ]
 
 
 def test_build_pr_body_omits_lint_line_when_lint_command_empty(monkeypatch):
@@ -1868,6 +1898,55 @@ def test_implement_single_issue_returns_true_on_success(monkeypatch, tmp_path):
     assert entry["success"] is True
 
 
+def test_implement_single_issue_reports_permission_denials_in_pr_body(
+    monkeypatch, tmp_path, capsys
+):
+    """Regression for #602: a denied delete must show up, not vanish silently."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    monkeypatch.chdir(tmp_path)
+    pr_bodies = []
+
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[:3] == ["gh", "pr", "create"]:
+            pr_bodies.append(cmd[cmd.index("--body") + 1])
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        if isinstance(cmd, list) and cmd[:3] == ["git", "rev-list", "--count"]:
+            return type("R", (), {"returncode": 0, "stdout": "1\n", "stderr": ""})()
+        if isinstance(cmd, str):
+            return type("R", (), {"returncode": 0, "stdout": "passed", "stderr": ""})()
+        if isinstance(cmd, list) and cmd[:3] == ["git", "diff", "--name-only"]:
+            return type("R", (), {"returncode": 0, "stdout": "tests/test_x.py\n", "stderr": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    impl_result = _claude_result()
+    impl_result.permission_denials = [
+        {
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_1",
+            "tool_input": {"command": "rm src/pkg/old_fox.py"},
+        }
+    ]
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    monkeypatch.setattr(implement_issue, "build_implementation_prompt", lambda issue: "prompt")
+    monkeypatch.setattr(implement_issue, "run_claude", lambda *a, **kw: impl_result)
+    monkeypatch.setattr(
+        implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-add-feature"
+    )
+    monkeypatch.setattr(implement_issue, "label_in_review", lambda n: None)
+    monkeypatch.setattr(
+        implement_issue,
+        "review_implementation",
+        lambda issue, branch, **kw: (True, "", _free_review()),
+    )
+
+    implement_single_issue(_FAKE_ISSUE)
+
+    assert len(pr_bodies) == 1
+    assert "## Permission Denials" in pr_bodies[0]
+    assert "rm src/pkg/old_fox.py" in pr_bodies[0]
+    assert "Permission denied: Bash: rm src/pkg/old_fox.py" in capsys.readouterr().out
+
+
 def test_implement_single_issue_uses_cfg_max_retries(monkeypatch, tmp_path):
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(max_retries=2))
     monkeypatch.chdir(tmp_path)
@@ -2443,6 +2522,80 @@ def test_parse_review_response_strips_code_fence():
     text = '```json\n{"approved": true, "issues": [], "summary": "ok"}\n```'
     approved, feedback = parse_review_response(text)
     assert approved is True
+
+
+_REJECTED_REVIEW = (
+    '{"approved": false, "issues": ["missing test", "wrong pattern"], "summary": "no"}'
+)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        _REJECTED_REVIEW,
+        f"```json\n{_REJECTED_REVIEW}\n```",
+        f"```python\ndef f():\n    return {{'a': 1}}\n```\n\n{_REJECTED_REVIEW}",
+        f"```python\nx = {{}}\n```\n```json\n{_REJECTED_REVIEW}\n```",
+        f"I looked at the diff and found two problems.\n\n{_REJECTED_REVIEW}",
+        f"Verdict follows: {{not json}}\n{_REJECTED_REVIEW}\nThanks.",
+    ],
+    ids=["bare", "fenced", "code-then-json", "code-then-fenced-json", "prose-then-json", "noisy"],
+)
+def test_parse_review_response_tolerates_common_formats(text):
+    # Regression (#609): fenced JSON, code-then-JSON, and prose-then-bare-JSON parse alike.
+    assert parse_review_response(text) == parse_review_response(_REJECTED_REVIEW)
+    assert parse_review_findings(text) == ["missing test", "wrong pattern"]
+
+
+def test_parse_review_response_json_without_approved_is_malformed():
+    approved, feedback = parse_review_response('{"summary": "no verdict"}')
+    assert approved is False
+    assert "malformed" in feedback
+
+
+def test_parse_review_findings_empty_when_approved_or_unparseable():
+    assert parse_review_findings('{"approved": true, "summary": "ok"}') == []
+    assert parse_review_findings('{"approved": false, "issues": "not a list"}') == []
+    assert parse_review_findings("no json here") == []
+
+
+# --- _get_last_review_comment tests ---
+
+
+def _fake_comments(monkeypatch, bodies, returncode=0):
+    payload = json.dumps({"comments": [{"body": b} for b in bodies]})
+
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, returncode, stdout=payload, stderr="")
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+
+def test_get_last_review_comment_returns_latest_marker_comment(monkeypatch):
+    older = f"{REVIEW_FAILURE_MARKER}\n**Semantic review failed:**\nold finding"
+    latest = f"{REVIEW_FAILURE_MARKER}\n**Mutation gate failed:**\nnew finding"
+    _fake_comments(monkeypatch, [older, latest, "**Review passed:** unrelated"])
+    assert _get_last_review_comment(7, "acme-corp/widget") == latest
+
+
+def test_get_last_review_comment_skips_newer_fix_pr_comment(monkeypatch):
+    review = f"{REVIEW_FAILURE_MARKER}\n**Semantic review failed:**\nreal finding"
+    fix_pr = (
+        f"{implement_issue.FIX_PR_COMMENT_PREFIX} Failed — could not fix failing checks.\n"
+        f"{REVIEW_FAILURE_MARKER} review-pr quoted"
+    )
+    _fake_comments(monkeypatch, [review, fix_pr])
+    assert _get_last_review_comment(7, "acme-corp/widget") == review
+
+
+def test_get_last_review_comment_ignores_comments_without_marker(monkeypatch):
+    _fake_comments(monkeypatch, ["**AutoLoop review-pr:** no marker", "mentions review-pr"])
+    assert _get_last_review_comment(7, "acme-corp/widget") == ""
+
+
+def test_get_last_review_comment_gh_failure_returns_empty(monkeypatch):
+    _fake_comments(monkeypatch, [f"{REVIEW_FAILURE_MARKER}\nx"], returncode=1)
+    assert _get_last_review_comment(7, "acme-corp/widget") == ""
 
 
 # --- implement_targeted_issue tests ---
@@ -3807,11 +3960,21 @@ def test_build_implementation_prompt_unchanged_without_context_paths(monkeypatch
         " or loosen tests, and do not add broad exception handlers to force green\n"
         "- When acceptance criteria are ambiguous, take the most conservative reading,"
         " state the assumption in the PR body, and label needs-human if criteria conflict\n"
+        "- When code moves or a file is no longer needed, delete it with `git rm <path>`."
+        " Do not leave an empty file.\n"
         "- Do not skip tests\n"
         "- Do not run git push\n"
     )
     assert prompt == expected
     assert "ADMISSION_MARKER" not in prompt
+
+
+def test_build_implementation_prompt_includes_git_rm_rule(monkeypatch, tmp_path):
+    """Regression for #602: moved code must not leave an empty file behind."""
+    _setup_spec_prompt(monkeypatch, tmp_path)
+    issue = {"number": 7, "title": "Move parse_fox", "body": "Move it."}
+    prompt = implement_issue.build_implementation_prompt(issue)
+    assert "delete it with `git rm <path>`. Do not leave an empty file." in prompt
 
 
 def test_build_implementation_prompt_context_and_spec_budgets_independent(monkeypatch, tmp_path):
@@ -5119,7 +5282,7 @@ def test_auto_fix_exhaustion_includes_review_findings(monkeypatch):
                 payload = {
                     "comments": [
                         {"body": "unrelated comment"},
-                        {"body": f"**AutoLoop review-pr:** {review_body}"},
+                        {"body": f"{implement_issue.REVIEW_FAILURE_MARKER}\n{review_body}"},
                     ]
                 }
                 return type(
@@ -5138,6 +5301,7 @@ def test_auto_fix_exhaustion_includes_review_findings(monkeypatch):
     body = comment_calls[0][body_idx]
     assert review_body in body
     assert "No review findings available" not in body
+    assert implement_issue.REVIEW_FAILURE_MARKER not in body
 
 
 def test_auto_fix_exhaustion_no_review_comment(monkeypatch):

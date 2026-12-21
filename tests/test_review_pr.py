@@ -1620,6 +1620,143 @@ class TestReviewPrJsonFlag:
         assert gh_url not in captured.out
 
 
+_REJECTED = json.dumps({"approved": False, "issues": ["missing test", "bad name"], "summary": "no"})
+_APPROVED = json.dumps({"approved": True, "issues": [], "summary": "ok"})
+
+
+def _review_capturing_comments(claude_result, gate_fails=False):
+    """Run review_pr and return (result, list of posted comment bodies)."""
+    pr_data = json.dumps({"headRefName": "fix/42", "title": "Fix bug", "body": ""})
+    overrides = {("git", "rev-list"): _ok(stdout="0\n")} if gate_fails else None
+    dispatch = _make_dispatcher(pr_data, overrides)
+    bodies = []
+
+    def tracking(*args, **kwargs):
+        cmd = args[0] if args else kwargs.get("args", [])
+        if isinstance(cmd, list) and cmd[:3] == ["gh", "pr", "comment"]:
+            bodies.append(cmd[cmd.index("--body") + 1])
+        return dispatch(*args, **kwargs)
+
+    with (
+        patch("subprocess.run", side_effect=tracking),
+        patch("autoloop.claude_runner.run_claude", return_value=claude_result),
+    ):
+        result = review_pr(42, _cfg())
+    return result, bodies
+
+
+class TestReviewPrFailureMarker:
+    """Every review-pr failure comment carries REVIEW_FAILURE_MARKER (#609)."""
+
+    @pytest.mark.parametrize(
+        ("claude_result", "gate_fails"),
+        [
+            (_claude_result(text=_APPROVED), True),
+            (_claude_result(text=_REJECTED), False),
+            (_claude_result(text=_REJECTED), True),
+            (_claude_result(text="not json"), False),
+            (_claude_result(success=False), False),
+        ],
+        ids=["gate-only", "semantic-only", "gate-and-semantic", "unparseable", "call-failed"],
+    )
+    def test_failure_comment_has_marker(self, claude_result, gate_fails):
+        from autoloop.implement_issue import REVIEW_FAILURE_MARKER
+
+        result, bodies = _review_capturing_comments(claude_result, gate_fails=gate_fails)
+        assert result["success"] is False
+        assert len(bodies) == 1
+        assert REVIEW_FAILURE_MARKER in bodies[0]
+
+    def test_passed_comment_has_no_marker(self):
+        from autoloop.implement_issue import REVIEW_FAILURE_MARKER
+
+        result, bodies = _review_capturing_comments(_claude_result(text=_APPROVED))
+        assert result["success"] is True
+        assert len(bodies) == 1
+        assert REVIEW_FAILURE_MARKER not in bodies[0]
+
+
+class TestReviewPrFindings:
+    """review_pr() result exposes the reviewer's parsed findings (#609)."""
+
+    def test_findings_populated_on_rejection(self):
+        fenced = f"Here is my verdict:\n```json\n{_REJECTED}\n```"
+        result, _ = _review_capturing_comments(_claude_result(text=fenced))
+        assert result["success"] is False
+        assert result["findings"] == ["missing test", "bad name"]
+
+    def test_findings_empty_on_approval(self):
+        result, _ = _review_capturing_comments(_claude_result(text=_APPROVED))
+        assert result["success"] is True
+        assert result["findings"] == []
+
+    def test_findings_empty_when_review_call_fails(self):
+        result, _ = _review_capturing_comments(_claude_result(success=False))
+        assert result["findings"] == []
+
+    def test_findings_empty_on_checkout_failure(self):
+        pr_data = json.dumps({"headRefName": "fix/42", "title": "Fix", "body": ""})
+        dispatch = _make_dispatcher(pr_data, {("gh", "pr", "checkout"): _ok(returncode=1)})
+        with patch("subprocess.run", side_effect=dispatch):
+            result = review_pr(42, _cfg())
+        assert result["findings"] == []
+
+
+class TestReviewPrFindingsJsonFlag:
+    """--findings-json prints the findings as JSON on stdout for the loop (#609)."""
+
+    def _run(self, argv, review_text, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        pr_data = json.dumps({"headRefName": "fix/42", "title": "Fix bug", "body": ""})
+        with (
+            patch("subprocess.run", side_effect=_make_dispatcher(pr_data)),
+            patch(
+                "autoloop.claude_runner.run_claude",
+                return_value=_claude_result(text=review_text),
+            ),
+            patch("sys.argv", argv),
+            patch("autoloop.config.load_config", return_value=_cfg()),
+        ):
+            try:
+                main()
+            except SystemExit as exc:
+                return exc.code
+        return 0
+
+    def test_prints_findings_and_exits_nonzero_on_rejection(self, capsys, tmp_path, monkeypatch):
+        argv = ["autoloop", "review-pr", "42", "--findings-json"]
+        code = self._run(argv, _REJECTED, tmp_path, monkeypatch)
+        assert code == 1
+        data = json.loads(capsys.readouterr().out)
+        assert data == {"success": False, "findings": ["missing test", "bad name"]}
+
+    def test_prints_empty_findings_on_approval(self, capsys, tmp_path, monkeypatch):
+        argv = ["autoloop", "review-pr", "42", "--findings-json"]
+        code = self._run(argv, _APPROVED, tmp_path, monkeypatch)
+        assert code == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data == {"success": True, "findings": []}
+
+    @pytest.mark.parametrize("review_text", [_APPROVED, _REJECTED])
+    def test_default_output_unchanged_without_flag(
+        self, review_text, capsys, tmp_path, monkeypatch
+    ):
+        self._run(["autoloop", "review-pr", "42"], review_text, tmp_path, monkeypatch)
+        assert capsys.readouterr().out == ""
+
+    def test_json_flag_result_includes_findings(self, capsys, tmp_path, monkeypatch):
+        self._run(["autoloop", "review-pr", "42", "--json"], _REJECTED, tmp_path, monkeypatch)
+        data = json.loads(capsys.readouterr().out)
+        assert data["findings"] == ["missing test", "bad name"]
+        assert "cost_usd" in data
+
+    def test_findings_json_and_json_are_mutually_exclusive(self, capsys):
+        argv = ["autoloop", "review-pr", "42", "--json", "--findings-json"]
+        with patch("sys.argv", argv), pytest.raises(SystemExit) as exc_info:
+            main()
+        assert exc_info.value.code == 2
+
+
 class TestReviewPrCwdStability:
     """Verify review_pr never changes the server's working directory."""
 
