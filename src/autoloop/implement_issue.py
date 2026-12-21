@@ -21,6 +21,7 @@ from pathlib import Path
 from autoloop.claude_runner import ClaudeResult, run_claude
 from autoloop.config import AutoLoopConfig, RepoContext, load_config
 from autoloop.context import resolve_section
+from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
 from autoloop.mutation import (
     MutationResult,
     Survivor,
@@ -51,6 +52,9 @@ Likely causes:
  1. Missing .claude/settings.json permissions (run: autoloop init to scaffold)
  2. An active Claude Code session in this directory (close it or run elsewhere)
  3. The inner claude invocation failed to start (check claude CLI auth)"""
+
+# Every review-pr failure comment carries this marker so _get_last_review_comment can find it.
+REVIEW_FAILURE_MARKER = "<!-- autoloop:review-pr-failed -->"
 
 
 # --- Worktree lifecycle helpers ---
@@ -217,6 +221,7 @@ def build_pr_body(
     output_tokens: int = 0,
     cache_creation_tokens: int = 0,
     cache_read_tokens: int = 0,
+    permission_denials: list[str] | None = None,
 ) -> str:
     """Build the PR description markdown."""
     body = (
@@ -242,8 +247,27 @@ def build_pr_body(
             f"- Total tokens: {total_tokens:,}\n"
             f"- Cost: ${cost_usd:.2f}\n\n"
         )
+    if permission_denials:
+        body += "## Permission Denials\nThe implement agent was denied these tool calls:\n"
+        body += "".join(f"- `{d}`\n" for d in permission_denials)
+        body += "\n"
     body += "Automated implementation by AutoLoop."
     return body
+
+
+def format_permission_denials(denials: list[dict]) -> list[str]:
+    """Render ClaudeResult.permission_denials as one-line `Tool: input` strings."""
+    lines = []
+    for d in denials:
+        if not isinstance(d, dict):
+            continue
+        tool = d.get("tool_name") or "unknown tool"
+        tool_input = d.get("tool_input") or {}
+        detail = ""
+        if isinstance(tool_input, dict):
+            detail = tool_input.get("command") or tool_input.get("file_path") or ""
+        lines.append(f"{tool}: {detail}" if detail else tool)
+    return lines
 
 
 def collect_verification_errors(
@@ -727,6 +751,8 @@ def build_implementation_prompt(issue: dict, repo_dir: Path | None = None) -> st
         f" or loosen tests, and do not add broad exception handlers to force green\n"
         f"- When acceptance criteria are ambiguous, take the most conservative reading,"
         f" state the assumption in the PR body, and label needs-human if criteria conflict\n"
+        f"- When code moves or a file is no longer needed, delete it with `git rm <path>`."
+        f" Do not leave an empty file.\n"
     )
     if cfg.test_pattern or cfg.lint_command:
         skippable = " or ".join(
@@ -1252,16 +1278,37 @@ def build_changed_files_manifest(file_list: list[str]) -> str:
     return "\n".join(f"- {f}" for f in file_list)
 
 
+def _extract_review_json(text: str) -> dict | None:
+    """Find the review verdict object in text and return it, or None.
+
+    Tolerates a fenced block, code before the JSON, and prose before bare JSON by
+    decoding from every `{`; the last object with an "approved" key wins.
+    """
+    decoder = json.JSONDecoder()
+    found = None
+    idx = text.find("{")
+    while idx != -1:
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            end = idx + 1
+        else:
+            if isinstance(obj, dict) and "approved" in obj:
+                found = obj
+            else:
+                end = idx + 1
+        idx = text.find("{", end)
+    return found
+
+
 def parse_review_response(text: str) -> tuple[bool, str]:
     """Parse the review verdict JSON into an (approved, feedback) pair."""
-    stripped = text.strip()
-    if "```" in stripped:
-        stripped = stripped.split("```")[1].replace("json", "").strip()
-    try:
-        data = json.loads(stripped)
-    except (json.JSONDecodeError, IndexError):
-        return False, f"Review response was not valid JSON:\n{text[:500]}"
-    if not isinstance(data, dict) or "approved" not in data:
+    data = _extract_review_json(text)
+    if data is None:
+        try:
+            json.loads(text)
+        except json.JSONDecodeError:
+            return False, f"Review response was not valid JSON:\n{text[:500]}"
         return False, f"Review response was malformed:\n{text[:500]}"
     if data.get("approved"):
         return True, data.get("summary", "") or ""
@@ -1271,6 +1318,13 @@ def parse_review_response(text: str) -> tuple[bool, str]:
     else:
         feedback = data.get("summary") or "Review rejected the implementation."
     return False, feedback
+
+
+def parse_review_findings(text: str) -> list:
+    """Return the reviewer's "issues" list from the verdict JSON, or [] if there are none."""
+    data = _extract_review_json(text)
+    issues = data.get("issues") if data else None
+    return list(issues) if isinstance(issues, list) else []
 
 
 def review_implementation(
@@ -1447,6 +1501,7 @@ def create_pr(
     cache_creation_tokens: int = 0,
     cache_read_tokens: int = 0,
     repo_dir: Path | None = None,
+    permission_denials: list[str] | None = None,
 ) -> int | None:
     """Create PR with conventional format. Returns PR number or None."""
     issue_type = detect_issue_type(issue.get("body", ""), issue.get("title", ""))
@@ -1461,6 +1516,7 @@ def create_pr(
         output_tokens=output_tokens,
         cache_creation_tokens=cache_creation_tokens,
         cache_read_tokens=cache_read_tokens,
+        permission_denials=permission_denials,
     )
     result = subprocess.run(
         [
@@ -1602,7 +1658,10 @@ def label_in_review(number: int):
 
 
 def _get_last_review_comment(pr_number: int, repo: str) -> str:
-    """Fetch the body of the most recent review-pr comment from a PR."""
+    """Fetch the body of the most recent review-pr failure comment from a PR.
+
+    Matches REVIEW_FAILURE_MARKER and skips Fix-PR comments, even ones that quote it.
+    """
     result = subprocess.run(
         [
             "gh",
@@ -1624,8 +1683,8 @@ def _get_last_review_comment(pr_number: int, repo: str) -> str:
     except (json.JSONDecodeError, ValueError):
         return ""
     for comment in reversed(data.get("comments", [])):
-        body = comment.get("body", "")
-        if "review-pr" in body.lower() or "**autoloop" in body.lower():
+        body = comment.get("body", "") or ""
+        if REVIEW_FAILURE_MARKER in body and FIX_PR_COMMENT_PREFIX not in body:
             return body
     return ""
 
@@ -1685,7 +1744,8 @@ def run_auto_fix_loop(
             "needs-human",
         ],
     )
-    findings = _get_last_review_comment(pr_number, cfg.repo)
+    findings = _get_last_review_comment(pr_number, cfg.repo).replace(REVIEW_FAILURE_MARKER, "")
+    findings = findings.strip()
     if findings:
         body = f"```\n{findings[-2000:]}\n```"
     else:
@@ -1924,11 +1984,16 @@ def implement_single_issue(
         timeout_failure = False
         approved = False
         mutation_report = None
+        denials: list[str] = []
         for attempt in range(1, cfg.max_retries + 1):
             print(f"  Attempt {attempt}/{cfg.max_retries}...")
             result = implement(issue, previous_errors=last_errors, repo_dir=work_dir)
             claude_results.append(result)
             final_attempt = attempt
+            attempt_denials = format_permission_denials(result.permission_denials)
+            for denial in attempt_denials:
+                print(f"  Permission denied: {denial}")
+            denials.extend(d for d in attempt_denials if d not in denials)
 
             if result.timed_out:
                 print(f"  Implementation timed out after {cfg.impl_timeout}s.")
@@ -2058,6 +2123,7 @@ def implement_single_issue(
             cache_creation_tokens=total_cache_creation,
             cache_read_tokens=total_cache_read,
             repo_dir=work_dir,
+            permission_denials=denials,
         )
         if pr_number is not None and created_prs is not None:
             created_prs.append(

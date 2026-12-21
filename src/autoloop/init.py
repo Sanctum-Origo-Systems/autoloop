@@ -372,6 +372,7 @@ BASE_ALLOWLIST = [
     "Write",
     "Bash(git status)",
     "Bash(git add *)",
+    "Bash(git rm *)",
     "Bash(git commit *)",
     "Bash(git checkout *)",
     "Bash(git branch *)",

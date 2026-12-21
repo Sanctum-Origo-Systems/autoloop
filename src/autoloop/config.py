@@ -93,6 +93,7 @@ class AutoLoopConfig:
     timer_prefix: str = "autoloop"
     protected_paths: list[str] = field(default_factory=lambda: ["autoloop/"])
     context_paths: list[str] = field(default_factory=list)
+    tree_paths: list[str] = field(default_factory=list)
     test_gate_skip_types: list[str] = field(default_factory=lambda: ["refactor", "docs", "chore"])
     triage_labels: list[str] = field(
         default_factory=lambda: [
@@ -139,6 +140,9 @@ class AutoLoopConfig:
     mutation_timeout: int = 120
     mutation_threshold: int = 0
     project_dir: str = ""
+    default_branch: str = ""
+    # Cache for default_branch_name(); filled on first detection so git runs once per config.
+    _detected_default_branch: str = field(default="", init=False, repr=False, compare=False)
 
     def jev_band(self, point: str, prob: str) -> tuple[float, float]:
         """Resolve the (low, high) Jev band for one probability, falling back to gate_low/high."""
@@ -214,6 +218,7 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
         "timer_prefix",
         "test_pattern",
         "jev_api_key_env",
+        "default_branch",
     ):
         if key in data:
             setattr(config, key, data[key])
@@ -292,6 +297,9 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
     if "context_paths" in data:
         config.context_paths = list(data["context_paths"])
 
+    if "tree_paths" in data:
+        config.tree_paths = list(data["tree_paths"])
+
     if "test_gate_skip_types" in data:
         config.test_gate_skip_types = list(data["test_gate_skip_types"])
 
@@ -352,6 +360,43 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
         config.review_model = config.impl_model
 
     return config
+
+
+FALLBACK_DEFAULT_BRANCH = "main"
+
+
+def _detect_default_branch(repo_dir: Path) -> str:
+    """Read origin/HEAD in *repo_dir*; return "" when git fails or it is unset."""
+    try:
+        result = subprocess.run(
+            ["git", "symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            capture_output=True,
+            text=True,
+            cwd=repo_dir,
+        )
+    except FileNotFoundError:
+        return ""
+    if result.returncode != 0:
+        return ""
+    return result.stdout.strip().removeprefix("origin/")
+
+
+def default_branch_name(cfg: AutoLoopConfig) -> str:
+    """Return the repo's default branch: cfg.default_branch, else origin/HEAD, else "main".
+
+    Detection runs at most once per config; the result is cached on *cfg*.
+    """
+    if cfg.default_branch:
+        return cfg.default_branch
+    if not cfg._detected_default_branch:
+        repo_dir = Path(cfg.project_dir) if cfg.project_dir else Path.cwd()
+        cfg._detected_default_branch = _detect_default_branch(repo_dir) or FALLBACK_DEFAULT_BRANCH
+    return cfg._detected_default_branch
+
+
+def default_branch_ref(cfg: AutoLoopConfig) -> str:
+    """Return the remote-tracking ref of the default branch, e.g. ``origin/main``."""
+    return f"origin/{default_branch_name(cfg)}"
 
 
 def touches_protected_path(files: list[str], protected: list[str]) -> bool:

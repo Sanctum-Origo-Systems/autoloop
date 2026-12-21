@@ -291,6 +291,19 @@ class TestBuildSettingsAllowlist:
         assert "Bash(git push*)" in deny
         assert "Bash(gh *)" in deny
 
+    def test_git_rm_allowed_but_not_plain_rm(self):
+        """Regression for #602: agents must be able to delete moved files with git rm."""
+        settings = build_settings_allowlist("uv run pytest")
+        allow = settings["permissions"]["allow"]
+        assert "Bash(git rm *)" in allow
+        assert not [e for e in allow if e.startswith("Bash(rm")]
+        assert settings["permissions"]["deny"] == [
+            "Bash(git push*)",
+            "Bash(gh *)",
+            "Bash(git reset*)",
+            "Bash(rm -rf*)",
+        ]
+
     def test_no_duplicates(self):
         settings = build_settings_allowlist("pytest", lint_cmd="pytest")
         allow = settings["permissions"]["allow"]
