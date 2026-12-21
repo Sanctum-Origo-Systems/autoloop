@@ -1,7 +1,7 @@
 """Prune stale autoloop worktrees and local branches whose PRs are done.
 
 Never deletes anything it can't prove is safe: dirty worktrees, open PRs, failed PR
-lookups and branches with commits not on origin/main are always kept.
+lookups and branches with commits not on origin/<default branch> are always kept.
 """
 
 from __future__ import annotations
@@ -12,11 +12,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from autoloop.config import default_branch_ref
+
 if TYPE_CHECKING:
     from autoloop.config import AutoLoopConfig, RepoContext
 
 BRANCH_PREFIX = "autoloop/"
-BASE_REF = "origin/main"
 UNKNOWN = "UNKNOWN"
 
 
@@ -138,9 +139,10 @@ def is_dirty(wt_path: Path) -> bool:
     return result.returncode != 0 or bool(result.stdout.strip())
 
 
-def is_fully_merged(branch: str, ctx: RepoContext) -> bool:
-    """True if every commit on *branch* is reachable from origin/main."""
-    result = _git(["rev-list", "--count", f"{BASE_REF}..refs/heads/{branch}"], ctx.repo_dir)
+def is_fully_merged(branch: str, ctx: RepoContext, cfg: AutoLoopConfig) -> bool:
+    """True if every commit on *branch* is reachable from origin/<default branch>."""
+    base_ref = default_branch_ref(cfg)
+    result = _git(["rev-list", "--count", f"{base_ref}..refs/heads/{branch}"], ctx.repo_dir)
     if result.returncode != 0:
         return False
     try:
@@ -186,7 +188,7 @@ def _prune_worktree(
             True,
         )
 
-    drop_branch = state == "MERGED" or is_fully_merged(branch, ctx)
+    drop_branch = state == "MERGED" or is_fully_merged(branch, ctx, cfg)
     if dry_run:
         outcome = "would remove" if drop_branch else "would remove worktree, keep branch"
         return PruneItem("worktree", name, outcome, f"PR {state}", would_remove=True), True
@@ -200,7 +202,7 @@ def _prune_worktree(
                 "worktree",
                 name,
                 "worktree removed, branch kept (needs human review)",
-                f"PR {state}, {branch} has commits not on {BASE_REF}",
+                f"PR {state}, {branch} has commits not on {default_branch_ref(cfg)}",
                 removed=True,
                 needs_review=True,
             ),
@@ -229,12 +231,12 @@ def _prune_branch(branch: str, ctx: RepoContext, cfg: AutoLoopConfig, dry_run: b
         return PruneItem("branch", branch, "kept (open PR)")
 
     pr_label = f"PR {state}" if state else "no PR"
-    if state != "MERGED" and not is_fully_merged(branch, ctx):
+    if state != "MERGED" and not is_fully_merged(branch, ctx, cfg):
         return PruneItem(
             "branch",
             branch,
             "kept (needs human review)",
-            f"{pr_label}, commits not on {BASE_REF}",
+            f"{pr_label}, commits not on {default_branch_ref(cfg)}",
             needs_review=True,
         )
     if dry_run:

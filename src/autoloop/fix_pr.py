@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from autoloop.config import default_branch_name, default_branch_ref
 from autoloop.shell import run_shell
 
 if TYPE_CHECKING:
@@ -121,9 +122,11 @@ def checkout_branch(branch: str, repo_dir: Path) -> bool:
     return result.returncode == 0
 
 
-def update_main(repo_dir: Path) -> None:
-    """Fetch latest main."""
-    subprocess.run(["git", "fetch", "origin", "main"], cwd=repo_dir, capture_output=True)
+def update_main(repo_dir: Path, cfg: AutoLoopConfig) -> None:
+    """Fetch the latest default branch."""
+    subprocess.run(
+        ["git", "fetch", "origin", default_branch_name(cfg)], cwd=repo_dir, capture_output=True
+    )
 
 
 def _parse_conflicting_files(rebase_output: str) -> list[str]:
@@ -151,10 +154,10 @@ def _get_unmerged_files(repo_dir: Path) -> list[str]:
     return files
 
 
-def is_behind_main(branch: str, repo_dir: Path) -> bool:
-    """Check if the branch is behind origin/main."""
+def is_behind_main(branch: str, repo_dir: Path, cfg: AutoLoopConfig) -> bool:
+    """Check if the branch is behind origin/<default branch>."""
     result = subprocess.run(
-        ["git", "rev-list", "--count", f"{branch}..origin/main"],
+        ["git", "rev-list", "--count", f"{branch}..{default_branch_ref(cfg)}"],
         cwd=repo_dir,
         capture_output=True,
         text=True,
@@ -164,10 +167,10 @@ def is_behind_main(branch: str, repo_dir: Path) -> bool:
     return int(result.stdout.strip() or "0") > 0
 
 
-def rebase_on_main(repo_dir: Path) -> tuple[bool, list[str]]:
-    """Attempt to rebase on main. Returns (clean, conflicting_files)."""
+def rebase_on_main(repo_dir: Path, cfg: AutoLoopConfig) -> tuple[bool, list[str]]:
+    """Attempt to rebase on origin/<default branch>. Returns (clean, conflicting_files)."""
     result = subprocess.run(
-        ["git", "rebase", "origin/main"],
+        ["git", "rebase", default_branch_ref(cfg)],
         cwd=repo_dir,
         capture_output=True,
         text=True,
@@ -332,14 +335,14 @@ def abort_rebase(repo_dir: Path) -> None:
     subprocess.run(["git", "rebase", "--abort"], cwd=repo_dir, capture_output=True)
 
 
-def restore_main(repo_dir: Path) -> None:
-    """Return to main branch."""
-    subprocess.run(["git", "checkout", "main"], cwd=repo_dir, capture_output=True)
+def restore_main(repo_dir: Path, cfg: AutoLoopConfig) -> None:
+    """Return to the default branch."""
+    subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir, capture_output=True)
 
 
 def _handle_rebase(cfg: AutoLoopConfig, repo_dir: Path) -> bool:
     """Rebase on main, resolving conflicts if needed. Returns True on success."""
-    clean, conflicting_files = rebase_on_main(repo_dir)
+    clean, conflicting_files = rebase_on_main(repo_dir, cfg)
 
     if clean:
         print("  Rebased cleanly (no conflicts).")
@@ -437,14 +440,14 @@ def fix_pr(ctx: RepoContext, pr_number: int, cfg: AutoLoopConfig) -> bool:
         return False
 
     try:
-        update_main(repo_dir)
+        update_main(repo_dir, cfg)
         actions: list[str] = []
-        needs_rebase = is_behind_main(pr.branch, repo_dir)
+        needs_rebase = is_behind_main(pr.branch, repo_dir, cfg)
         needs_check_fix = bool(pr.failing_checks)
 
         if not needs_rebase and not needs_check_fix:
             print("  PR is up-to-date and checks pass. Nothing to fix.")
-            restore_main(repo_dir)
+            restore_main(repo_dir, cfg)
             return True
 
         if needs_rebase:
@@ -454,7 +457,7 @@ def fix_pr(ctx: RepoContext, pr_number: int, cfg: AutoLoopConfig) -> bool:
                 if pr.has_conflicts:
                     msg += " Merge conflicts could not be resolved automatically."
                 post_pr_comment(pr_number, cfg.repo, msg)
-                restore_main(repo_dir)
+                restore_main(repo_dir, cfg)
                 return False
             actions.append(
                 "resolved merge conflicts and rebased on main"
@@ -471,7 +474,7 @@ def fix_pr(ctx: RepoContext, pr_number: int, cfg: AutoLoopConfig) -> bool:
                 f"{COMMENT_PREFIX} Failed — could not fix failing checks ({failing})."
                 " Manual intervention required.",
             )
-            restore_main(repo_dir)
+            restore_main(repo_dir, cfg)
             return False
 
         if has_staged_changes(repo_dir):
@@ -487,7 +490,7 @@ def fix_pr(ctx: RepoContext, pr_number: int, cfg: AutoLoopConfig) -> bool:
                 cfg.repo,
                 f"{COMMENT_PREFIX} Failed — force push to `{pr.branch}` was rejected.",
             )
-            restore_main(repo_dir)
+            restore_main(repo_dir, cfg)
             return False
 
         summary = ", ".join(actions) if actions else "verified clean"
@@ -497,7 +500,7 @@ def fix_pr(ctx: RepoContext, pr_number: int, cfg: AutoLoopConfig) -> bool:
             f"{COMMENT_PREFIX} Successfully {summary}. CI should pass now.",
         )
         print(f"  PR #{pr_number} fixed and pushed.")
-        restore_main(repo_dir)
+        restore_main(repo_dir, cfg)
         return True
     except Exception as exc:
         post_pr_comment(
@@ -505,5 +508,5 @@ def fix_pr(ctx: RepoContext, pr_number: int, cfg: AutoLoopConfig) -> bool:
             cfg.repo,
             f"{COMMENT_PREFIX} Failed — unexpected error: {exc}",
         )
-        restore_main(repo_dir)
+        restore_main(repo_dir, cfg)
         return False
