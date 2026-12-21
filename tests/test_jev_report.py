@@ -2616,6 +2616,73 @@ class TestCloseSupersededReportPrs:
         assert _close_calls(calls) == []
 
 
+class TestDefaultBranch:
+    def _publish(self, tmp_path, head, cfg=None):
+        ctx = _make_ctx(tmp_path, tmp_path)
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if cmd[:2] == ["git", "symbolic-ref"]:
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="not a symref")
+            if cmd[:2] == ["git", "show"]:
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="no JEV.md")
+            stdout = ""
+            if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
+                stdout = f"{head}\n"
+            elif cmd[:3] == ["gh", "pr", "create"]:
+                stdout = NEW_PR_URL
+            elif cmd[:3] == ["gh", "pr", "list"]:
+                stdout = "[]"
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+        with patch("autoloop.jev_report.subprocess.run", fake_run):
+            jev_report.main(ctx=ctx, publish=True, pr=True, cfg=cfg)
+        return calls
+
+    def _assert_uses_branch(self, calls, branch, other):
+        assert ["git", "show", f"{branch}:JEV.md"] in calls
+        assert ["git", "checkout", branch] in calls
+        for cmd in calls:
+            assert other not in cmd
+            assert not any(arg.startswith((f"{other}:", f"origin/{other}")) for arg in cmd)
+
+    def test_configured_default_branch_replaces_main(self, tmp_path, capsys):
+        calls = self._publish(tmp_path, "trunk", AutoLoopConfig(default_branch="trunk"))
+
+        assert "PR created:" in capsys.readouterr().out
+        self._assert_uses_branch(calls, "trunk", "main")
+
+    def test_no_default_branch_uses_main(self, tmp_path, capsys):
+        calls = self._publish(tmp_path, "main")
+
+        assert "PR created:" in capsys.readouterr().out
+        self._assert_uses_branch(calls, "main", "trunk")
+
+    def test_publish_rejects_main_when_default_branch_is_trunk(self, tmp_path, capsys):
+        calls = self._publish(tmp_path, "main", AutoLoopConfig(default_branch="trunk"))
+
+        assert "must be run from the trunk branch" in capsys.readouterr().out
+        assert not [c for c in calls if c[:2] in (["git", "show"], ["git", "checkout"])]
+        assert not (tmp_path / "JEV.md").exists()
+
+    def test_unchanged_message_names_default_branch(self, tmp_path, capsys):
+        ctx = _make_ctx(tmp_path, tmp_path)
+        cfg = AutoLoopConfig(default_branch="trunk")
+        preview = tmp_path / "preview.md"
+        jev_report.main(ctx=ctx, output=preview)
+        published = preview.read_text()
+
+        def fake_run(cmd, **kw):
+            stdout = published if cmd[:2] == ["git", "show"] else "trunk\n"
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+
+        with patch("autoloop.jev_report.subprocess.run", fake_run):
+            jev_report.main(ctx=ctx, publish=True, pr=True, cfg=cfg)
+
+        assert "JEV.md unchanged from trunk, skipping publish" in capsys.readouterr().out
+
+
 class TestPrNumberFromUrl:
     def test_parses_number(self):
         assert jev_report._pr_number_from_url("https://github.com/owner/repo/pull/42") == 42

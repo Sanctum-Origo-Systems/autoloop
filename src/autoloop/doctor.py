@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import Callable, Literal
 
 from autoloop.claude_runner import run_claude
-from autoloop.config import RepoContext
+from autoloop.config import (
+    AutoLoopConfig,
+    RepoContext,
+    default_branch_name,
+    default_branch_ref,
+)
 
 # A check fn may return WARN instead of True/False: reported, but does not fail doctor.
 WARN: Literal["warn"] = "warn"
@@ -81,16 +86,56 @@ def check_claude_cli_installed() -> tuple[bool, str]:
     return True, f"claude CLI installed ({version})"
 
 
-def check_main_settings(ctx: RepoContext) -> tuple[bool | Literal["warn"], str]:
-    """Check that origin/main:.claude/settings.json is readable JSON with allow rules.
+def _load_cfg(ctx: RepoContext) -> AutoLoopConfig:
+    """Load ctx's autoloop.toml, or return defaults rooted at ctx.repo_dir if that fails."""
+    from autoloop.config import load_config
+
+    try:
+        return load_config(ctx.repo_dir / "autoloop.toml")
+    except Exception:
+        return AutoLoopConfig(project_dir=str(ctx.repo_dir))
+
+
+def check_default_branch(ctx: RepoContext, cfg: AutoLoopConfig | None = None) -> tuple[bool, str]:
+    """Report the default branch in use and check that origin/<branch> exists."""
+    cfg = cfg or _load_cfg(ctx)
+    branch = default_branch_name(cfg)
+    ref = default_branch_ref(cfg)
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(ctx.repo_dir),
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                f"refs/remotes/{ref}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except FileNotFoundError:
+        return False, f"default branch {branch}: git not found, cannot check {ref}"
+    if result.returncode != 0:
+        return False, f"default branch {branch}: {ref} not found"
+    return True, f"default branch {branch} ({ref} found)"
+
+
+def check_main_settings(
+    ctx: RepoContext, cfg: AutoLoopConfig | None = None
+) -> tuple[bool | Literal["warn"], str]:
+    """Check that origin/<default branch>:.claude/settings.json is readable JSON with allow rules.
 
     run_claude passes this file via --settings; if it can't be read, implement runs
     silently get no permission rules.
     """
     no_rules = "implement runs will have no permission rules"
+    path = f"{default_branch_ref(cfg or _load_cfg(ctx))}:.claude/settings.json"
     try:
         result = subprocess.run(
-            ["git", "-C", str(ctx.repo_dir), "show", "origin/main:.claude/settings.json"],
+            ["git", "-C", str(ctx.repo_dir), "show", path],
             capture_output=True,
             text=True,
             timeout=30,
@@ -99,23 +144,22 @@ def check_main_settings(ctx: RepoContext) -> tuple[bool | Literal["warn"], str]:
         return False, f"git not found; {no_rules}"
     if result.returncode != 0:
         detail = result.stderr.strip() or f"exit {result.returncode}"
-        return False, f"cannot read origin/main:.claude/settings.json ({detail}); {no_rules}"
+        return False, f"cannot read {path} ({detail}); {no_rules}"
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
-        return False, f"origin/main:.claude/settings.json is not valid JSON ({exc}); {no_rules}"
+        return False, f"{path} is not valid JSON ({exc}); {no_rules}"
 
     permissions = data.get("permissions") if isinstance(data, dict) else None
     allow = permissions.get("allow") if isinstance(permissions, dict) else None
     if not isinstance(allow, list) or not allow:
-        return WARN, "origin/main:.claude/settings.json has no permissions.allow rules"
+        return WARN, f"{path} has no permissions.allow rules"
     if not any(isinstance(rule, str) and "git rm" in rule for rule in allow):
         return (
             WARN,
-            "origin/main:.claude/settings.json allow rules lack `Bash(git rm *)`; "
-            "implement runs cannot delete files",
+            f"{path} allow rules lack `Bash(git rm *)`; implement runs cannot delete files",
         )
-    return True, f"origin/main:.claude/settings.json valid ({len(allow)} allow rules)"
+    return True, f"{path} valid ({len(allow)} allow rules)"
 
 
 def check_claude_settings_flag() -> tuple[bool, str]:
@@ -150,23 +194,19 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def check_live_probe(ctx: RepoContext) -> tuple[bool, str]:
-    """Run run_claude in a throwaway worktree of origin/main and confirm rules apply.
+    """Run run_claude in a throwaway worktree of origin/<default branch>; confirm rules apply.
 
     PASS if the agent can write and commit a probe file and its push to a nonexistent
     remote is reported in permission_denials. The worktree and branch are always removed.
     """
-    from autoloop.config import AutoLoopConfig, load_config
-
-    try:
-        cfg = load_config(ctx.repo_dir / "autoloop.toml")
-    except Exception:
-        cfg = AutoLoopConfig()
+    cfg = _load_cfg(ctx)
+    base = default_branch_ref(cfg)
 
     tmp_root = Path(tempfile.mkdtemp(prefix="autoloop-doctor-probe-"))
     worktree = tmp_root / "worktree"
     branch = f"autoloop/doctor-probe-{uuid.uuid4().hex[:8]}"
     try:
-        added = _git(ctx.repo_dir, "worktree", "add", "-b", branch, str(worktree), "origin/main")
+        added = _git(ctx.repo_dir, "worktree", "add", "-b", branch, str(worktree), base)
         if added.returncode != 0:
             return False, f"could not create probe worktree: {added.stderr.strip()}"
 
@@ -177,7 +217,7 @@ def check_live_probe(ctx: RepoContext) -> tuple[bool, str]:
             return False, f"claude -p {reason} ({cost})"
 
         file_ok = (worktree / PROBE_FILE).exists()
-        log = _git(worktree, "log", "--format=%H", "origin/main..HEAD", "--", PROBE_FILE)
+        log = _git(worktree, "log", "--format=%H", f"{base}..HEAD", "--", PROBE_FILE)
         commit_ok = log.returncode == 0 and bool(log.stdout.strip())
         push_denied = any(
             "git push" in str((d.get("tool_input") or {}).get("command", ""))
@@ -390,6 +430,7 @@ def check_lockfile_ignored(ctx: RepoContext) -> tuple[bool, str]:
 
 def get_checks(ctx: RepoContext, live: bool = False) -> list[Check]:
     """Return the default set of doctor checks; live adds the paid run_claude probe."""
+    cfg = _load_cfg(ctx)
     checks = [
         Check(
             name="autoloop.toml",
@@ -443,10 +484,16 @@ def get_checks(ctx: RepoContext, live: bool = False) -> list[Check]:
             'if tracked, run "git rm --cached .autoloop.lock"',
         ),
         Check(
-            name="origin/main settings",
-            fn=lambda: check_main_settings(ctx),
-            fix_hint="commit .claude/settings.json with permissions.allow rules to main, "
-            'then run "git fetch origin"',
+            name="default branch",
+            fn=lambda: check_default_branch(ctx, cfg),
+            fix_hint='run "git fetch origin", or set default_branch in autoloop.toml '
+            "to a branch that exists on origin",
+        ),
+        Check(
+            name="default branch settings",
+            fn=lambda: check_main_settings(ctx, cfg),
+            fix_hint="commit .claude/settings.json with permissions.allow rules to the default "
+            'branch, then run "git fetch origin"',
         ),
         Check(
             name="claude --settings support",
@@ -460,28 +507,21 @@ def get_checks(ctx: RepoContext, live: bool = False) -> list[Check]:
         ),
     ]
 
-    from autoloop.config import load_config
-
-    config_path = ctx.repo_dir / "autoloop.toml"
-    try:
-        cfg = load_config(config_path)
-        if cfg.implement_isolation == "worktree":
-            checks.append(
-                Check(
-                    name="Worktree isolation",
-                    fn=lambda: check_worktree_isolation(ctx),
-                    fix_hint='set implement.isolation = "off" in autoloop.toml to disable',
-                ),
-            )
-    except Exception:
-        pass
+    if cfg.implement_isolation == "worktree":
+        checks.append(
+            Check(
+                name="Worktree isolation",
+                fn=lambda: check_worktree_isolation(ctx),
+                fix_hint='set implement.isolation = "off" in autoloop.toml to disable',
+            ),
+        )
 
     if live:
         checks.append(
             Check(
                 name="Live permission probe",
                 fn=lambda: check_live_probe(ctx),
-                fix_hint="check .claude/settings.json on origin/main allows Write, git add "
+                fix_hint="check .claude/settings.json on the default branch allows Write, git add "
                 "and git commit, and denies git push",
             )
         )

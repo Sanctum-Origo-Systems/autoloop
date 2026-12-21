@@ -217,10 +217,13 @@ Checks that everything is set up correctly before your first run:
 ✓ verify_cmd passes ("pytest" → exit 0)
 ✓ test_pattern = "tests/*.py"
 ✓ .autoloop.lock is ignored and untracked
+✓ default branch main (origin/main found)
 ✓ origin/main:.claude/settings.json valid (12 allow rules)
 ✓ claude CLI supports --settings
 ✓ CLAUDE.md found
 ```
+
+Doctor reports the default branch in use (`default_branch` from `autoloop.toml`, else `origin/HEAD`, else `main`) and fails if `origin/<branch>` does not exist. The examples here assume `main`.
 
 Implement runs pass `origin/main:.claude/settings.json` to `claude -p` via `--settings`. Doctor fails if that file can't be read or the installed CLI lacks `--settings`, because implement runs would then have no permission rules. It warns if `permissions.allow` is empty, warns if `test_pattern` is empty (the test-file and mutation gates are then off), and warns if the repo has no `CLAUDE.md` (triage and implement prompts then say so in place of the project conventions).
 
