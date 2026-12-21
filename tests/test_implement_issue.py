@@ -40,6 +40,7 @@ from autoloop.implement_issue import (
     ensure_worktree,
     extract_linked_issue_number,
     find_protected_changes,
+    format_findings,
     format_issue_section,
     format_missing_issue_section,
     format_pr_description_section,
@@ -61,6 +62,7 @@ from autoloop.implement_issue import (
     parse_and_strip_metric_targets,
     parse_dependency_numbers,
     parse_review_findings,
+    parse_review_pr_findings,
     parse_review_response,
     post_in_progress_comment,
     post_timeout_failure,
@@ -5181,7 +5183,8 @@ def test_auto_fix_loop_uses_subprocess_calls(monkeypatch):
     assert len(review_calls) == 2
     assert len(fix_calls) == 1
     for c in review_calls:
-        assert c == ["autoloop", "review-pr", "99"]
+        assert c == ["autoloop", "review-pr", "99", "--json"]
+    # No findings in the review output, so fix-pr gets no findings file.
     for c in fix_calls:
         assert c == ["autoloop", "fix-pr", "99"]
 
@@ -5357,6 +5360,229 @@ def test_auto_fix_exhaustion_no_review_comment(monkeypatch):
     body_idx = comment_calls[0].index("--body") + 1
     body = comment_calls[0][body_idx]
     assert "No review findings available" in body
+
+
+# --- review-pr findings → fix-pr wiring ---
+
+_FOX = "The quick brown fox is not handled"
+
+
+def _review_json(findings=None, success=False, include_findings=True):
+    payload = {"success": success, "approved": success}
+    if include_findings:
+        payload["findings"] = findings if findings is not None else []
+    return "Reviewing PR #99...\n" + json.dumps(payload) + "\n"
+
+
+def _auto_fix_fake_run(review_stdouts, fix_commits=True, fix_hook=None):
+    """Build a fake subprocess.run for run_auto_fix_loop.
+
+    review_stdouts: list of (returncode, stdout) returned by successive review-pr calls.
+    fix_commits: whether each fix-pr call advances the PR head SHA.
+    fix_hook: called with (cmd, kwargs) on each fix-pr call; may raise.
+    """
+    state = {"calls": [], "fix_files": [], "head": 0, "reviews": 0}
+
+    def fake_run(cmd, **kwargs):
+        state["calls"].append(cmd)
+        if cmd[:2] == ["autoloop", "review-pr"]:
+            rc, out = review_stdouts[min(state["reviews"], len(review_stdouts) - 1)]
+            state["reviews"] += 1
+            return type("R", (), {"returncode": rc, "stdout": out, "stderr": ""})()
+        if cmd[:2] == ["autoloop", "fix-pr"]:
+            if "--findings-file" in cmd:
+                path = Path(cmd[cmd.index("--findings-file") + 1])
+                state["fix_files"].append((path, path.read_text()))
+            if fix_commits:
+                state["head"] += 1
+            if fix_hook is not None:
+                return fix_hook(cmd, kwargs)
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        if cmd[:3] == ["gh", "pr", "view"] and "headRefOid" in cmd:
+            out = json.dumps({"headRefOid": f"sha{state['head']}"})
+            return type("R", (), {"returncode": 0, "stdout": out, "stderr": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    return fake_run, state
+
+
+def _comment_bodies(calls):
+    return [c[c.index("--body") + 1] for c in calls if c[:3] == ["gh", "pr", "comment"]]
+
+
+def test_parse_review_pr_findings_reads_last_json_line():
+    out = _review_json([_FOX, "second"])
+    assert parse_review_pr_findings(out) == [_FOX, "second"]
+
+
+def test_parse_review_pr_findings_missing_key_returns_empty():
+    assert parse_review_pr_findings(_review_json(include_findings=False)) == []
+
+
+def test_parse_review_pr_findings_non_json_returns_empty():
+    assert parse_review_pr_findings("Review failed\nno json here") == []
+    assert parse_review_pr_findings("") == []
+
+
+def test_format_findings_bullets_each_finding():
+    assert format_findings([_FOX, "  ", "other"]) == f"- {_FOX}\n- other"
+    assert format_findings([]) == ""
+
+
+def test_get_pr_head_sha(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        return type("R", (), {"returncode": 0, "stdout": '{"headRefOid": "abc123"}'})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    assert implement_issue._get_pr_head_sha(99, "acme-corp/widget") == "abc123"
+
+
+def test_get_pr_head_sha_failure_returns_none(monkeypatch):
+    def fake_run(cmd, **kwargs):
+        return type("R", (), {"returncode": 1, "stdout": ""})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    assert implement_issue._get_pr_head_sha(99, "acme-corp/widget") is None
+
+
+def test_auto_fix_loop_passes_review_findings_to_fix_pr(monkeypatch):
+    """End to end: the review-pr --json finding text reaches the fix-pr invocation."""
+    test_cfg = _test_cfg(max_pr_review_rounds=3)
+    fake_run, state = _auto_fix_fake_run([(1, _review_json([_FOX])), (0, _review_json([], True))])
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
+
+    review_calls = [c for c in state["calls"] if c[:2] == ["autoloop", "review-pr"]]
+    fix_calls = [c for c in state["calls"] if c[:2] == ["autoloop", "fix-pr"]]
+    assert all("--json" in c for c in review_calls)
+    assert len(fix_calls) == 1
+    assert "--findings-file" in fix_calls[0]
+    assert len(state["fix_files"]) == 1
+    assert _FOX in state["fix_files"][0][1]
+    assert _comment_bodies(state["calls"]) == []
+
+
+def test_auto_fix_loop_review_output_without_findings_key(monkeypatch):
+    """review-pr --json output with no findings key does not crash the loop."""
+    test_cfg = _test_cfg(max_pr_review_rounds=2)
+    fake_run, state = _auto_fix_fake_run([(1, _review_json(include_findings=False))])
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
+
+    fix_calls = [c for c in state["calls"] if c[:2] == ["autoloop", "fix-pr"]]
+    assert fix_calls == [["autoloop", "fix-pr", "99"]]
+    assert len(_comment_bodies(state["calls"])) == 1
+
+
+def test_auto_fix_loop_stops_when_fix_makes_no_commit(monkeypatch):
+    """A fix round that leaves the head SHA unchanged ends the loop with an explanation."""
+    test_cfg = _test_cfg(max_pr_review_rounds=3)
+    fake_run, state = _auto_fix_fake_run([(1, _review_json([_FOX]))], fix_commits=False)
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
+
+    review_calls = [c for c in state["calls"] if c[:2] == ["autoloop", "review-pr"]]
+    fix_calls = [c for c in state["calls"] if c[:2] == ["autoloop", "fix-pr"]]
+    assert len(review_calls) == 1
+    assert len(fix_calls) == 1
+    bodies = _comment_bodies(state["calls"])
+    assert len(bodies) == 1
+    assert "fix made no change" in bodies[0]
+    assert _FOX in bodies[0]
+    assert "exhausted" not in bodies[0]
+    label_calls = [c for c in state["calls"] if "needs-human" in c and "--add-label" in c]
+    assert len(label_calls) == 2
+
+
+def test_auto_fix_loop_exhaustion_quotes_last_findings(monkeypatch):
+    """Every fix commits but review keeps failing: exhausted comment quotes last findings."""
+    test_cfg = _test_cfg(max_pr_review_rounds=3)
+    fake_run, state = _auto_fix_fake_run(
+        [
+            (1, _review_json(["first round finding"])),
+            (1, _review_json(["second round finding"])),
+            (1, _review_json([_FOX])),
+        ]
+    )
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
+
+    review_calls = [c for c in state["calls"] if c[:2] == ["autoloop", "review-pr"]]
+    fix_calls = [c for c in state["calls"] if c[:2] == ["autoloop", "fix-pr"]]
+    assert len(review_calls) == 3
+    assert len(fix_calls) == 2
+    assert [text for _, text in state["fix_files"]] == [
+        "- first round finding",
+        "- second round finding",
+    ]
+    bodies = _comment_bodies(state["calls"])
+    assert len(bodies) == 1
+    assert "**AutoLoop auto-fix exhausted (3 rounds):**" in bodies[0]
+    assert _FOX in bodies[0]
+    assert "first round finding" not in bodies[0]
+    assert "No review findings available." not in bodies[0]
+
+
+def test_auto_fix_loop_approved_first_round_never_fixes(monkeypatch):
+    """A passing review in round 1 skips fix-pr and posts no exhaustion comment."""
+    test_cfg = _test_cfg(max_pr_review_rounds=3)
+    fake_run, state = _auto_fix_fake_run([(0, _review_json([], success=True))])
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
+
+    assert [c for c in state["calls"] if c[:2] == ["autoloop", "fix-pr"]] == []
+    assert _comment_bodies(state["calls"]) == []
+
+
+def test_auto_fix_loop_removes_findings_file(monkeypatch):
+    """The findings temp file is deleted after each fix-pr call."""
+    test_cfg = _test_cfg(max_pr_review_rounds=3)
+    fake_run, state = _auto_fix_fake_run([(1, _review_json([_FOX]))])
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
+
+    assert len(state["fix_files"]) == 2
+    for path, _ in state["fix_files"]:
+        assert not path.exists()
+
+
+def test_auto_fix_loop_removes_findings_file_when_fix_pr_fails(monkeypatch):
+    """The findings temp file is deleted when fix-pr exits non-zero."""
+    test_cfg = _test_cfg(max_pr_review_rounds=2)
+
+    def failing_fix(cmd, kwargs):
+        return type("R", (), {"returncode": 1, "stdout": "", "stderr": "boom"})()
+
+    fake_run, state = _auto_fix_fake_run([(1, _review_json([_FOX]))], fix_hook=failing_fix)
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
+
+    assert len(state["fix_files"]) == 1
+    assert not state["fix_files"][0][0].exists()
+
+
+def test_auto_fix_loop_removes_findings_file_when_fix_pr_raises(monkeypatch):
+    """The findings temp file is deleted even when launching fix-pr raises."""
+    test_cfg = _test_cfg(max_pr_review_rounds=2)
+
+    def raising_fix(cmd, kwargs):
+        raise FileNotFoundError("autoloop")
+
+    fake_run, state = _auto_fix_fake_run([(1, _review_json([_FOX]))], fix_hook=raising_fix)
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    with pytest.raises(FileNotFoundError):
+        run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
+
+    assert len(state["fix_files"]) == 1
+    assert not state["fix_files"][0][0].exists()
 
 
 def test_auto_fix_skipped_when_review_passes(monkeypatch, tmp_path):
