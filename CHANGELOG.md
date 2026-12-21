@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.24.0
+
+Fixes and features from running AutoLoop on a second repo. AutoLoop no longer assumes the default branch is `main`: a new `default_branch` setting, auto-detected from `origin/HEAD` when unset, is used for worktrees, branches, diffs, PR bases, fix-pr, prune, doctor, eval and the Jev report, and a regression test fails on any new hard-coded `main` in a git or gh command. The auto-fix loop now gives fix-pr the review's findings, so a PR whose checks are green but whose review failed gets a real fix round, and the loop stops early when a round adds no commit. A batch implement run tries each issue at most once, so a failing issue can no longer be picked again until the run times out. Implement agents can delete files with `git rm`. Triage and implement work in a repo without a `CLAUDE.md`, triage sees every tracked file, and the in-build review honours `review_model` and `diff_truncation`.
+
+### Default Branch
+- feat: `default_branch` config field and resolution helpers (#603) ($0.87)
+- feat: settings lookup and mutation diffs use the resolved default branch (#604) ($1.12)
+- feat: the implement pipeline uses it for worktrees, branches, diffs and the PR base (#605) ($2.59)
+- feat: fix-pr and prune use it (#606) ($1.50)
+- feat: doctor, eval and jev-report use it, and doctor reports which branch it resolved (#607) ($2.87)
+- test: scan `src/autoloop` for hard-coded `main` in git and gh commands (#608) ($0.70)
+
+### Review and Auto-fix
+- feat: `parse_review_response()` accepts fenced, code-then-JSON and prose-then-JSON replies; review-pr failure comments carry a fixed marker; `review-pr --json` prints the findings (#609) ($1.61)
+- feat: `fix-pr --findings-file` passes review findings to Claude, even when checks are green (#610) ($1.34)
+- feat: the auto-fix loop passes each round's findings to fix-pr and stops when a round adds no commit (#611) ($1.06)
+- fix: the in-build review uses `review_model` and `diff_truncation` (#598) ($0.77)
+
+### Implement
+- fix: a batch run tries each ready issue once, counts failures toward `--max-issues`, and skips issues labelled `needs-human` or `needs-design` (#597) (written by hand)
+- fix: agents can delete files with `git rm`; `init` allows `Bash(git rm *)` and `doctor` warns when it is missing (#602) ($1.06)
+- fix: triage and implement run when the repo has no `CLAUDE.md` (#599) ($1.54)
+
+### Triage
+- fix: the project tree lists tracked files from `git ls-files` instead of only `.py` files under `src/` and `tests/`; new `tree_paths` setting narrows it (#601) ($1.10)
+
+### Docs
+- docs: README install examples and the `templates/autoloop-cleanup.yml` pin point at v0.24.0. The upgrade note covers the `git rm` permission and the behaviour changes.
+
+Total: 14 PRs, $18.13 (13 built by AutoLoop; #597 written by hand)
+
 ## v0.23.1
 
 Two fixes. A test command that times out no longer leaves its test process running: the mutation runner and the `verify_cmd` runs in implement and fix-pr now start the command in its own process group and kill the whole group on timeout or interrupt. Before, only the shell was killed, so a mutant that made a loop endless could leave pytest running with no limit on time or memory. `review-pr` now gives the reviewer the linked issue, labelled as the issue, with the PR description in its own section. If the issue can't be loaded, the prompt and the PR comment say the acceptance criteria were not checked. A passing review's comment includes the reviewer's summary.
