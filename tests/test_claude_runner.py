@@ -6,6 +6,7 @@ from pathlib import Path
 
 import autoloop.claude_runner as claude_runner
 from autoloop.claude_runner import ClaudeResult, run_claude
+from autoloop.config import AutoLoopConfig
 
 _FULL_RESPONSE = {
     "result": "the response text",
@@ -319,3 +320,133 @@ def test_prompt_is_last_argv_with_settings(tmp_path, monkeypatch):
 
     claude_call = next(c for c in call_log if c["cmd"][0] == "claude")
     assert claude_call["cmd"][-1] == "the prompt"
+
+
+# --- Default branch resolution (#604) ---
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, check=True)
+
+
+def _make_trunk_clone(tmp_path: Path, monkeypatch, *, set_origin_head: bool) -> Path:
+    """Bare origin on trunk holding .claude/settings.json, plus a work clone."""
+    for var in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        monkeypatch.setenv(var, "Test Bot")
+    for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        monkeypatch.setenv(var, "bot@example.com")
+    origin = tmp_path / "origin.git"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "trunk", str(origin)], capture_output=True, check=True
+    )
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _git(seed, "init", "-b", "trunk")
+    (seed / ".claude").mkdir()
+    (seed / ".claude" / "settings.json").write_text(_SETTINGS_JSON)
+    _git(seed, "add", ".claude/settings.json")
+    _git(seed, "commit", "-m", "init")
+    _git(seed, "push", str(origin), "trunk")
+    work = tmp_path / "work"
+    subprocess.run(["git", "clone", str(origin), str(work)], capture_output=True, check=True)
+    if set_origin_head:
+        _git(work, "remote", "set-head", "origin", "--auto")
+    else:
+        _git(work, "remote", "set-head", "origin", "--delete")
+    return work
+
+
+def test_fetch_settings_from_configured_trunk(tmp_path, monkeypatch):
+    work = _make_trunk_clone(tmp_path, monkeypatch, set_origin_head=False)
+    monkeypatch.chdir(work)
+
+    content = claude_runner._fetch_main_settings(Path("."), AutoLoopConfig(default_branch="trunk"))
+
+    assert content is not None
+    assert json.loads(content) == json.loads(_SETTINGS_JSON)
+
+
+def test_fetch_settings_from_detected_origin_head(tmp_path, monkeypatch):
+    work = _make_trunk_clone(tmp_path, monkeypatch, set_origin_head=True)
+    monkeypatch.chdir(work)
+
+    content = claude_runner._fetch_main_settings(Path("."))
+
+    assert content is not None
+    assert json.loads(content) == json.loads(_SETTINGS_JSON)
+
+
+def test_fetch_settings_unset_without_origin_head_misses_trunk(tmp_path, monkeypatch):
+    """Without config or origin/HEAD the lookup falls back to origin/main, absent here."""
+    work = _make_trunk_clone(tmp_path, monkeypatch, set_origin_head=False)
+
+    assert claude_runner._fetch_main_settings(work) is None
+
+
+def _fake_git_show(origin_head: str | None):
+    """Fake subprocess.run answering origin/HEAD lookups and recording git show refs."""
+    shown = []
+
+    def fake_run(cmd, **kwargs):
+        if "symbolic-ref" in cmd:
+            if origin_head is None:
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=f"origin/{origin_head}\n", stderr="")
+        shown.append(cmd[-1])
+        return subprocess.CompletedProcess(cmd, 0, stdout=_SETTINGS_JSON, stderr="")
+
+    return fake_run, shown
+
+
+def test_fetch_settings_requests_configured_trunk_ref(tmp_path, monkeypatch):
+    fake_run, shown = _fake_git_show(origin_head=None)
+    monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
+
+    claude_runner._fetch_main_settings(tmp_path, AutoLoopConfig(default_branch="trunk"))
+
+    assert shown == ["origin/trunk:.claude/settings.json"]
+
+
+def test_fetch_settings_requests_detected_trunk_ref(tmp_path, monkeypatch):
+    fake_run, shown = _fake_git_show(origin_head="trunk")
+    monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
+
+    claude_runner._fetch_main_settings(tmp_path)
+
+    assert shown == ["origin/trunk:.claude/settings.json"]
+
+
+def test_fetch_settings_falls_back_to_origin_main_ref(tmp_path, monkeypatch):
+    fake_run, shown = _fake_git_show(origin_head=None)
+    monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
+
+    claude_runner._fetch_main_settings(tmp_path)
+
+    assert shown == ["origin/main:.claude/settings.json"]
+
+
+def test_run_claude_passes_trunk_settings(tmp_path, monkeypatch):
+    """Regression (#604): trunk repos keep their allow/deny rules via --settings."""
+    work = _make_trunk_clone(tmp_path, monkeypatch, set_origin_head=False)
+    real_run = subprocess.run
+    captured = {}
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "git":
+            return real_run(cmd, **kwargs)
+        captured["cmd"] = list(cmd)
+        captured["content"] = Path(cmd[cmd.index("--settings") + 1]).read_text()
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_FULL_RESPONSE), stderr="")
+
+    monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
+
+    run_claude("p", "opus", 10, repo_dir=work, cfg=AutoLoopConfig(default_branch="trunk"))
+
+    assert "--settings" in captured["cmd"]
+    assert json.loads(captured["content"]) == json.loads(_SETTINGS_JSON)
+
+
+def test_no_hardcoded_origin_main_in_source():
+    source = Path(claude_runner.__file__).read_text()
+    assert "origin/main" not in source
+    assert '"main"' not in source
