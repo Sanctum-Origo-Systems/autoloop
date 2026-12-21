@@ -77,7 +77,10 @@ def build_parser():
     impl_parser = subparsers.add_parser("implement", help="Implement top ready issue")
     impl_parser.add_argument("--issue", type=int, metavar="NUMBER", help="Specific issue number")
     impl_parser.add_argument(
-        "--max-issues", type=int, default=1, help="Max issues to implement (default: 1)"
+        "--max-issues",
+        type=int,
+        default=1,
+        help="Max issues to attempt, each once per run (default: 1)",
     )
     impl_parser.add_argument(
         "--require-design", action="store_true", help="Require design review first"

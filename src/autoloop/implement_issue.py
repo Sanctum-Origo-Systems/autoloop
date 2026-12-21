@@ -577,8 +577,15 @@ def select_top_issue(issues: list[dict]) -> dict | None:
     return best_sub or best_standalone
 
 
-def get_top_ready_issue() -> dict | None:
-    """Pick the top ready issue, grouping sub-issues by parent."""
+# Labels that park a ready issue until a human acts; batch runs skip these issues.
+PARKED_LABELS = frozenset({"needs-human", "needs-design"})
+
+
+def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dict | None:
+    """Pick the top ready issue, grouping sub-issues by parent.
+
+    Skips issues labelled needs-human or needs-design, and issue numbers in *exclude*.
+    """
     result = subprocess.run(
         [
             "gh",
@@ -593,14 +600,21 @@ def get_top_ready_issue() -> dict | None:
             "--json",
             "number,title,body,labels",
             "--limit",
-            "10",
+            # Room for parked and already-tried issues, which are filtered out below.
+            "100",
         ],
         capture_output=True,
         text=True,
     )
     if result.returncode != 0:
         return None
-    return select_top_issue(json.loads(result.stdout))
+    candidates = [
+        issue
+        for issue in json.loads(result.stdout)
+        if issue["number"] not in exclude
+        and not PARKED_LABELS & {lbl["name"] for lbl in issue.get("labels", [])}
+    ]
+    return select_top_issue(candidates)
 
 
 def get_issue_by_number(number: int) -> dict | None:
@@ -2453,12 +2467,16 @@ def main(
             )
             return
 
+        # Each issue gets one attempt per run: a failed issue keeps its ready label, so
+        # without this it would be picked again on every pass (#597).
+        tried: set[int] = set()
         implemented = 0
-        while implemented < max_issues:
-            top_issue = get_top_ready_issue()
+        while len(tried) < max_issues:
+            top_issue = get_top_ready_issue(exclude=tried)
             if not top_issue:
                 print("No more ready issues.")
                 break
+            tried.add(top_issue["number"])
 
             try:
                 success = implement_single_issue(
@@ -2476,7 +2494,7 @@ def main(
 
         _refresh_review_queue_safely()
 
-        print(f"\nImplemented {implemented} issue(s) this run.")
+        print(f"\nImplemented {implemented} issue(s), {len(tried) - implemented} failed this run.")
     finally:
         release_lock(ctx.repo_dir)
 

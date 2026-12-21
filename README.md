@@ -303,10 +303,12 @@ Triage evaluates each untriaged issue and applies a label:
 ```bash
 autoloop implement              # implements the top ready issue
 autoloop implement --issue 42   # implements a specific issue
-autoloop implement --max-issues 5  # implements up to 5 issues in sequence
+autoloop implement --max-issues 5  # attempts up to 5 issues in sequence, each once
 autoloop implement --auto-fix   # auto-fix PR review findings (up to max_pr_review_rounds)
 autoloop implement --auto-fix --max-pr-review-rounds 5  # override max rounds
 ```
+
+Batch runs skip ready issues that also carry `needs-human` or `needs-design`; remove that label to put an issue back in the queue. `--issue N` ignores labels.
 
 Each auto-fix round runs `autoloop review-pr --json` and passes its findings to `autoloop fix-pr --findings-file`. If a fix round adds no commit to the PR, the loop stops early, labels `needs-human`, and comments with the last findings.
 
