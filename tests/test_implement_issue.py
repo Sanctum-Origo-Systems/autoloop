@@ -610,6 +610,33 @@ def test_build_pr_body_uses_cfg_lint_command(monkeypatch):
     assert "ruff" not in body
 
 
+def test_build_pr_body_lists_permission_denials(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    body = build_pr_body({"number": 42, "title": "Add flag"}, permission_denials=["Bash: rm a.py"])
+    assert "## Permission Denials" in body
+    assert "- `Bash: rm a.py`" in body
+
+
+def test_build_pr_body_omits_denials_section_when_none(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    body = build_pr_body({"number": 42, "title": "Add flag"})
+    assert "Permission Denials" not in body
+
+
+def test_format_permission_denials():
+    denials = [
+        {"tool_name": "Bash", "tool_input": {"command": "rm src/pkg/old_fox.py"}},
+        {"tool_name": "Write", "tool_input": {"file_path": "/etc/hosts"}},
+        {"tool_name": "WebFetch", "tool_input": {"url": "https://example.com"}},
+        "not a dict",
+    ]
+    assert implement_issue.format_permission_denials(denials) == [
+        "Bash: rm src/pkg/old_fox.py",
+        "Write: /etc/hosts",
+        "WebFetch",
+    ]
+
+
 def test_build_pr_body_omits_lint_line_when_lint_command_empty(monkeypatch):
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(lint_command=""))
 
@@ -1814,6 +1841,55 @@ def test_implement_single_issue_returns_true_on_success(monkeypatch, tmp_path):
     assert not (tmp_path / "autoloop").exists()
     entry = json.loads(log_path.read_text().strip())
     assert entry["success"] is True
+
+
+def test_implement_single_issue_reports_permission_denials_in_pr_body(
+    monkeypatch, tmp_path, capsys
+):
+    """Regression for #602: a denied delete must show up, not vanish silently."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    monkeypatch.chdir(tmp_path)
+    pr_bodies = []
+
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[:3] == ["gh", "pr", "create"]:
+            pr_bodies.append(cmd[cmd.index("--body") + 1])
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+        if isinstance(cmd, list) and cmd[:3] == ["git", "rev-list", "--count"]:
+            return type("R", (), {"returncode": 0, "stdout": "1\n", "stderr": ""})()
+        if isinstance(cmd, str):
+            return type("R", (), {"returncode": 0, "stdout": "passed", "stderr": ""})()
+        if isinstance(cmd, list) and cmd[:3] == ["git", "diff", "--name-only"]:
+            return type("R", (), {"returncode": 0, "stdout": "tests/test_x.py\n", "stderr": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    impl_result = _claude_result()
+    impl_result.permission_denials = [
+        {
+            "tool_name": "Bash",
+            "tool_use_id": "toolu_1",
+            "tool_input": {"command": "rm src/pkg/old_fox.py"},
+        }
+    ]
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    monkeypatch.setattr(implement_issue, "build_implementation_prompt", lambda issue: "prompt")
+    monkeypatch.setattr(implement_issue, "run_claude", lambda *a, **kw: impl_result)
+    monkeypatch.setattr(
+        implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-add-feature"
+    )
+    monkeypatch.setattr(implement_issue, "label_in_review", lambda n: None)
+    monkeypatch.setattr(
+        implement_issue,
+        "review_implementation",
+        lambda issue, branch, **kw: (True, "", _free_review()),
+    )
+
+    implement_single_issue(_FAKE_ISSUE)
+
+    assert len(pr_bodies) == 1
+    assert "## Permission Denials" in pr_bodies[0]
+    assert "rm src/pkg/old_fox.py" in pr_bodies[0]
+    assert "Permission denied: Bash: rm src/pkg/old_fox.py" in capsys.readouterr().out
 
 
 def test_implement_single_issue_uses_cfg_max_retries(monkeypatch, tmp_path):
@@ -3755,11 +3831,21 @@ def test_build_implementation_prompt_unchanged_without_context_paths(monkeypatch
         " or loosen tests, and do not add broad exception handlers to force green\n"
         "- When acceptance criteria are ambiguous, take the most conservative reading,"
         " state the assumption in the PR body, and label needs-human if criteria conflict\n"
+        "- When code moves or a file is no longer needed, delete it with `git rm <path>`."
+        " Do not leave an empty file.\n"
         "- Do not skip tests\n"
         "- Do not run git push\n"
     )
     assert prompt == expected
     assert "ADMISSION_MARKER" not in prompt
+
+
+def test_build_implementation_prompt_includes_git_rm_rule(monkeypatch, tmp_path):
+    """Regression for #602: moved code must not leave an empty file behind."""
+    _setup_spec_prompt(monkeypatch, tmp_path)
+    issue = {"number": 7, "title": "Move parse_fox", "body": "Move it."}
+    prompt = implement_issue.build_implementation_prompt(issue)
+    assert "delete it with `git rm <path>`. Do not leave an empty file." in prompt
 
 
 def test_build_implementation_prompt_context_and_spec_budgets_independent(monkeypatch, tmp_path):

@@ -109,6 +109,12 @@ def check_main_settings(ctx: RepoContext) -> tuple[bool | Literal["warn"], str]:
     allow = permissions.get("allow") if isinstance(permissions, dict) else None
     if not isinstance(allow, list) or not allow:
         return WARN, "origin/main:.claude/settings.json has no permissions.allow rules"
+    if not any(isinstance(rule, str) and "git rm" in rule for rule in allow):
+        return (
+            WARN,
+            "origin/main:.claude/settings.json allow rules lack `Bash(git rm *)`; "
+            "implement runs cannot delete files",
+        )
     return True, f"origin/main:.claude/settings.json valid ({len(allow)} allow rules)"
 
 
