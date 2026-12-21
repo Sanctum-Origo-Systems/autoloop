@@ -840,7 +840,9 @@ def test_main_batch_refreshes_review_queue_once_after_loop(monkeypatch, tmp_path
         {"number": 1, "title": "One", "body": "", "labels": []},
         {"number": 2, "title": "Two", "body": "", "labels": []},
     ]
-    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda: queue.pop(0))
+    monkeypatch.setattr(
+        implement_issue, "get_top_ready_issue", lambda exclude=frozenset(): queue.pop(0)
+    )
     monkeypatch.setattr(
         implement_issue,
         "implement_single_issue",
@@ -848,7 +850,7 @@ def test_main_batch_refreshes_review_queue_once_after_loop(monkeypatch, tmp_path
     )
     assert implement_issue.main(ctx=ctx, max_issues=2) is None
     assert events == [("implement", 1), ("implement", 2), ("refresh", cfg)]
-    assert "Implemented 2 issue(s) this run." in capsys.readouterr().out
+    assert "Implemented 2 issue(s), 0 failed this run." in capsys.readouterr().out
 
 
 def test_main_batch_refresh_failure_is_logged(monkeypatch, tmp_path, capsys, caplog):
@@ -857,12 +859,14 @@ def test_main_batch_refresh_failure_is_logged(monkeypatch, tmp_path, capsys, cap
 
     implement_issue, _, ctx = _stub_implement_main(monkeypatch, tmp_path, boom)
     queue = [{"number": 1, "title": "One", "body": "", "labels": []}]
-    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda: queue.pop(0))
+    monkeypatch.setattr(
+        implement_issue, "get_top_ready_issue", lambda exclude=frozenset(): queue.pop(0)
+    )
     monkeypatch.setattr(implement_issue, "implement_single_issue", lambda issue, **kw: True)
 
     with caplog.at_level("ERROR"):
         assert implement_issue.main(ctx=ctx, max_issues=1) is None
-    assert "Implemented 1 issue(s) this run." in capsys.readouterr().out
+    assert "Implemented 1 issue(s), 0 failed this run." in capsys.readouterr().out
     assert "Failed to refresh review queue" in caplog.text
     assert "gh exploded" in caplog.text
     assert not (tmp_path / ".autoloop.lock").exists()

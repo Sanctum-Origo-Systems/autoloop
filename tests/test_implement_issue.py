@@ -2668,7 +2668,7 @@ def test_main_default_implements_one_issue(monkeypatch, tmp_path, capsys):
     issues = [{"number": 1, "title": "Issue one", "body": "", "labels": []}]
     call_count = [0]
 
-    def fake_get_top():
+    def fake_get_top(exclude=frozenset()):
         if call_count[0] < len(issues):
             return issues[call_count[0]]
         return None
@@ -2688,7 +2688,7 @@ def test_main_default_implements_one_issue(monkeypatch, tmp_path, capsys):
     implement_issue.cfg = None
     implement_issue.main()
     out = capsys.readouterr().out
-    assert "Implemented 1 issue(s) this run." in out
+    assert "Implemented 1 issue(s), 0 failed this run." in out
     assert call_count[0] == 1
 
 
@@ -2698,7 +2698,7 @@ def test_main_no_ready_issues_prints_message(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(
         implement_issue, "detect_active_claude_session", lambda project_dir=None: False
     )
-    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda: None)
+    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda exclude=frozenset(): None)
     monkeypatch.setattr(implement_issue, "cleanup_merged_labels", lambda: None)
     monkeypatch.setattr(implement_issue, "unblock_ready_issues", lambda: None)
 
@@ -2750,7 +2750,7 @@ def test_main_continues_to_next_issue_on_non_systemic_failure(monkeypatch, tmp_p
     ]
     call_idx = [0]
 
-    def fake_get_top():
+    def fake_get_top(exclude=frozenset()):
         if call_idx[0] < len(issues):
             issue = issues[call_idx[0]]
             call_idx[0] += 1
@@ -2773,7 +2773,7 @@ def test_main_continues_to_next_issue_on_non_systemic_failure(monkeypatch, tmp_p
     implement_issue.main(max_issues=5)
     out = capsys.readouterr().out
     assert attempted == [10, 11]
-    assert "Implemented 1 issue(s) this run." in out
+    assert "Implemented 1 issue(s), 1 failed this run." in out
 
 
 def test_main_continues_past_multiple_non_systemic_failures(monkeypatch, tmp_path, capsys):
@@ -2793,7 +2793,7 @@ def test_main_continues_past_multiple_non_systemic_failures(monkeypatch, tmp_pat
     ]
     call_idx = [0]
 
-    def fake_get_top():
+    def fake_get_top(exclude=frozenset()):
         if call_idx[0] < len(issues):
             issue = issues[call_idx[0]]
             call_idx[0] += 1
@@ -2815,7 +2815,7 @@ def test_main_continues_past_multiple_non_systemic_failures(monkeypatch, tmp_pat
     implement_issue.cfg = None
     implement_issue.main(max_issues=5)
     assert attempted == [10, 11, 12]
-    assert "Implemented 1 issue(s) this run." in capsys.readouterr().out
+    assert "Implemented 1 issue(s), 2 failed this run." in capsys.readouterr().out
 
 
 def test_main_aborts_on_systemic_failure(monkeypatch, tmp_path, capsys):
@@ -2834,7 +2834,7 @@ def test_main_aborts_on_systemic_failure(monkeypatch, tmp_path, capsys):
     ]
     call_idx = [0]
 
-    def fake_get_top():
+    def fake_get_top(exclude=frozenset()):
         if call_idx[0] < len(issues):
             issue = issues[call_idx[0]]
             call_idx[0] += 1
@@ -2859,7 +2859,7 @@ def test_main_aborts_on_systemic_failure(monkeypatch, tmp_path, capsys):
     assert attempted == [10]
     assert "Systemic failure" in out
     assert "git auth failed" in out
-    assert "Implemented 0 issue(s) this run." in out
+    assert "Implemented 0 issue(s), 1 failed this run." in out
 
 
 def test_main_aborts_on_systemic_after_successful_issue(monkeypatch, tmp_path, capsys):
@@ -2879,7 +2879,7 @@ def test_main_aborts_on_systemic_after_successful_issue(monkeypatch, tmp_path, c
     ]
     call_idx = [0]
 
-    def fake_get_top():
+    def fake_get_top(exclude=frozenset()):
         if call_idx[0] < len(issues):
             issue = issues[call_idx[0]]
             call_idx[0] += 1
@@ -2905,7 +2905,7 @@ def test_main_aborts_on_systemic_after_successful_issue(monkeypatch, tmp_path, c
     out = capsys.readouterr().out
     assert attempted == [10, 11]
     assert "Systemic failure" in out
-    assert "Implemented 1 issue(s) this run." in out
+    assert "Implemented 1 issue(s), 1 failed this run." in out
 
 
 def test_main_releases_lock_on_systemic_failure(monkeypatch, tmp_path):
@@ -2921,7 +2921,7 @@ def test_main_releases_lock_on_systemic_failure(monkeypatch, tmp_path):
     issues = [{"number": 10, "title": "Fail", "body": "", "labels": []}]
     call_idx = [0]
 
-    def fake_get_top():
+    def fake_get_top(exclude=frozenset()):
         if call_idx[0] < len(issues):
             issue = issues[call_idx[0]]
             call_idx[0] += 1
@@ -2941,6 +2941,169 @@ def test_main_releases_lock_on_systemic_failure(monkeypatch, tmp_path):
     implement_issue.main(max_issues=5)
     lock_path = tmp_path / ".autoloop.lock"
     assert not lock_path.exists()
+
+
+# --- main() loop: one attempt per issue per run (#597) ---
+
+
+def _issue(number: int, *labels: str, title: str = "fix: The quick brown fox", body: str = ""):
+    return {
+        "number": number,
+        "title": title,
+        "body": body,
+        "labels": [{"name": name} for name in ("ready", *labels)],
+    }
+
+
+def _setup_batch_main(monkeypatch, tmp_path, ready: list[dict], **cfg_overrides) -> list:
+    """Run main() against a fake `gh issue list` that always returns *ready*.
+
+    The fake never changes labels, as when a failed issue keeps `ready`. It fails the
+    test after 10 listings so a re-pick loop cannot hang the suite. Returns the list of
+    every command passed to subprocess.run.
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        implement_issue, "load_config", lambda path=None: _test_cfg(**cfg_overrides)
+    )
+    monkeypatch.setattr(
+        implement_issue, "detect_active_claude_session", lambda project_dir=None: False
+    )
+    monkeypatch.setattr(implement_issue, "cleanup_merged_labels", lambda: None)
+    monkeypatch.setattr(implement_issue, "unblock_ready_issues", lambda: None)
+    monkeypatch.setattr(implement_issue, "run_prune", lambda ctx: None)
+    monkeypatch.setattr(implement_issue, "_refresh_review_queue_safely", lambda: None)
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        listings = sum(c[:3] == ["gh", "issue", "list"] for c in calls)
+        assert listings <= 10, "main() keeps picking issues it already tried"
+        stdout = json.dumps(ready) if cmd[:3] == ["gh", "issue", "list"] else ""
+        return type("R", (), {"returncode": 0, "stdout": stdout, "stderr": ""})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    implement_issue.cfg = None
+    return calls
+
+
+def test_main_tries_a_failing_issue_once(monkeypatch, tmp_path, capsys):
+    """Regression (#597): a failed issue that keeps `ready` is not picked again."""
+    _setup_batch_main(monkeypatch, tmp_path, [_issue(42)])
+    attempted = []
+    monkeypatch.setattr(
+        implement_issue,
+        "implement_single_issue",
+        lambda issue, **kw: attempted.append(issue["number"]) or False,
+    )
+
+    implement_issue.main(max_issues=1)
+
+    assert attempted == [42]
+    assert "Implemented 0 issue(s), 1 failed this run." in capsys.readouterr().out
+
+
+def test_main_tries_each_failing_issue_once(monkeypatch, tmp_path, capsys):
+    """With max_issues=3 and three failing ready issues, each is tried exactly once."""
+    _setup_batch_main(monkeypatch, tmp_path, [_issue(41), _issue(42), _issue(43)])
+    attempted = []
+    monkeypatch.setattr(
+        implement_issue,
+        "implement_single_issue",
+        lambda issue, **kw: attempted.append(issue["number"]) or False,
+    )
+
+    implement_issue.main(max_issues=3)
+
+    assert sorted(attempted) == [41, 42, 43]
+    assert "Implemented 0 issue(s), 3 failed this run." in capsys.readouterr().out
+
+
+def test_main_stops_when_only_tried_issues_remain(monkeypatch, tmp_path, capsys):
+    """A large max_issues ends the run once every ready issue has had its attempt."""
+    _setup_batch_main(monkeypatch, tmp_path, [_issue(41), _issue(42)])
+    attempted = []
+    monkeypatch.setattr(
+        implement_issue,
+        "implement_single_issue",
+        lambda issue, **kw: attempted.append(issue["number"]) or issue["number"] == 41,
+    )
+
+    implement_issue.main(max_issues=15)
+
+    out = capsys.readouterr().out
+    assert sorted(attempted) == [41, 42]
+    assert "No more ready issues." in out
+    assert "Implemented 1 issue(s), 1 failed this run." in out
+
+
+def test_main_protected_path_issue_is_skipped_once(monkeypatch, tmp_path, capsys):
+    """Live trigger shape (#597): an issue whose spec names a protected file was picked
+    every few seconds until the run timed out; it is now skipped once and the run ends."""
+    issue = _issue(42, "p1", body="**Files:** `autoloop.toml`")
+    calls = _setup_batch_main(monkeypatch, tmp_path, [issue], protected_paths=["autoloop.toml"])
+
+    implement_issue.main(max_issues=15)
+
+    out = capsys.readouterr().out
+    assert out.count("#42: touches protected path, skipping.") == 1
+    assert "No more ready issues." in out
+    assert "Implemented 0 issue(s), 1 failed this run." in out
+    assert sum(cmd[:3] == ["gh", "issue", "edit"] for cmd in calls) == 1
+
+
+@pytest.mark.parametrize("label", ["needs-human", "needs-design"])
+def test_get_top_ready_issue_skips_parked_issue(monkeypatch, label):
+    """A ready issue that also has needs-human or needs-design is not picked."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    stdout = json.dumps([_issue(42, label)])
+    monkeypatch.setattr(
+        implement_issue.subprocess,
+        "run",
+        lambda cmd, **kw: type("R", (), {"returncode": 0, "stdout": stdout})(),
+    )
+
+    assert implement_issue.get_top_ready_issue() is None
+
+
+def test_get_top_ready_issue_skips_excluded_numbers(monkeypatch):
+    """Issue numbers in `exclude` are passed over for the next ready issue."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    stdout = json.dumps([_issue(41, "p0"), _issue(42, "p1")])
+    monkeypatch.setattr(
+        implement_issue.subprocess,
+        "run",
+        lambda cmd, **kw: type("R", (), {"returncode": 0, "stdout": stdout})(),
+    )
+
+    assert implement_issue.get_top_ready_issue()["number"] == 41
+    assert implement_issue.get_top_ready_issue(exclude={41})["number"] == 42
+    assert implement_issue.get_top_ready_issue(exclude={41, 42}) is None
+
+
+def test_main_issue_flag_runs_needs_human_issue(monkeypatch, tmp_path):
+    """`implement --issue N` still implements an issue labelled needs-human."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(implement_issue, "load_config", lambda path=None: _test_cfg())
+    monkeypatch.setattr(
+        implement_issue, "detect_active_claude_session", lambda project_dir=None: False
+    )
+    monkeypatch.setattr(implement_issue, "cleanup_merged_labels", lambda: None)
+    monkeypatch.setattr(implement_issue, "unblock_ready_issues", lambda: None)
+    monkeypatch.setattr(implement_issue, "run_prune", lambda ctx: None)
+    monkeypatch.setattr(implement_issue, "_refresh_review_queue_safely", lambda: None)
+    monkeypatch.setattr(implement_issue, "get_issue_by_number", lambda n: _issue(n, "needs-human"))
+    attempted = []
+    monkeypatch.setattr(
+        implement_issue,
+        "implement_single_issue",
+        lambda issue, **kw: attempted.append(issue["number"]) or True,
+    )
+
+    implement_issue.cfg = None
+    implement_issue.main(issue=42)
+
+    assert attempted == [42]
 
 
 # --- implement_single_issue: non-systemic failures return False ---
@@ -3457,7 +3620,7 @@ def test_main_proceeds_when_session_detection_inconclusive(monkeypatch, tmp_path
     monkeypatch.setattr(
         implement_issue, "detect_active_claude_session", lambda project_dir=None: None
     )
-    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda: None)
+    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda exclude=frozenset(): None)
     monkeypatch.setattr(implement_issue, "cleanup_merged_labels", lambda: None)
     monkeypatch.setattr(implement_issue, "unblock_ready_issues", lambda: None)
 
@@ -3499,7 +3662,7 @@ def test_main_passes_cfg_project_dir_to_detect_active_claude_session(monkeypatch
         "load_config",
         lambda path=None: _test_cfg(project_dir=str(cfg_project)),
     )
-    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda: None)
+    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda exclude=frozenset(): None)
     monkeypatch.setattr(implement_issue, "cleanup_merged_labels", lambda: None)
     monkeypatch.setattr(implement_issue, "unblock_ready_issues", lambda: None)
 
@@ -6991,7 +7154,7 @@ def test_main_with_explicit_ctx_uses_repo_dir(monkeypatch, tmp_path, capsys):
         return False
 
     monkeypatch.setattr(implement_issue, "detect_active_claude_session", fake_detect)
-    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda: None)
+    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda exclude=frozenset(): None)
     monkeypatch.setattr(implement_issue, "cleanup_merged_labels", lambda: None)
     monkeypatch.setattr(implement_issue, "unblock_ready_issues", lambda: None)
 
@@ -7618,7 +7781,9 @@ def test_main_isolation_off_detects_session_before_branch_switch(monkeypatch, tm
 
     monkeypatch.setattr(implement_issue, "detect_active_claude_session", fake_detect)
     monkeypatch.setattr(implement_issue, "implement_single_issue", fake_single)
-    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda: _FAKE_ISSUE)
+    monkeypatch.setattr(
+        implement_issue, "get_top_ready_issue", lambda exclude=frozenset(): _FAKE_ISSUE
+    )
     monkeypatch.setattr(implement_issue, "cleanup_merged_labels", lambda: None)
     monkeypatch.setattr(implement_issue, "unblock_ready_issues", lambda: None)
 
@@ -7635,7 +7800,7 @@ def test_main_isolation_worktree_skips_session_detection(monkeypatch, tmp_path):
     monkeypatch.setattr(
         implement_issue, "detect_active_claude_session", lambda d: detected.append(d)
     )
-    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda: None)
+    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda exclude=frozenset(): None)
     monkeypatch.setattr(implement_issue, "cleanup_merged_labels", lambda: None)
     monkeypatch.setattr(implement_issue, "unblock_ready_issues", lambda: None)
 
@@ -7878,7 +8043,9 @@ def test_main_prunes_once_before_implementing_ready_queue(monkeypatch, tmp_path,
         {"number": 1, "title": "One", "body": "", "labels": []},
         {"number": 2, "title": "Two", "body": "", "labels": []},
     ]
-    monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda: queue.pop(0))
+    monkeypatch.setattr(
+        implement_issue, "get_top_ready_issue", lambda exclude=frozenset(): queue.pop(0)
+    )
 
     implement_issue.main(ctx=_make_ctx(tmp_path), max_issues=2)
 
@@ -7917,7 +8084,9 @@ def test_main_prune_failure_warns_and_continues(monkeypatch, tmp_path, caplog, c
     monkeypatch.setattr(implement_issue, "prune", exploding_prune)
     queue = [{"number": 1, "title": "One", "body": "", "labels": []}]
     monkeypatch.setattr(
-        implement_issue, "get_top_ready_issue", lambda: queue.pop(0) if queue else None
+        implement_issue,
+        "get_top_ready_issue",
+        lambda exclude=frozenset(): queue.pop(0) if queue else None,
     )
 
     with caplog.at_level("WARNING"):
@@ -7926,7 +8095,7 @@ def test_main_prune_failure_warns_and_continues(monkeypatch, tmp_path, caplog, c
     assert events == ["prune", "ensure_worktree", "implement:1"]
     warnings = [r for r in caplog.records if r.levelname == "WARNING"]
     assert any("Prune failed" in r.getMessage() for r in warnings)
-    assert "Implemented 1 issue(s) this run." in capsys.readouterr().out
+    assert "Implemented 1 issue(s), 0 failed this run." in capsys.readouterr().out
 
 
 def test_run_prune_prints_report(monkeypatch, tmp_path, capsys):
