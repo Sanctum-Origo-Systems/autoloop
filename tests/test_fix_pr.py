@@ -45,6 +45,7 @@ def _cfg(**overrides):
         "verify_cmd": "echo ok",
         "lint_command": "echo lint-ok",
         "implement_isolation": "off",
+        "default_branch": "main",
     }
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
@@ -213,7 +214,7 @@ def test_update_main_fetches_origin():
         return _ok()
 
     with patch("autoloop.fix_pr.subprocess.run", fake_run):
-        update_main(_REPO_DIR)
+        update_main(_REPO_DIR, _cfg())
 
     assert calls[0] == ["git", "fetch", "origin", "main"]
 
@@ -226,7 +227,7 @@ def test_is_behind_main_true():
         return _ok(stdout="3\n")
 
     with patch("autoloop.fix_pr.subprocess.run", fake_run):
-        assert is_behind_main("my-branch", _REPO_DIR) is True
+        assert is_behind_main("my-branch", _REPO_DIR, _cfg()) is True
 
 
 def test_is_behind_main_false():
@@ -234,7 +235,7 @@ def test_is_behind_main_false():
         return _ok(stdout="0\n")
 
     with patch("autoloop.fix_pr.subprocess.run", fake_run):
-        assert is_behind_main("my-branch", _REPO_DIR) is False
+        assert is_behind_main("my-branch", _REPO_DIR, _cfg()) is False
 
 
 def test_is_behind_main_handles_failure():
@@ -242,7 +243,63 @@ def test_is_behind_main_handles_failure():
         return _ok(returncode=1)
 
     with patch("autoloop.fix_pr.subprocess.run", fake_run):
-        assert is_behind_main("my-branch", _REPO_DIR) is False
+        assert is_behind_main("my-branch", _REPO_DIR, _cfg()) is False
+
+
+# --- default branch resolution ---
+
+
+def _record_default_branch_commands(cfg):
+    """Run the four default-branch helpers against a fake git and return their commands."""
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return _ok(stdout="0\n")
+
+    with patch("autoloop.fix_pr.subprocess.run", fake_run):
+        update_main(_REPO_DIR, cfg)
+        is_behind_main("my-branch", _REPO_DIR, cfg)
+        rebase_on_main(_REPO_DIR, cfg)
+        restore_main(_REPO_DIR, cfg)
+    return calls
+
+
+def test_default_branch_helpers_use_configured_branch():
+    from autoloop.config import AutoLoopConfig
+
+    calls = _record_default_branch_commands(AutoLoopConfig(default_branch="trunk"))
+
+    assert calls == [
+        ["git", "fetch", "origin", "trunk"],
+        ["git", "rev-list", "--count", "my-branch..origin/trunk"],
+        ["git", "rebase", "origin/trunk"],
+        ["git", "checkout", "trunk"],
+    ]
+
+
+def test_default_branch_helpers_fall_back_to_main_when_unset():
+    from autoloop.config import AutoLoopConfig
+
+    cfg = AutoLoopConfig()
+    with patch("autoloop.config._detect_default_branch", return_value=""):
+        calls = _record_default_branch_commands(cfg)
+
+    assert calls == [
+        ["git", "fetch", "origin", "main"],
+        ["git", "rev-list", "--count", "my-branch..origin/main"],
+        ["git", "rebase", "origin/main"],
+        ["git", "checkout", "main"],
+    ]
+
+
+@pytest.mark.parametrize("module", ["fix_pr", "prune"])
+def test_no_hardcoded_main_branch_in_source(module):
+    source = (Path(__file__).parents[1] / "src" / "autoloop" / f"{module}.py").read_text()
+
+    assert "origin/main" not in source
+    assert '"main"' not in source
+    assert "'main'" not in source
 
 
 # --- _parse_conflicting_files ---
@@ -300,7 +357,7 @@ def test_rebase_clean():
         return _ok()
 
     with patch("autoloop.fix_pr.subprocess.run", fake_run):
-        clean, files = rebase_on_main(_REPO_DIR)
+        clean, files = rebase_on_main(_REPO_DIR, _cfg())
 
     assert clean is True
     assert files == []
@@ -316,7 +373,7 @@ def test_rebase_with_conflicts_from_output():
         return _ok(stdout="")
 
     with patch("autoloop.fix_pr.subprocess.run", fake_run):
-        clean, files = rebase_on_main(_REPO_DIR)
+        clean, files = rebase_on_main(_REPO_DIR, _cfg())
 
     assert clean is False
     assert files == ["src/main.py"]
@@ -331,7 +388,7 @@ def test_rebase_falls_back_to_unmerged_files():
         return _ok(stdout="")
 
     with patch("autoloop.fix_pr.subprocess.run", fake_run):
-        clean, files = rebase_on_main(_REPO_DIR)
+        clean, files = rebase_on_main(_REPO_DIR, _cfg())
 
     assert clean is False
     assert files == ["src/conflict.py"]
@@ -582,7 +639,7 @@ def test_restore_main_checks_out_main():
         return _ok()
 
     with patch("autoloop.fix_pr.subprocess.run", fake_run):
-        restore_main(_REPO_DIR)
+        restore_main(_REPO_DIR, _cfg())
 
     assert calls[0][:3] == ["git", "checkout", "main"]
 

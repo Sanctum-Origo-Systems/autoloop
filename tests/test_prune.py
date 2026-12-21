@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from autoloop import prune
+from autoloop.config import AutoLoopConfig
 
 
 def _cp(cmd, returncode=0, stdout="", stderr=""):
@@ -24,13 +25,20 @@ class FakeRepo:
         self.repo_dir = tmp_path / "repo"
         self.worktree_dir = tmp_path / "data" / "worktrees"
         self.ctx = SimpleNamespace(repo_dir=self.repo_dir, worktree_dir=self.worktree_dir)
-        self.cfg = SimpleNamespace(repo="test-owner/test-repo")
+        self.cfg = SimpleNamespace(
+            repo="test-owner/test-repo",
+            default_branch="",
+            _detected_default_branch="",
+            project_dir=str(self.repo_dir),
+        )
+        self.origin_head: str | None = None
         self.worktrees: list[tuple[Path, str | None]] = [(self.repo_dir, "main")]
         self.branches: list[str] = []
         self.pr_states: dict[str, object] = {}
         self.dirty: set[Path] = set()
         self.unique_commits: dict[str, int] = {}
         self.calls: list[list[str]] = []
+        self.base_refs: list[str] = []
 
     def add_worktree(self, branch: str, pr_state=None, dirty=False, unique=0) -> Path:
         path = self.worktree_dir / branch
@@ -59,6 +67,12 @@ class FakeRepo:
             prs = [] if state is None else [{"state": s} for s in state.split(",")]
             return _cp(cmd, stdout=json.dumps(prs))
         sub = cmd[1:]
+        if sub[0] == "symbolic-ref":
+            if self.origin_head is None:
+                return _cp(
+                    cmd, 128, stderr="fatal: ref refs/remotes/origin/HEAD is not a symbolic ref"
+                )
+            return _cp(cmd, stdout=f"{self.origin_head}\n")
         if sub[:3] == ["worktree", "list", "--porcelain"]:
             blocks = []
             for path, branch in self.worktrees:
@@ -70,7 +84,8 @@ class FakeRepo:
         if sub[0] == "status":
             return _cp(cmd, stdout=" M src/app.py\n" if cwd in self.dirty else "")
         if sub[0] == "rev-list":
-            branch = sub[-1].split("..refs/heads/")[1]
+            base, branch = sub[-1].split("..refs/heads/")
+            self.base_refs.append(base)
             return _cp(cmd, stdout=f"{self.unique_commits.get(branch, 0)}\n")
         if sub[:3] == ["worktree", "remove", "--force"]:
             path = Path(sub[3])
@@ -412,19 +427,28 @@ class TestHelpers:
 
     def test_is_fully_merged_false_when_rev_list_fails(self, tmp_path):
         ctx = SimpleNamespace(repo_dir=tmp_path)
+        cfg = AutoLoopConfig(default_branch="main")
         with patch("autoloop.prune.subprocess.run", return_value=_cp([], 128)):
-            assert prune.is_fully_merged("autoloop/1-a", ctx) is False
+            assert prune.is_fully_merged("autoloop/1-a", ctx, cfg) is False
 
     def test_is_fully_merged_checks_against_origin_main(self, tmp_path):
         ctx = SimpleNamespace(repo_dir=tmp_path)
+        cfg = AutoLoopConfig(default_branch="main")
         with patch("autoloop.prune.subprocess.run", return_value=_cp([], stdout="0\n")) as run:
-            assert prune.is_fully_merged("autoloop/1-a", ctx) is True
+            assert prune.is_fully_merged("autoloop/1-a", ctx, cfg) is True
         assert run.call_args[0][0] == [
             "git",
             "rev-list",
             "--count",
             "origin/main..refs/heads/autoloop/1-a",
         ]
+
+    def test_is_fully_merged_checks_against_configured_default_branch(self, tmp_path):
+        ctx = SimpleNamespace(repo_dir=tmp_path)
+        cfg = AutoLoopConfig(default_branch="trunk")
+        with patch("autoloop.prune.subprocess.run", return_value=_cp([], stdout="0\n")) as run:
+            assert prune.is_fully_merged("autoloop/1-a", ctx, cfg) is True
+        assert run.call_args[0][0][-1] == "origin/trunk..refs/heads/autoloop/1-a"
 
     def test_detached_worktree_kept(self, repo):
         path = repo.worktree_dir / "autoloop" / "33-detached"
@@ -450,3 +474,35 @@ class TestHelpers:
 
         assert ["git", "branch", "-D", "autoloop/34-locked"] not in repo.calls
         assert _item(result, "autoloop/34-locked").outcome == "kept (remove failed)"
+
+
+class TestDefaultBranch:
+    def _add_unmerged(self, repo):
+        repo.add_worktree("autoloop/40-closed", "CLOSED", unique=1)
+        repo.add_branch("autoloop/41-orphan", None, unique=2)
+
+    def test_configured_default_branch_is_base_ref(self, repo):
+        repo.cfg.default_branch = "trunk"
+        self._add_unmerged(repo)
+
+        result = repo.prune()
+
+        assert repo.base_refs == ["origin/trunk", "origin/trunk"]
+        assert "origin/trunk" in _item(result, "autoloop/40-closed").reason
+        assert "origin/trunk" in _item(result, "autoloop/41-orphan").reason
+
+    def test_detected_origin_head_is_base_ref(self, repo):
+        repo.origin_head = "origin/trunk"
+        self._add_unmerged(repo)
+
+        repo.prune()
+
+        assert repo.base_refs == ["origin/trunk", "origin/trunk"]
+
+    def test_unset_default_branch_falls_back_to_origin_main(self, repo):
+        self._add_unmerged(repo)
+
+        result = repo.prune()
+
+        assert repo.base_refs == ["origin/main", "origin/main"]
+        assert "origin/main" in _item(result, "autoloop/41-orphan").reason
