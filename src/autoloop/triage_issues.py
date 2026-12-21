@@ -798,14 +798,50 @@ def format_comments_for_prompt(comments: list[str], max_chars: int = 0) -> str:
     return text
 
 
-def load_project_context(repo_dir: Path) -> tuple[str, str]:
-    """Return the project source tree and CLAUDE.md contents for prompt context."""
-    tree = subprocess.run(
+def list_project_files(repo_dir: Path, tree_paths: list[str] | tuple[str, ...] = ()) -> list[str]:
+    """Return the repo's tracked files, sorted, limited to *tree_paths* when given.
+
+    Uses ``git ls-files`` so ignored and untracked files are left out. Outside a git repo,
+    falls back to the ``.py`` files under ``src/`` and ``tests/`` (``tree_paths`` is ignored).
+    """
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", "--", *tree_paths],
+            capture_output=True,
+            text=True,
+            cwd=repo_dir,
+        )
+    except FileNotFoundError:
+        result = None
+    if result is not None and result.returncode == 0:
+        return sorted(f for f in result.stdout.split("\0") if f)
+    found = subprocess.run(
         ["find", "src/", "tests/", "-name", "*.py", "-not", "-path", "*__pycache__*"],
         capture_output=True,
         text=True,
         cwd=repo_dir,
     ).stdout
+    return sorted(found.splitlines())
+
+
+def truncate_tree(tree: str, limit: int) -> str:
+    """Cut *tree* to *limit* chars on a line boundary and note how many files were left out."""
+    if len(tree) <= limit:
+        return tree
+    cut = tree.rfind("\n", 0, limit) + 1 or max(limit, 0)
+    omitted = len(tree[cut:].splitlines())
+    shown = tree[:cut]
+    if shown and not shown.endswith("\n"):
+        shown += "\n"
+    return shown + f"... {omitted} more files not shown\n"
+
+
+def load_project_context(
+    repo_dir: Path, tree_paths: list[str] | tuple[str, ...] = ()
+) -> tuple[str, str]:
+    """Return the project file tree and CLAUDE.md contents for prompt context."""
+    files = list_project_files(repo_dir, tree_paths)
+    tree = "".join(f + "\n" for f in files)
     claude_md = (repo_dir / "CLAUDE.md").read_text()
     return tree, claude_md
 
@@ -877,7 +913,7 @@ def build_evaluation_prompt(
     prompt = (
         build_triage_prompt(cfg)
         + "\n\nPROJECT STRUCTURE:\n"
-        + tree[: cfg.tree_truncation]
+        + truncate_tree(tree, cfg.tree_truncation)
         + "\n\nCLAUDE.md:\n"
         + claude_md
         + f"\n\nIssue #{issue['number']}: {issue['title']}\n\n"
@@ -893,7 +929,7 @@ def build_evaluation_prompt(
 def evaluate_issue(issue: dict, cfg: AutoLoopConfig, repo_dir: Path) -> tuple[dict, ClaudeResult]:
     """Run Claude to evaluate an issue against the triage prompt."""
     flag_oversized_body(issue, cfg)
-    tree, claude_md = load_project_context(repo_dir)
+    tree, claude_md = load_project_context(repo_dir, cfg.tree_paths)
     comments = fetch_issue_comments(issue["number"], cfg)
     comments_text = format_comments_for_prompt(comments, max_chars=cfg.comment_truncation)
     prompt = build_evaluation_prompt(issue, cfg, repo_dir, tree, claude_md, comments_text)
@@ -911,9 +947,9 @@ def discover_files(
     issue: dict, cfg: AutoLoopConfig, repo_dir: Path
 ) -> tuple[list[dict], ClaudeResult]:
     """Ask Claude to identify relevant files for an issue."""
-    tree, claude_md = load_project_context(repo_dir)
+    tree, claude_md = load_project_context(repo_dir, cfg.tree_paths)
     prompt = FILE_DISCOVERY_PROMPT.format(
-        tree=tree[: cfg.tree_truncation],
+        tree=truncate_tree(tree, cfg.tree_truncation),
         claude_md=claude_md,
         number=issue["number"],
         title=issue["title"],
