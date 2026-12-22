@@ -16,10 +16,10 @@ xychart-beta
 
 ```mermaid
 xychart-beta
-    title "Auto-Merge Confidence by Action Zone (n=200 live)"
+    title "Auto-Merge Confidence by Action Zone (n=205 live)"
     x-axis ["Act: reject (below 0.15)", "Pipeline (0.15-0.85)", "Act: merge (0.85+)"]
-    y-axis "Count" 0 --> 192
-    bar [0, 191, 9]
+    y-axis "Count" 0 --> 197
+    bar [0, 196, 9]
 ```
 
 ```mermaid
@@ -32,8 +32,8 @@ xychart-beta
 
 ## Counts
 
-- **Total entries:** 548
-- **Live entries:** 436
+- **Total entries:** 553
+- **Live entries:** 441
 - **Backfilled entries:** 112
 - **Date range:** 2026-07-17 to 2026-12-21
 
@@ -62,16 +62,16 @@ xychart-beta
 
 ## Auto-Merge Agreement
 
-- **Mean confidence:** 0.606 (n=200 live)
-- **Median confidence:** 0.605 (n=200 live)
-- **Agreement with incumbent decision:** 56/64 — 88% (n=64 live)
+- **Mean confidence:** 0.604 (n=205 live)
+- **Median confidence:** 0.600 (n=205 live)
+- **Agreement with incumbent decision:** 60/69 — 87% (n=69 live)
 
 ### Per-Zone Agreement
 
 | Zone | Agreed | Total | Agreement |
 |------|--------|-------|-----------|
 | Act: reject (below 0.15) | — | 0 | no outcomes yet |
-| Pipeline (0.15-0.85) | 56 | 64 | 88% (n=64 live) |
+| Pipeline (0.15-0.85) | 60 | 69 | 87% (n=69 live) |
 | Act: merge (0.85+) | — | 0 | no outcomes yet |
 
 ## Calibration
@@ -114,15 +114,15 @@ Live rows only; shadow and backfilled rows are excluded. A suggested band edge n
 |-----|---|---|
 | 0–0.15 | n=0 | — |
 | 0.15–0.35 | n=0 | — |
-| 0.35–0.5 | n=9 | 78% |
-| 0.5–0.65 | n=27 | 96% |
+| 0.35–0.5 | n=10 | 80% |
+| 0.5–0.65 | n=31 | 97% |
 | 0.65–0.85 | n=28 | 100% |
 | 0.85–1 | n=0 | — |
 
 - **Yardsticks:** **incumbent verdict** (approved), **final outcome** (merged), **7-day human edit** (no human edit). The incumbent's verdict is not ground truth.
 - **Band:** 0.15–0.85 (from config)
-- **Suggested band edges:** low: not enough data; high 0.5 (98%, n=55)
-- **Baseline:** always approve: 95%, n=64 vs Jev: 88%, n=64
+- **Suggested band edges:** low: not enough data; high 0.5 (98%, n=59)
+- **Baseline:** always approve: 96%, n=69 vs Jev: 87%, n=69
 - **Baseline (final outcome):** no data (no live rows with a merged or closed-unmerged final_outcome)
 - **Baseline (7-day human edit):** no data (run history has no 7-day human-edit signal)
 
@@ -192,4 +192,4 @@ xychart-beta
 
 ---
 
-*Generated at 2026-12-21 05:40 UTC*
+*Generated at 2026-12-22 05:40 UTC*
