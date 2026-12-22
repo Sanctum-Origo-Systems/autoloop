@@ -1,23 +1,23 @@
 # EVAL Report
 
-Report date 2026-12-21: data as of 2026-12-21T04:41:35.425103+00:00, 489 history rows.
+Report date 2026-12-22: data as of 2026-12-21T07:05:21.258608+00:00, 494 history rows.
 
 ## Overall
 
 | Metric | Value | Pending |
 |--------|-------|---------|
-| Total PRs | 225 | — |
-| First-attempt success | 79% (n=260 implement runs) | pending: 2 |
-| Avg cost/run | $1.73 (n=262 implement runs) | included |
-| Avg review cost/run | $0.23 (n=55 implement runs) | included |
-| Human edit rate | 13% (n=223 merged PRs; edited by a human PR within 7 days) | pending: 2 |
+| Total PRs | 230 | — |
+| First-attempt success | 79% (n=267 implement runs) | pending: 0 |
+| Avg cost/run | $1.72 (n=267 implement runs) | included |
+| Avg review cost/run | $0.23 (n=60 implement runs) | included |
+| Human edit rate | 17% (n=230 merged PRs; edited by a human PR within 7 days) | pending: 0 |
 
 ## Charts
 
 ```mermaid
 xychart-beta horizontal
     title "Weekly First-Attempt Success Rate (2026)"
-    x-axis ["7/19 (n=2)", "7/26 (n=9)", "8/2 (n=19)", "8/9 (n=3)", "9/6 (n=15)", "9/13 (n=14)", "9/20 (n=70)", "9/27 (n=32)", "10/4 (n=70)", "10/11 (n=2)", "11/8 (n=1)", "11/15 (n=12)", "11/29 (n=15)", "12/13 (n=13)", "12/21 (n=8)"]
+    x-axis ["7/19 (n=2)", "7/26 (n=9)", "8/2 (n=19)", "8/9 (n=3)", "9/6 (n=15)", "9/13 (n=14)", "9/20 (n=70)", "9/27 (n=32)", "10/4 (n=70)", "10/11 (n=2)", "11/8 (n=1)", "11/15 (n=12)", "11/29 (n=15)", "12/13 (n=13)", "12/22 (n=13)"]
     y-axis "Success %" 0 --> 100
     bar [100, 78, 68, 100, 60, 86, 57, 78, 81, 50, 100, 100, 100, 100, 100]
 ```
@@ -27,9 +27,9 @@ xychart-beta horizontal
 ```mermaid
 xychart-beta horizontal
     title "Weekly Avg Cost/PR (2026)"
-    x-axis ["7/19 (n=2)", "7/26 (n=9)", "8/2 (n=19)", "8/9 (n=3)", "9/6 (n=15)", "9/13 (n=14)", "9/20 (n=70)", "9/27 (n=32)", "10/4 (n=70)", "10/11 (n=2)", "11/8 (n=1)", "11/15 (n=12)", "11/29 (n=15)", "12/13 (n=13)", "12/21 (n=8)"]
+    x-axis ["7/19 (n=2)", "7/26 (n=9)", "8/2 (n=19)", "8/9 (n=3)", "9/6 (n=15)", "9/13 (n=14)", "9/20 (n=70)", "9/27 (n=32)", "10/4 (n=70)", "10/11 (n=2)", "11/8 (n=1)", "11/15 (n=12)", "11/29 (n=15)", "12/13 (n=13)", "12/22 (n=13)"]
     y-axis "Cost ($)" 0 --> 3
-    bar [0.61, 0.55, 0.81, 0.28, 0.97, 1.04, 2.00, 1.04, 1.60, 0.26, 1.88, 1.32, 0.73, 1.19, 1.09]
+    bar [0.61, 0.55, 0.81, 0.28, 0.97, 1.04, 2.00, 1.04, 1.60, 0.26, 1.88, 1.32, 0.73, 1.19, 1.13]
 ```
 
 > bars before 10/26 count triage runs as implementations (#400)
@@ -37,16 +37,16 @@ xychart-beta horizontal
 ```mermaid
 %%{init: {'theme': 'base', 'themeVariables': {'pie1': '#4CAF50', 'pie2': '#2196F3', 'pie3': '#FF9800', 'pie4': '#E91E63', 'pie5': '#9C27B0', 'pie6': '#00BCD4', 'pieTitleTextColor': '#aaa', 'pieLegendTextColor': '#aaa', 'pieSectionTextColor': '#fff'}}}%%
 pie title Attempt Distribution by Module
-    "other (75%, 13 impl)" : 13
-    "src/autoloop/ (90%, 224 impl)" : 224
+    "other (77%, 14 impl)" : 14
+    "src/autoloop/ (90%, 228 impl)" : 228
 ```
 
 ## Per-Module Breakdown
 
 | Module | Success | Avg Cost | Impl | Auto-merge ready? |
 |--------|---------|----------|------|--------------------|
-| other | insufficient data (n=12 runs) | insufficient data (n=12 runs) | 13 | No |
-| src/autoloop/ | 90% (n=211 runs) | $1.62 (n=213 runs) | 224 | No |
+| other | insufficient data (n=13 runs) | insufficient data (n=13 runs) | 14 | No |
+| src/autoloop/ | 90% (n=217 runs) | $1.62 (n=217 runs) | 228 | No |
 
 ## Trend
 
@@ -150,6 +150,7 @@ pie title Attempt Distribution by Module
 | 2026-12-19 | 0 | — | — | — |
 | 2026-12-20 | 0 | — | — | — |
 | 2026-12-21 | 8 | 100% | $1.09 | 0% |
+| 2026-12-22 | 5 | 100% | $1.20 | invalid |
 
 > Baseline break at 2026-10-26: earlier snapshots counted triage runs as implementations (#400), so their first-attempt and cost values are not comparable with later rows.
 
