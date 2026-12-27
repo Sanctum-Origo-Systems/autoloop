@@ -648,6 +648,113 @@ def test_format_permission_denials():
     ]
 
 
+_HEREDOC_COMMAND = (
+    "mkdir -p src/fox\n"
+    "cat > src/fox/jump.py <<'EOF'\n"
+    "def jump(height: int) -> str:\n"
+    '    """The quick brown fox."""\n'
+    '    return f"jumped {height}"\n'
+    "EOF\n"
+    "./scripts/verify.sh"
+)
+
+
+def _format_bash_denials(*commands):
+    return implement_issue.format_permission_denials(
+        [{"tool_name": "Bash", "tool_input": {"command": c}} for c in commands]
+    )
+
+
+def test_format_permission_denials_omits_heredoc_body():
+    """Regression for #632: draft files must not be repeated in the PR description."""
+    assert _format_bash_denials(_HEREDOC_COMMAND) == [
+        "Bash: mkdir -p src/fox; cat > src/fox/jump.py <<'EOF' [3 lines omitted]; "
+        "./scripts/verify.sh"
+    ]
+
+
+def test_build_pr_body_has_no_heredoc_content(monkeypatch):
+    """Regression for #632."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    body = build_pr_body(
+        {"number": 42, "title": "Add flag"},
+        permission_denials=_format_bash_denials(_HEREDOC_COMMAND),
+    )
+    section = body.split("## Permission Denials\n")[1]
+    assert [line for line in section.splitlines() if line.startswith("- ")] == [
+        "- `Bash: mkdir -p src/fox; cat > src/fox/jump.py <<'EOF' [3 lines omitted]; "
+        "./scripts/verify.sh`"
+    ]
+    assert "def jump" not in body
+    assert "quick brown fox" not in body
+
+
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [
+        ("<<EOF", "EOF"),
+        ("<<'EOF'", "EOF"),
+        ('<<"EOF"', "EOF"),
+        ("<<-EOF", "\tEOF"),
+        ("<< EOF", "EOF"),
+        ("<<-'EOF'", "\tEOF"),
+    ],
+)
+def test_format_permission_denials_two_heredocs(opening, closing):
+    command = (
+        f"cat > a.txt {opening}\nquick\nbrown\n{closing}\ncat > b.txt {opening}\nfox\n{closing}\nls"
+    )
+    assert _format_bash_denials(command) == [
+        f"Bash: cat > a.txt {opening} [2 lines omitted]; cat > b.txt {opening} [1 lines omitted]; ls"
+    ]
+
+
+def test_format_permission_denials_two_heredocs_on_one_line():
+    command = "diff <(cat <<A) <(cat <<B)\nquick\nA\nbrown\nfox\nB\nls"
+    assert _format_bash_denials(command) == [
+        "Bash: diff <(cat <<A) <(cat <<B) [3 lines omitted]; ls"
+    ]
+
+
+def test_format_permission_denials_indented_delimiter_only_closes_dash_heredoc():
+    assert _format_bash_denials("cat <<EOF\nquick\n\tEOF\nfox\nEOF\nls") == [
+        "Bash: cat <<EOF [3 lines omitted]; ls"
+    ]
+
+
+def test_format_permission_denials_unclosed_heredoc():
+    assert _format_bash_denials("cat > a.txt <<EOF\nquick\n\nfox\n") == [
+        "Bash: cat > a.txt <<EOF [3 lines omitted]"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("wc <<< hello\necho hi", "wc <<< hello; echo hi"),
+        ("wc <<<hello\necho hi", "wc <<<hello; echo hi"),
+        ("echo $((1<<2))\necho hi", "echo $((1<<2)); echo hi"),
+        ("\n\nset -e\n\nrm a.py\n", "set -e; rm a.py"),
+        ("echo `date`", "echo 'date'"),
+        ("x" * 200, "x" * 200),
+        ("x" * 500, "x" * 200 + " …"),
+    ],
+)
+def test_format_permission_denials_shortens_command(command, expected):
+    assert _format_bash_denials(command) == [f"Bash: {expected}"]
+
+
+def test_format_permission_denials_blank_command_shows_tool_only():
+    assert _format_bash_denials("\n \n") == ["Bash"]
+
+
+def test_format_permission_denials_dedupes_after_shortening():
+    assert _format_bash_denials("cat <<EOF\nquick\nEOF", "ls", "cat <<EOF\nbrown\nEOF") == [
+        "Bash: cat <<EOF [1 lines omitted]",
+        "Bash: ls",
+    ]
+
+
 def test_build_pr_body_omits_lint_line_when_lint_command_empty(monkeypatch):
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(lint_command=""))
 
@@ -1958,6 +2065,50 @@ def test_implement_single_issue_reports_permission_denials_in_pr_body(
     assert "## Permission Denials" in pr_bodies[0]
     assert "rm src/pkg/old_fox.py" in pr_bodies[0]
     assert "Permission denied: Bash: rm src/pkg/old_fox.py" in capsys.readouterr().out
+
+
+def test_implement_single_issue_dedupes_shortened_denials_across_attempts(monkeypatch, tmp_path):
+    """Regression for #632: attempts that differ only in the omitted body give one entry."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(max_retries=2))
+    monkeypatch.chdir(tmp_path)
+    results = []
+    for word in ("quick", "brown"):
+        result = _claude_result()
+        result.permission_denials = [
+            {"tool_name": "Bash", "tool_input": {"command": f"cat > a.txt <<EOF\n{word}\nEOF"}}
+        ]
+        results.append(result)
+    verdicts = iter([(False, "Tests failed"), (True, "")])
+    reported = []
+
+    monkeypatch.setattr(
+        implement_issue.subprocess,
+        "run",
+        lambda cmd, **kw: type("R", (), {"returncode": 0, "stdout": "1\n", "stderr": ""})(),
+    )
+    monkeypatch.setattr(implement_issue, "implement", lambda issue, **kw: results.pop(0))
+    monkeypatch.setattr(
+        implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-add-feature"
+    )
+    monkeypatch.setattr(implement_issue, "verify_implementation", lambda *a, **kw: next(verdicts))
+    monkeypatch.setattr(implement_issue, "mutation_gate", lambda *a, **kw: None)
+    monkeypatch.setattr(implement_issue, "check_test_integrity", lambda *a, **kw: [])
+    monkeypatch.setattr(implement_issue, "label_in_review", lambda n: None)
+    monkeypatch.setattr(
+        implement_issue,
+        "review_implementation",
+        lambda issue, branch, **kw: (True, "", _free_review()),
+    )
+    monkeypatch.setattr(
+        implement_issue,
+        "create_pr",
+        lambda *a, permission_denials=None, **kw: reported.extend(permission_denials),
+    )
+
+    implement_single_issue(_FAKE_ISSUE)
+
+    assert results == []
+    assert reported == ["Bash: cat > a.txt <<EOF [1 lines omitted]"]
 
 
 def test_implement_single_issue_uses_cfg_max_retries(monkeypatch, tmp_path):
