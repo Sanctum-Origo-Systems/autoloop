@@ -10,8 +10,9 @@ import time
 from typing import Any
 
 _MEMORY_POLL_SECONDS = 0.1
-# A stuck `ps` delays the enforcement of `timeout` by at most this long.
-_PS_TIMEOUT_SECONDS = 1
+# `ps` can take seconds on a busy machine, which is when the limit matters most, so a slow
+# answer is waited for. Only a `ps` that takes longer than this counts as stuck.
+_PS_TIMEOUT_SECONDS = 10
 
 _memory_warning_shown = False
 
@@ -40,17 +41,23 @@ def _warn_memory_unreadable(reason: str) -> None:
     )
 
 
-def _group_rss_kb(pgid: int) -> int | None:
-    """Total RSS in KB of process group `pgid`, or None (after warning) if it can't be read."""
+def _group_rss_kb(pgid: int, max_wait: float | None = None) -> int | None:
+    """Total RSS in KB of process group `pgid`, or None (after warning) if it can't be read.
+
+    Gives up after `max_wait` seconds, without a warning, if that is sooner than the usual
+    limit for `ps`.
+    """
+    cut_short = max_wait is not None and max_wait < _PS_TIMEOUT_SECONDS
     try:
         result = subprocess.run(
             ["ps", "-A", "-o", "pgid=,rss="],
             capture_output=True,
             text=True,
-            timeout=_PS_TIMEOUT_SECONDS,
+            timeout=max_wait if cut_short else _PS_TIMEOUT_SECONDS,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
-        _warn_memory_unreadable(str(exc))
+        if not (cut_short and isinstance(exc, subprocess.TimeoutExpired)):
+            _warn_memory_unreadable(str(exc))
         return None
     except UnicodeDecodeError:
         _warn_memory_unreadable("unexpected ps output")
@@ -88,7 +95,9 @@ def _communicate_within_memory(
             if deadline is not None and time.monotonic() >= deadline:
                 exc.timeout = timeout  # report the caller's timeout, not the poll interval
                 raise
-        rss_kb = _group_rss_kb(proc.pid)
+        # A slow or stuck `ps` must not delay the caller's timeout.
+        remaining = None if deadline is None else max(0, deadline - time.monotonic())
+        rss_kb = _group_rss_kb(proc.pid, remaining)
         if rss_kb is not None and rss_kb > memory_limit * 1024:
             raise MemoryLimitExceeded(
                 f"Command '{proc.args}' used {rss_kb // 1024} MB, over the {memory_limit} MB limit"
