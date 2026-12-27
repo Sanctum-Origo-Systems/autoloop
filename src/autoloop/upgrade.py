@@ -1,7 +1,7 @@
-"""Preview the changes an already set-up repo needs to match the installed autoloop version.
+"""Bring an already set-up repo's files in line with the installed autoloop version.
 
-Read-only: it fetches the default branch and reads autoloop's files from there, never from the
-main checkout.
+It fetches the default branch and reads autoloop's files from there, never from the main checkout.
+After a preview and a confirmation, it publishes the changes as one pull request.
 """
 
 from __future__ import annotations
@@ -12,31 +12,46 @@ import re
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from autoloop import __version__
 from autoloop.config import AutoLoopConfig, default_branch_name, default_branch_ref
+from autoloop.repo_pr import RepoPRError, _find_open_pr, open_repo_pr
 
 CONFIG_PATH = "autoloop.toml"
 SETTINGS_PATH = ".claude/settings.json"
 ALLOW_KEY = "permissions.allow"
 GIT_RM_RULE = "Bash(git rm *)"
 MORE_ACCESS = "GIVES AGENTS MORE ACCESS"
+UPGRADE_BRANCH = "chore/autoloop-upgrade"
+PR_TITLE = f"chore: upgrade autoloop files to v{__version__}"
+# What an allow rule that a step adds lets agents do, for the pull request body.
+RULE_MEANINGS = {GIT_RM_RULE: "delete tracked files with `git rm`"}
 
 
 class UpgradeError(Exception):
-    """The preview could not be made."""
+    """The preview could not be made, or its changes could not be applied."""
 
 
 @dataclass(frozen=True)
 class Change:
-    """Entries to add to the list at *key* (dotted, created if absent) in the file *path*."""
+    """Entries to add to the list at *key* (dotted, created if absent) in the JSON file *path*."""
 
     path: str
     key: str
     rules: tuple[str, ...]
+
+    def apply(self, root: Path) -> None:
+        """Add the entries that are missing to the file under *root*, keeping the rest as it is."""
+        file = root / self.path
+        try:
+            # Bytes, because text mode would rewrite CRLF line endings.
+            text = file.read_bytes().decode()
+            file.write_bytes(_add_to_json_list(text, self.key, self.rules).encode())
+        except (OSError, ValueError) as exc:
+            raise UpgradeError(f"could not add to {self.key} in {self.path}: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -50,14 +65,18 @@ class Message:
 
 @dataclass(frozen=True)
 class RepoState:
-    """The repo as it is on the fetched default branch, which cfg.default_branch names."""
+    """The repo as it is at the commit *ref*.
+
+    By default that is the fetched default branch, which cfg.default_branch names.
+    """
 
     cfg: AutoLoopConfig
+    ref: str = ""
 
     def read(self, path: str) -> bytes | None:
         """Return the content of *path* (relative to the repo root), or None if it is missing."""
         repo_dir = Path(self.cfg.project_dir)
-        ref = f"refs/remotes/{default_branch_ref(self.cfg)}"
+        ref = self.ref or f"refs/remotes/{default_branch_ref(self.cfg)}"
         if not _git(repo_dir, "ls-tree", "--full-tree", ref, "--", path):
             return None
         return _git(repo_dir, "show", f"{ref}:{path}")
@@ -211,12 +230,138 @@ STEPS: dict[str, Callable[[RepoState], Change | Message | None]] = {
 }
 
 
+def _run_steps(state: RepoState) -> list[Change | Message | None]:
+    """Return the result of every step for *state*."""
+    return [step(state) for step in STEPS.values()]
+
+
+def _changes(results: list[Change | Message | None]) -> list[Change]:
+    """Return the changes in *results*: new allow rules first, then other permission changes."""
+    changes = [r for r in results if isinstance(r, Change)]
+    return sorted(changes, key=lambda c: (c.key != ALLOW_KEY, c.path != SETTINGS_PATH))
+
+
+# --- Editing JSON text ---
+
+
+_JSON_SPACE = re.compile(r"[ \t\r\n]*")
+_DECODER = json.JSONDecoder()
+
+
+@dataclass(frozen=True)
+class _Item:
+    """An entry of a JSON object or list: text[start:end], where its value begins at *value_at*."""
+
+    key: str | None
+    value: object
+    start: int
+    value_at: int
+    end: int
+
+
+def _skip_space(text: str, pos: int) -> int:
+    """Return the position of the first character from *pos* on that is not JSON whitespace."""
+    return _JSON_SPACE.match(text, pos).end()
+
+
+def _json_items(text: str, start: int) -> Iterator[_Item]:
+    """Yield the entries of the object or list that begins at text[start], in valid JSON."""
+    is_object = text[start] == "{"
+    pos = _skip_space(text, start + 1)
+    while text[pos] not in "]}":
+        item_at, key = pos, None
+        if is_object:
+            key, pos = _DECODER.raw_decode(text, pos)
+            pos = _skip_space(text, _skip_space(text, pos) + 1)  # past the colon
+        value, end = _DECODER.raw_decode(text, pos)
+        yield _Item(key, value, item_at, pos, end)
+        pos = _skip_space(text, end)
+        if text[pos] == ",":
+            pos = _skip_space(text, pos + 1)
+
+
+def _append_json(text: str, start: int, entries: list[tuple[str | None, object]]) -> str:
+    """Append (key, value) *entries* to the object or list at text[start], in the file's style.
+
+    The key is None for a list. Only the entries and the separators they need are inserted.
+    """
+    if not entries:
+        return text
+    newline = "\r\n" if "\r\n" in text else "\n"
+    first_indent = re.search(r"\n([ \t]+)\S", text)
+    unit = first_indent[1] if first_indent else "  "
+
+    # *indent* is that of the entries' own lines, or None if they share a line.
+    after = ""
+    if items := list(_json_items(text, start)):
+        insert_at = items[-1].end
+        # Repeat what separates the last two entries, or go by what precedes the only one.
+        gap = text[items[-2].end if len(items) > 1 else start + 1 : items[-1].start]
+        own_line = re.search(r"\n([ \t]*)[^\n]*$", gap)
+        indent = own_line[1] if own_line else None
+        if len(items) > 1:
+            separator = gap
+        else:
+            separator = f",{gap}" if own_line else ", "
+        before = separator
+    else:
+        insert_at = start + 1
+        space = text[insert_at : _skip_space(text, insert_at)]
+        line = text[text.rfind("\n", 0, start) + 1 : start]
+        # Use separate lines unless the empty container is inside something written on one line.
+        if "\n" in space or re.fullmatch(r'[ \t]*("(?:[^"\\]|\\.)*"\s*:\s*)?', line):
+            outer = re.match(r"[ \t]*", line)[0]
+            indent = outer + unit
+            before, separator = newline + indent, f",{newline}{indent}"
+            after = "" if "\n" in space else newline + outer
+        else:
+            indent, before, separator = None, "", ", "
+
+    def render(key: str | None, value: object) -> str:
+        if indent is None:
+            rendered = json.dumps(value, ensure_ascii=False)
+        else:
+            rendered = json.dumps(value, ensure_ascii=False, indent=unit)
+            rendered = rendered.replace("\n", newline + indent)
+        return rendered if key is None else f"{json.dumps(key, ensure_ascii=False)}: {rendered}"
+
+    added = separator.join(render(key, value) for key, value in entries)
+    return text[:insert_at] + before + added + after + text[insert_at:]
+
+
+def _add_to_json_list(text: str, key: str, rules: tuple[str, ...]) -> str:
+    """Return the JSON *text* with the missing *rules* appended to the list at the dotted *key*.
+
+    Objects and lists on the way that don't exist are created. Everything already in the text
+    stays as it is. Raises ValueError if the text is not JSON or has another shape.
+    """
+    bom = "\ufeff"
+    json.loads(text.removeprefix(bom))
+    start = _skip_space(text, len(bom) if text.startswith(bom) else 0)
+    names = key.split(".")
+    for depth, name in enumerate(names):
+        if text[start] != "{":
+            raise ValueError(f"the parent of `{name}` is not an object")
+        found = [item for item in _json_items(text, start) if item.key == name]
+        if not found:
+            value: object = list(rules)
+            for inner in reversed(names[depth + 1 :]):
+                value = {inner: value}
+            return _append_json(text, start, [(name, value)])
+        # JSON parsers use the last of any duplicate keys.
+        start = found[-1].value_at
+    if text[start] != "[":
+        raise ValueError(f"`{key}` is not a list")
+    existing = [item.value for item in _json_items(text, start)]
+    return _append_json(text, start, [(None, rule) for rule in rules if rule not in existing])
+
+
 # --- Preview ---
 
 
 def format_preview(cfg: AutoLoopConfig, results: list[Change | Message | None]) -> str:
     """Return the preview text for the step *results*."""
-    changes = [r for r in results if isinstance(r, Change)]
+    changes = _changes(results)
     messages = [r for r in results if isinstance(r, Message)]
     lines = [
         f"autoloop {__version__}",
@@ -237,20 +382,92 @@ def format_preview(cfg: AutoLoopConfig, results: list[Change | Message | None]) 
             lines.append(f"  {message.path} {message.text}")
             lines += [f"    {line}" for line in message.paste.splitlines()]
         lines.append("")
-    if changes or messages:
-        lines.append("This is a preview. Nothing was changed.")
-    else:
+    if not changes and not messages:
         lines.append("Nothing to do.")
     return "\n".join(lines)
 
 
-def run_upgrade(repo_dir: Path) -> int:
-    """Print the upgrade preview for the repo at *repo_dir*; return the exit code."""
+# --- Pull request ---
+
+
+def _rule_meaning(rule: str) -> str:
+    """Say what the allow rule *rule* lets agents do."""
+    if meaning := RULE_MEANINGS.get(rule):
+        return meaning
+    if match := re.fullmatch(r"Bash\((.*)\)", rule, re.DOTALL):
+        return f"run commands that match `{match[1]}`"
+    return f"use `{rule}`"
+
+
+def format_pr_body(changes: list[Change]) -> str:
+    """Return the pull request body for *changes*, starting with any new allow rules."""
+    lines = []
+    allowed = [rule for change in changes if change.key == ALLOW_KEY for rule in change.rules]
+    if allowed:
+        lines += ["## Permission changes", "", "Merging this gives agents more access:", ""]
+        lines += [f"- `{rule}` lets agents {_rule_meaning(rule)}." for rule in allowed]
+        lines.append("")
+    lines += ["## All changes", ""]
+    for change in changes:
+        rules = ", ".join(f"`{rule}`" for rule in change.rules)
+        lines.append(f"- `{change.path}`: add {rules} to `{change.key}`")
+    lines += ["", f"Opened by `autoloop upgrade` (autoloop {__version__})."]
+    return "\n".join(lines)
+
+
+def _publish(cfg: AutoLoopConfig, changes: list[Change]) -> str | None:
+    """Open a pull request with *changes* and return its URL, or None if nothing changed."""
+
+    def apply_changes(worktree: Path) -> None:
+        # The default branch may have moved on since the preview. Only publish what it showed.
+        state = RepoState(replace(cfg, project_dir=str(worktree)), ref="HEAD")
+        if _changes(_run_steps(state)) != changes:
+            raise UpgradeError(
+                f"{default_branch_ref(cfg)} changed since the preview. Run `autoloop upgrade` again."
+            )
+        for change in changes:
+            change.apply(worktree)
+
+    body = format_pr_body(changes)
+    return open_repo_pr(cfg, UPGRADE_BRANCH, PR_TITLE, PR_TITLE, body, apply_changes)
+
+
+def _confirm() -> bool:
+    """Ask whether to open the pull request; anything but yes, or no input at all, means no."""
+    try:
+        answer = input("Open a pull request with these changes? [y/N] ")
+    except EOFError:
+        print()
+        return False
+    return answer.strip().lower() in ("y", "yes")
+
+
+def run_upgrade(repo_dir: Path, *, dry_run: bool = False, yes: bool = False) -> int:
+    """Preview the upgrade of the repo at *repo_dir* and, once confirmed, open a pull request.
+
+    *yes* skips the question. *dry_run* stops after the preview, even with *yes*. Returns the
+    exit code.
+    """
     try:
         state = load_state(repo_dir)
-        results = [step(state) for step in STEPS.values()]
-    except UpgradeError as exc:
+        results = _run_steps(state)
+        print(format_preview(state.cfg, results))
+        if dry_run:
+            if any(results):
+                print("This is a preview. Nothing was changed.")
+            return 0
+        changes = _changes(results)
+        if not changes:
+            return 0
+        if url := _find_open_pr(state.cfg, UPGRADE_BRANCH, repo_dir):
+            print(f"An upgrade pull request is already open: {url}")
+            return 0
+        if not yes and not _confirm():
+            print("Nothing was changed.")
+            return 0
+        url = _publish(state.cfg, changes)
+    except (UpgradeError, RepoPRError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    print(format_preview(state.cfg, results))
+    print(f"Pull request: {url}" if url else "Nothing was changed.")
     return 0
