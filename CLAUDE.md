@@ -40,4 +40,4 @@ uv run ruff format .       # auto-format
 - No real person or company names in test data
 - Commit messages follow conventional commits: `feat:`, `fix:`, `chore:`, `docs:`
 - Always create a feature branch from main before implementing. Never commit directly to main.
-- CI runs on Ubuntu only, except for releases. Title a release PR `chore: release vX.Y.Z` to add the macOS run. It isn't a required check: don't tag until macOS has passed on the commit being released. To test any commit on both, run `gh workflow run ci.yml -f ref=<commit>`.
+- CI runs on Ubuntu only, except for releases. Title a release PR `chore: release vX.Y.Z` to add the macOS run. It isn't a required check: don't tag until macOS has passed on the commit being released. To test any commit on both, run `gh workflow run ci.yml -f ref=<commit>`. The `macos-check` label starts nothing by itself: it reminds maintainers to run that command on the merge commit of a PR that could behave differently on a Mac (see `CONTRIBUTING.md`).

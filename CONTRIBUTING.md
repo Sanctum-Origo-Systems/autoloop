@@ -51,9 +51,25 @@ AI-assisted pull requests are fine; autoloop is built that way too. Read and tes
 ## What happens next
 
 - For a first-time contributor, GitHub holds the automated checks until a maintainer approves them.
-- The checks run on Ubuntu. macOS is tested before each release, so mention it if your change could behave differently there.
+- The checks run on Ubuntu. If your change could behave differently on a Mac, see [macOS](#macos).
 - A maintainer reviews every outside pull request and makes the final decision. We may ask for changes, or finish small gaps in a follow-up.
 - Merges go through a queue, so an approved pull request can take a little while to land.
+
+## macOS
+
+The automatic checks include macOS only for releases, so a problem that only shows on a Mac can reach `main` unnoticed. The `macos-check` label marks the pull requests where that is most likely.
+
+- **What it does:** it reminds maintainers to test on macOS after the merge. The label doesn't start a run, and it doesn't hold up the merge.
+- **Which changes get it:** any that could behave differently on a Mac, such as starting or stopping processes, signals, sockets, file handling, scheduling, or code that checks the platform.
+- **Who adds it:** a maintainer. Contributors can't add labels, so if your change is one of these, say so in the pull request.
+
+After a labelled pull request is merged, a maintainer runs the tests on the merge commit:
+
+```bash
+gh workflow run ci.yml -f ref=<merge commit>
+```
+
+If that run fails, no release is cut until the problem is fixed.
 
 ## License
 
