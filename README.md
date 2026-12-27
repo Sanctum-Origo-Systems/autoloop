@@ -138,9 +138,10 @@ If you use the MCP server, include the `mcp` extra when you upgrade: `uv tool in
 
 If running on a VPS with systemd timers, reinstall there too and restart any Claude Code sessions in tmux to pick up the new MCP tools.
 
-After upgrading, run `autoloop upgrade` in each repo set up earlier. It previews the changes that repo's files need, because `autoloop init` never rewrites existing files, and offers to open a pull request with them:
+**Then run `autoloop upgrade` in each repo set up earlier.** `autoloop init` never rewrites an existing file, so a new release can need changes in repos you already use. `autoloop upgrade` finds them, shows them, and offers to open one pull request. It doesn't install autoloop itself, so install the new version first.
 
 ```
+$ autoloop upgrade
 autoloop <version>
 Repo: owner/repo
 Default branch: main
@@ -148,27 +149,49 @@ Default branch: main
 Will change:
   .claude/settings.json
     add to permissions.allow: Bash(git rm *)  GIVES AGENTS MORE ACCESS
+  autoloop.toml
+    add "external" to triage_labels
+  .github/workflows/autoloop-cleanup.yml
+    skip review-queue on pull requests from forks
+    pin v0.21.0 -> v<version> (2 places)
+  GitHub
+    create the label "external"
 
-Open a pull request with these changes? [y/N]
+Left alone:
+  autoloop.toml
+    impl_model = "claude-opus-5-5" (the default is now claude-opus-5-6)
+
+Create the label "external" on GitHub now, and open a pull request with the rest? [y/N]
 ```
 
-- Answer `y` or `yes` to open the pull request. Any other answer changes nothing. `--yes` still prints the preview but doesn't ask. `--dry-run` only prints the preview, even with `--yes`.
-- The pull request comes from the branch `chore/autoloop-upgrade`. If it adds `permissions.allow` rules, its description starts with a `Permission changes` section that says what each one lets agents do. If a pull request from that branch is already open, the command prints its URL and stops.
-- It fetches the default branch and reads `autoloop.toml` and `.claude/settings.json` from there, so local edits and unmerged branches don't count. It commits in a temporary worktree, so your checkout is not touched. Only the missing rules are inserted, and the rest of the file keeps its formatting.
-- So far it checks two things. The notes below list the other manual steps.
-  - Agents may delete files with `git rm`. It proposes `Bash(git rm *)` unless a rule in `permissions.allow` already allows that, or one in `permissions.deny` or `permissions.ask` covers it.
-  - `permissions.deny` has the rules that `autoloop init` writes, such as `Bash(git push*)`. It proposes the ones that no equivalent or broader rule covers. A deny rule beats an allow rule, so a rule that would block something in your `permissions.allow` or `permissions.ask` is left out, and the preview names both rules so you can decide.
-- If it can't make sense of `.claude/settings.json`, for example because it is invalid JSON, it prints the rules to paste instead.
-- `Left alone` lists `impl_model`, `review_model` and `triage_model` when `autoloop.toml` sets them to something other than the installed default, for example `impl_model = "claude-opus-5-5" (the default is now claude-opus-5-6)`. It is information only: these values are never changed.
-- To turn a step off for a repo, name it in `[upgrade] skip` in `autoloop.toml` and merge that to the default branch. The step then never runs and prints nothing. The steps so far are `git-rm-rule` and `deny-rules`:
+- **Nothing changes without a yes.** Any answer but `y` or `yes` changes nothing. `--yes` shows the same preview but doesn't ask. `--dry-run` only shows it, even with `--yes`.
+- **Your checkout is not touched.** The command reads the files from the default branch on GitHub, so local edits and unmerged branches don't count. It commits in a temporary worktree and pushes the branch `chore/autoloop-upgrade`. If a pull request from that branch is already open, it prints its URL and stops.
+- **New permissions are shown first**, in the preview and in the pull request, whose description then starts with a `Permission changes` section. Merging it is what gives agents that access.
+- **It only adds what is missing**, and keeps your comments and formatting. `Left alone` lists models you set that differ from the defaults. They are never changed.
+- **`Needs a person`** lists what it won't edit by itself, with the text to paste: a file in a layout it doesn't recognise, a rule that would block something you allowed, or a missing `review-queue` job.
+- **Missing labels are created right away**, because they aren't part of a pull request. An existing label keeps its colour and description.
 
-  ```toml
-  [upgrade]
-  skip = ["git-rm-rule"]
-  ```
-- It exits 0 whether or not there are changes to make, and non-zero if the fetch fails, `autoloop.toml` is missing or invalid on the default branch, `skip` names an unknown step, or the pull request can't be opened. The unknown-step error lists the valid names.
+| Step | What it does |
+|------|--------------|
+| `git-rm-rule` | Lets agents delete files with `git rm`, unless a rule in `permissions` already covers it |
+| `deny-rules` | Adds the `permissions.deny` rules that `autoloop init` writes, such as `Bash(git push*)`. One that would block something in your `permissions.allow` or `permissions.ask` is left out, and both rules are named |
+| `external-label` | Creates the `external` label, and adds it to `triage_labels` if `autoloop.toml` sets that list |
+| `fork-condition` | Adds the `if:` line that skips the `review-queue` job on pull requests from forks. A job with its own `if:` is left alone |
+| `workflow-pins` | Raises older `vX.Y.Z` pins of autoloop in the cleanup workflow to the installed version, once that is released. Pins on `main`, a branch or a commit stay |
+| `review-queue-job` | Prints the job to add by hand if the cleanup workflow has none |
 
-**Upgrading to v0.26.0 from an earlier release:** `autoloop init` never rewrites existing files, so two steps are by hand in each repo set up earlier:
+To turn a step off for a repo, name it in `autoloop.toml` on the default branch. An unknown name is an error that lists the valid ones:
+
+```toml
+[upgrade]
+skip = ["git-rm-rule"]
+```
+
+The command exits 0 whether or not there is anything to do. It exits non-zero if GitHub can't be reached, `autoloop.toml` is missing or invalid, or a change fails. If GitHub refuses the push because your token can't change workflow files, run `gh auth refresh -s workflow` and try again.
+
+The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
+
+**Upgrading to v0.26.0 from an earlier release:** `autoloop upgrade` does these two steps for you. By hand, in each repo set up earlier:
 
 - **`external` label:** use it for issues that someone outside the project is working on. Create it with `gh label create external --color 1D76DB --description "External contribution"`. If your `autoloop.toml` sets `triage_labels`, add `"external"` to that list, or triage will still pick those issues up. Batch `implement` runs skip the label without any setting.
 - **Pull requests from forks:** if the cleanup workflow has a `review-queue` job, add the `if:` condition shown under v0.21.0 below. Without it, the job fails on every pull request from a fork.

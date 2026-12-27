@@ -1397,3 +1397,9 @@ def test_second_run_after_the_merge_finds_nothing(repo, commands, monkeypatch, c
     assert _run_cli(monkeypatch, "--yes") == 0
     assert "Nothing to do." in capsys.readouterr().out
     commands.assert_nothing_published()
+
+
+def test_readme_lists_every_step():
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    documented = [name for name in upgrade.STEPS if f"| `{name}` | " in readme]
+    assert documented == list(upgrade.STEPS)
