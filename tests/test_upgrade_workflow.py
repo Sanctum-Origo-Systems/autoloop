@@ -1,6 +1,7 @@
 """Tests for the workflow steps of `autoloop upgrade`."""
 
-# ruff: noqa: F811 (tests take the imported fixtures as arguments)
+# `commands` and `repo` are fixtures, which ruff takes for unused and redefined names.
+# ruff: noqa: F401, F811
 
 from __future__ import annotations
 
@@ -33,7 +34,7 @@ from autoloop.upgrade_workflow import (
     raise_pins,
     review_queue_paste,
 )
-from tests.test_upgrade import (  # commands and repo are fixtures
+from tests.test_upgrade import (
     BRANCH,
     PR_URL,
     TOML,
@@ -44,6 +45,8 @@ from tests.test_upgrade import (  # commands and repo are fixtures
     _publish,
     _run_cli,
     _settings,
+    commands,
+    repo,
 )
 
 VERSION = "0.27.0"
