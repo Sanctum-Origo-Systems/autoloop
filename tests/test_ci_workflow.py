@@ -21,6 +21,27 @@ def _read_ci():
     return CI_WORKFLOW.read_text()
 
 
+def _read_triggers():
+    """Map each event in the `on:` block to the stripped lines nested under it."""
+    lines = _read_ci().splitlines()
+    assert "on:" in lines, "CI workflow triggers must be a block mapping under 'on:'"
+    triggers = {}
+    event = None
+    for line in lines[lines.index("on:") + 1 :]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0:
+            break
+        if indent == 2:
+            event = stripped
+            triggers[event] = []
+        else:
+            triggers[event].append(stripped)
+    return triggers
+
+
 def test_ci_workflow_exists():
     assert CI_WORKFLOW.exists()
 
@@ -67,9 +88,17 @@ def test_ci_runs_ruff_format_check():
     assert "ruff format --check" in content
 
 
-def test_ci_triggers_on_merge_group():
-    content = _read_ci()
-    assert "merge_group" in content
+def test_ci_push_trigger_limited_to_main():
+    # An unfiltered push trigger duplicates every pull_request and merge_group run (#642).
+    assert _read_triggers().get("push:") == ["branches: [main]"]
+
+
+def test_ci_triggers_on_pull_request_without_filter():
+    assert _read_triggers().get("pull_request:") == []
+
+
+def test_ci_triggers_on_merge_group_without_filter():
+    assert _read_triggers().get("merge_group:") == []
 
 
 # --- check-path-cwd gate ---
