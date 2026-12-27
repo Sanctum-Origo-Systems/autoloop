@@ -384,6 +384,12 @@ def test_nothing_proposed_when_allowed_or_denied(rule, section):
     assert git_rm_rule(FakeState(_settings(**{section: ["Read", rule]}))) is None
 
 
+@pytest.mark.parametrize("rule", ["Bash(git rm *)", "Bash(git rm)", "Bash(git:*)"])
+def test_nothing_proposed_when_user_wants_to_be_asked(rule):
+    settings = json.dumps({"permissions": {"allow": ["Read"], "ask": [rule]}})
+    assert git_rm_rule(FakeState(settings)) is None
+
+
 def test_nothing_proposed_when_bare_command_denied():
     assert git_rm_rule(FakeState(_settings(deny=["Bash(git rm)"]))) is None
 
@@ -415,6 +421,7 @@ def test_change_proposed_when_not_covered(settings):
         ('{"permissions": {"allow": null}}', "`permissions.allow` that is not a list"),
         ('{"permissions": {"allow": [1]}}', "`permissions.allow` that is not a list"),
         ('{"permissions": {"deny": "Bash"}}', "`permissions.deny` that is not a list"),
+        ('{"permissions": {"ask": "Bash"}}', "`permissions.ask` that is not a list"),
     ],
 )
 def test_message_for_unrecognised_settings(settings, reason):

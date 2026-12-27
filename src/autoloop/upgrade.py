@@ -148,8 +148,8 @@ class _UnrecognisedSettings(Exception):
     """.claude/settings.json is missing or has a shape the steps don't know."""
 
 
-def _permission_rules(state: RepoState) -> tuple[list[str], list[str]]:
-    """Return the allow and deny rules of .claude/settings.json; an absent list is empty."""
+def _permission_rules(state: RepoState) -> tuple[list[str], list[str], list[str]]:
+    """Return the allow, deny and ask rules of .claude/settings.json; an absent list is empty."""
     content = state.read(SETTINGS_PATH)
     if content is None:
         raise _UnrecognisedSettings("is missing on the default branch")
@@ -163,12 +163,12 @@ def _permission_rules(state: RepoState) -> tuple[list[str], list[str]]:
     if not isinstance(permissions, dict):
         raise _UnrecognisedSettings("has a `permissions` that is not an object")
     lists = []
-    for name in ("allow", "deny"):
+    for name in ("allow", "deny", "ask"):
         rules = permissions.get(name, [])
         if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
             raise _UnrecognisedSettings(f"has a `permissions.{name}` that is not a list of rules")
         lists.append(rules)
-    return lists[0], lists[1]
+    return lists[0], lists[1], lists[2]
 
 
 def _rule_matches(rule: str, command: str) -> bool:
@@ -189,16 +189,17 @@ _GIT_RM_ANY_FILE = "git rm \0"
 
 
 def git_rm_rule(state: RepoState) -> Change | Message | None:
-    """Let agents delete files with `git rm`, unless the repo already allows or denies it."""
+    """Let agents delete files with `git rm`, unless the repo already has a rule for it."""
     try:
-        allow, deny = _permission_rules(state)
+        allow, deny, ask = _permission_rules(state)
     except _UnrecognisedSettings as exc:
         text = f"{exc}. Fix that, then add this to {ALLOW_KEY}:"
         return Message(SETTINGS_PATH, text, json.dumps(GIT_RM_RULE))
     if any(_rule_matches(rule, _GIT_RM_ANY_FILE) for rule in allow):
         return None
-    # `Bash(git rm)` only denies the bare command, but it still shows what the user wants.
-    if any(_rule_matches(rule, cmd) for rule in deny for cmd in (_GIT_RM_ANY_FILE, "git rm")):
+    # `Bash(git rm)` only covers the bare command, but it still shows what the user wants.
+    chosen = deny + ask
+    if any(_rule_matches(rule, cmd) for rule in chosen for cmd in (_GIT_RM_ANY_FILE, "git rm")):
         return None
     return Change(SETTINGS_PATH, ALLOW_KEY, (GIT_RM_RULE,))
 

@@ -153,7 +153,7 @@ This is a preview. Nothing was changed.
 ```
 
 - It is read-only: it fetches the default branch and reads `autoloop.toml` and `.claude/settings.json` from there, so local edits and unmerged branches don't count. Your checkout is not touched. For now, `autoloop upgrade` without the flag does the same, so make the listed changes by hand.
-- So far it checks one thing: that agents may delete files with `git rm`. It proposes `Bash(git rm *)` unless a rule in `permissions.allow` already allows that, or one in `permissions.deny` forbids it. The notes below list the other manual steps.
+- So far it checks one thing: that agents may delete files with `git rm`. It proposes `Bash(git rm *)` unless a rule in `permissions.allow` already allows that, or one in `permissions.deny` or `permissions.ask` covers it. The notes below list the other manual steps.
 - If it can't make sense of `.claude/settings.json`, for example because it is invalid JSON, it prints the rule to paste instead.
 - It exits 0 whether or not there are changes to make, and non-zero if the fetch fails or `autoloop.toml` is missing or invalid on the default branch.
 
