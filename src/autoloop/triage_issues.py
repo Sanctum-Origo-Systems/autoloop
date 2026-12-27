@@ -22,6 +22,8 @@ from autoloop.create_issue import build_issue_body
 from autoloop.implement_issue import detect_issue_type, parse_spec_references, read_conventions
 from autoloop.review_queue import _DEPENDS_ON_RE, parse_dependency_numbers
 
+PRIORITY_LABELS = ("p0", "p1", "p2", "p3")
+
 
 def build_triage_prompt(cfg: AutoLoopConfig) -> str:
     """Build the triage prompt with config-supplied thresholds and commands."""
@@ -218,6 +220,27 @@ def _extract_parent_dependency_numbers(body: str) -> list[int]:
         if int(n) not in numbers:
             numbers.append(int(n))
     return numbers
+
+
+def inherited_labels(parent_labels: list[dict] | None, cfg: AutoLoopConfig) -> list[str]:
+    """Return the parent's label names that a sub-issue should be created with.
+
+    Labels describing the parent's own triage state (including priority) are left out.
+    ``blocked`` is left out too: it is added in a separate step after creation.
+    """
+    skip = {*cfg.triage_labels, REVIEW_QUEUE_LABEL, *PRIORITY_LABELS, "blocked"}
+    names = [lbl.get("name", "") for lbl in (parent_labels or [])]
+    return [name for name in names if name and name not in skip]
+
+
+def _label_args(labels: list[str]) -> list[str]:
+    """Build ``--label`` arguments for gh, which parses each value as a CSV row."""
+    args: list[str] = []
+    for name in labels:
+        if "," in name or '"' in name:
+            name = '"' + name.replace('"', '""') + '"'
+        args += ["--label", name]
+    return args
 
 
 def last_sub_issues(decomposition: list[dict], step_to_issue: dict[int, int]) -> list[int]:
@@ -1223,6 +1246,8 @@ def create_sub_issues_by_step(
     """Create sub-issues from a decomposition; map each created step's order to its issue."""
     parent_type = detect_issue_type(parent_summary)
     parent_deps = _filter_open_issues(_extract_parent_dependency_numbers(parent_summary), cfg)
+    spec_lines = [f"Spec: {ref}" for ref in parse_spec_references(parent_summary)]
+    label_args = _label_args(inherited_labels(parent_labels, cfg))
     parent_is_blocked = any(lbl.get("name") == "blocked" for lbl in (parent_labels or []))
     step_to_issue: dict[int, int] = {}
     for step in result.get("decomposition", []):
@@ -1258,7 +1283,7 @@ def create_sub_issues_by_step(
             extra_criteria=extra_criteria,
             hints=f"Sub-issue of #{parent_number}. {why}".strip(),
             deps=deps,
-            context=f"Parent issue: #{parent_number}",
+            context="\n".join([f"Parent issue: #{parent_number}", *spec_lines]),
         )
 
         proc = subprocess.run(
@@ -1272,6 +1297,7 @@ def create_sub_issues_by_step(
                 step["title"],
                 "--body",
                 body,
+                *label_args,
             ],
             capture_output=True,
             text=True,

@@ -5445,3 +5445,135 @@ def test_evaluate_issue_without_claude_md_puts_note_in_prompt(tmp_path, monkeypa
 
     assert verdict["verdict"] == "ready"
     assert f"CLAUDE.md:\n{NO_CONVENTIONS_NOTE}" in captured["prompt"]
+
+
+# --- Sub-issues keep the parent's Spec: lines and labels (#635) ---
+
+
+_SPEC_PARENT_BODY = (
+    "## Summary\nfeat: jump\n\nSpec: SPEC.md#jumping\nSpec: SPEC.md#landing\n\nDepends on: #7\n"
+)
+_JUMP_STEP = {"order": 1, "title": "feat: jump", "files": ["src/fox/jump.py"]}
+
+
+def _split_issue(monkeypatch, body: str, labels: list[dict] | None) -> list[list[str]]:
+    """Split a parent into one sub-issue and return every command that was run."""
+    from autoloop.triage_issues import create_sub_issues_by_step
+
+    calls: list[list[str]] = []
+    fake = _fake_gh_with_open_issues([], calls)
+    monkeypatch.setattr("autoloop.triage_issues._filter_open_issues", lambda nums, cfg: nums)
+    monkeypatch.setattr(
+        "autoloop.triage_issues.suggest_sub_issue_fields", lambda *args, **kwargs: None
+    )
+    with patch("autoloop.triage_issues.subprocess.run", side_effect=fake):
+        create_sub_issues_by_step(
+            42, {"decomposition": [_JUMP_STEP]}, _cfg(repo="acme/widgets"), body, labels
+        )
+    return calls
+
+
+def _created_body(call: list[str]) -> str:
+    return call[call.index("--body") + 1]
+
+
+def _created_labels(call: list[str]) -> list[str]:
+    return [call[i + 1] for i, arg in enumerate(call) if arg == "--label"]
+
+
+def _named(*names: str) -> list[dict]:
+    return [{"name": name} for name in names]
+
+
+def test_inherited_labels_skips_triage_state():
+    from autoloop.triage_issues import inherited_labels
+
+    state = ["ready", "needs-decomposition", "needs-human", "in-progress", "review-queue"]
+    labels = _named("security", *state, "p0", "p1", "p2", "p3", "blocked", "enhancement")
+
+    assert inherited_labels(labels, _cfg()) == ["security", "enhancement"]
+    assert inherited_labels(None, _cfg()) == []
+
+
+def test_inherited_labels_uses_configured_triage_labels():
+    from autoloop.triage_issues import inherited_labels
+
+    cfg = _cfg(triage_labels=["triaged"])
+    assert inherited_labels(_named("triaged", "security"), cfg) == ["security"]
+
+
+def test_label_args_quotes_names_gh_would_split():
+    from autoloop.triage_issues import _label_args
+
+    assert _label_args(["needs owner", "a11y, i18n", 'say "hi"']) == [
+        "--label",
+        "needs owner",
+        "--label",
+        '"a11y, i18n"',
+        "--label",
+        '"say ""hi"""',
+    ]
+
+
+def test_sub_issue_keeps_parent_spec_lines_and_labels(monkeypatch):
+    from autoloop.implement_issue import parse_spec_references
+
+    calls = _split_issue(
+        monkeypatch, _SPEC_PARENT_BODY, _named("enhancement", "needs-owner-review", "p1")
+    )
+
+    assert len(calls) == 1  # labels are set by the create call, not added afterwards
+    body = _created_body(calls[0])
+    assert "\nSpec: SPEC.md#jumping\nSpec: SPEC.md#landing\n" in body
+    assert parse_spec_references(body) == parse_spec_references(_SPEC_PARENT_BODY)
+    assert _depends_on_lines(body) == ["Depends on: #7"]
+    assert _extract_parent_number(body) == "42"
+    assert _created_labels(calls[0]) == ["enhancement", "needs-owner-review"]
+
+
+def test_sub_issue_of_plain_parent_has_no_spec_lines_or_labels(monkeypatch):
+    calls = _split_issue(monkeypatch, "## Summary\nfeat: jump", None)
+
+    assert len(calls) == 1
+    body = _created_body(calls[0])
+    assert calls[0] == [
+        *["gh", "issue", "create", "--repo", "acme/widgets"],
+        *["--title", "feat: jump", "--body", body],
+    ]
+    assert "Spec:" not in body
+    assert "## Context\nParent issue: #42\n\n## Story Points" in body
+
+
+def test_splitting_sub_issue_again_keeps_spec_lines_and_labels(monkeypatch):
+    from autoloop.implement_issue import parse_spec_references
+
+    labels = _named("enhancement", "needs-owner-review")
+    first = _split_issue(monkeypatch, _SPEC_PARENT_BODY, labels)[0]
+    second = _split_issue(monkeypatch, _created_body(first), _named(*_created_labels(first)))[0]
+
+    assert parse_spec_references(_created_body(second)) == ["SPEC.md#jumping", "SPEC.md#landing"]
+    assert _created_labels(second) == ["enhancement", "needs-owner-review"]
+
+
+def test_blocked_is_still_added_after_creation(monkeypatch):
+    create, edit = _split_issue(monkeypatch, "## Summary\nx", _named("blocked", "security"))
+
+    assert _created_labels(create) == ["security"]
+    assert edit[:4] == ["gh", "issue", "edit", "601"]
+    assert edit[edit.index("--add-label") + 1] == "blocked"
+
+
+def test_sub_issue_resolves_same_context_block_as_parent(monkeypatch, tmp_path):
+    from autoloop import implement_issue
+
+    (tmp_path / "SPEC.md").write_text(
+        "# Fox\n\n## Jumping\nThe fox jumps.\n\n## Landing\nThe fox lands.\n"
+    )
+    monkeypatch.setattr(implement_issue.cfg, "context_paths", ["SPEC.md"])
+    body = _created_body(_split_issue(monkeypatch, _SPEC_PARENT_BODY, None)[0])
+
+    block = implement_issue.build_context_block(body, tmp_path)
+
+    assert "The fox jumps." in block
+    assert "The fox lands." in block
+    assert block == implement_issue.build_context_block(_SPEC_PARENT_BODY, tmp_path)
