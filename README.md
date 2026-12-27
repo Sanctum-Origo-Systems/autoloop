@@ -17,7 +17,7 @@ Config-driven AI pipeline that triages GitHub issues, implements them via Claude
 ## TLDR: First PR in 5 Minutes
 
 ```bash
-uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.25.0
+uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.26.0
 cd your-repo
 autoloop init --repo your-org/your-repo --verify-cmd "npm test"
 autoloop doctor                           # verify environment
@@ -97,7 +97,7 @@ Most users start local. Graduate to unattended when you trust it.
 
 ### As a CLI tool (recommended)
 
-Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.25.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
+Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.26.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
 
 ```bash
 uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@<tag>
@@ -136,6 +136,18 @@ Verify: `autoloop version`
 If you use the MCP server, include the `mcp` extra when you upgrade: `uv tool install --force "autoloop[mcp] @ git+https://github.com/Sanctum-Origo-Systems/autoloop@v<new-version>"`. `--force` rebuilds the tool environment with only the extras you name, so leaving it out removes `fastmcp` and `autoloop-mcp` stops starting.
 
 If running on a VPS with systemd timers, reinstall there too and restart any Claude Code sessions in tmux to pick up the new MCP tools.
+
+**Upgrading to v0.26.0 from an earlier release:** `autoloop init` never rewrites existing files, so two steps are by hand in each repo set up earlier:
+
+- **`external` label:** use it for issues that someone outside the project is working on. Create it with `gh label create external --color 1D76DB --description "External contribution"`. If your `autoloop.toml` sets `triage_labels`, add `"external"` to that list, or triage will still pick those issues up. Batch `implement` runs skip the label without any setting.
+- **Pull requests from forks:** if the cleanup workflow has a `review-queue` job, add the `if:` condition shown under v0.21.0 below. Without it, the job fails on every pull request from a fork.
+
+Four things change without any setting:
+
+- `implement` doesn't build an issue that someone else's open pull request already closes, or when GitHub can't say. A batch run moves on to the next issue; `--issue N` stops, and `--ignore-open-prs` overrides that.
+- `Depends on:`, `**Files:**` and `Spec:` lines inside code blocks are treated as examples and ignored, and so is a `Depends on:` line in inline code. Write real ones as plain text.
+- `fix-pr` resolves up to 10 conflicting commits in one rebase, with one Claude call for each, so a badly conflicted PR can cost more than before.
+- If you use `[mutation] mode = "changed-lines"`, each mutant's test run may use at most 4096 MB. Raise `mutation.memory_limit` if your test suite needs more, because a mutant over the limit counts as killed. `0` turns the limit off.
 
 **Upgrading to v0.25.0 from an earlier release:** three things change without any setting. The default `impl_model` is now `claude-opus-5-6`, and `review_model` follows it; a repo whose `autoloop.toml` or `AUTOLOOP_IMPL_MODEL` names a model keeps that one. Update the `claude` CLI first (tested on v2.1.358). `max_pr_review_rounds` now counts fixes, with a closing review after the last one, so the default of 3 allows 3 fixes and 4 reviews instead of 2 and 3; set it to 2 to keep the old limit. `0` or a negative number is refused. If you use `auto_merge`, a PR now merges only when its last review passed and neither it nor its issue is labelled `needs-human`; list any other blocking labels in `auto_merge_block_labels`.
 
