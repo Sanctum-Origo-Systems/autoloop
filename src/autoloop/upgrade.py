@@ -18,7 +18,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from autoloop import __version__
-from autoloop.config import AutoLoopConfig, default_branch_name, default_branch_ref
+from autoloop.config import (
+    AutoLoopConfig,
+    default_branch_name,
+    default_branch_ref,
+    parse_upgrade_skip,
+)
 from autoloop.init import DENY_LIST
 from autoloop.repo_pr import RepoPRError, _find_open_pr, open_repo_pr
 
@@ -33,6 +38,7 @@ UPGRADE_BRANCH = "chore/autoloop-upgrade"
 PR_TITLE = f"chore: upgrade autoloop files to v{__version__}"
 # What an allow rule that a step adds lets agents do, for the pull request body.
 RULE_MEANINGS = {GIT_RM_RULE: "delete tracked files with `git rm`"}
+MODEL_KEYS = ("impl_model", "review_model", "triage_model")
 
 
 class UpgradeError(Exception):
@@ -118,8 +124,9 @@ def _origin_default_branch(repo_dir: Path) -> str:
 def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
     """Fetch *branch*, updating only origin/<branch>, and read autoloop.toml from it.
 
-    The returned state's cfg only has the fields that name the repo: repo, project_dir and
-    default_branch. The last is what autoloop.toml sets, or *branch* if it sets none.
+    The returned state's cfg only has the fields that name the repo (repo, project_dir and
+    default_branch), the models and upgrade_skip. default_branch is what autoloop.toml sets, or
+    *branch* if it sets none. The models ignore environment variables.
     """
     # The explicit refspec updates origin/<branch> even in a single-branch clone.
     _git(
@@ -140,9 +147,15 @@ def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
         raise UpgradeError(
             f"{CONFIG_PATH} on {default_branch_ref(cfg)} is not valid TOML: {exc}"
         ) from exc
-    for key in ("repo", "default_branch"):
+    for key in ("repo", "default_branch", *MODEL_KEYS):
         if not isinstance(data.get(key, ""), str):
             raise UpgradeError(f"{key} in {CONFIG_PATH} must be a string")
+    try:
+        cfg.upgrade_skip = parse_upgrade_skip(data)
+    except ValueError as exc:
+        raise UpgradeError(f"{CONFIG_PATH} on {default_branch_ref(cfg)}: {exc}") from exc
+    for key in MODEL_KEYS:
+        setattr(cfg, key, data.get(key, getattr(cfg, key)))
     # The same precedence as load_config().
     cfg.repo = os.environ.get("AUTOLOOP_REPO") or data.get("repo", cfg.repo)
     cfg.default_branch = data.get("default_branch") or branch
@@ -307,9 +320,20 @@ STEPS: dict[str, Callable[[RepoState], Change | Message | list[Change | Message]
 
 
 def _run_steps(state: RepoState) -> list[Change | Message | None]:
-    """Return the results of every step for *state* in one flat list."""
+    """Return the results of every step that `[upgrade] skip` doesn't name, in one flat list.
+
+    Raises UpgradeError if it names a step that doesn't exist.
+    """
+    skip = state.cfg.upgrade_skip
+    if unknown := [name for name in skip if name not in STEPS]:
+        raise UpgradeError(
+            f"unknown step in upgrade.skip in {CONFIG_PATH} on {default_branch_ref(state.cfg)}: "
+            f"{', '.join(unknown)}. Valid steps: {', '.join(STEPS)}"
+        )
     results: list[Change | Message | None] = []
-    for step in STEPS.values():
+    for name, step in STEPS.items():
+        if name in skip:
+            continue
         result = step(state)
         results += result if isinstance(result, list) else [result]
     return results
@@ -439,6 +463,20 @@ def _add_to_json_list(text: str, key: str, rules: tuple[str, ...]) -> str:
 # --- Preview ---
 
 
+def _custom_models(cfg: AutoLoopConfig) -> list[str]:
+    """Return a line for each model that autoloop.toml sets to something other than the default."""
+    defaults = AutoLoopConfig()
+    lines = []
+    for key in MODEL_KEYS:
+        value = getattr(cfg, key)
+        # review_model is empty by default, which means that it follows impl_model.
+        default = getattr(defaults, key) or defaults.impl_model
+        if value not in (getattr(defaults, key), default):
+            quoted = json.dumps(value, ensure_ascii=False)
+            lines.append(f"{key} = {quoted} (the default is now {default})")
+    return lines
+
+
 def format_preview(cfg: AutoLoopConfig, results: list[Change | Message | None]) -> str:
     """Return the preview text for the step *results*."""
     changes = _changes(results)
@@ -462,6 +500,8 @@ def format_preview(cfg: AutoLoopConfig, results: list[Change | Message | None]) 
             lines.append(f"  {message.path} {message.text}")
             lines += [f"    {line}" for line in message.paste.splitlines()]
         lines.append("")
+    if models := _custom_models(cfg):
+        lines += ["Left alone:", f"  {CONFIG_PATH}", *(f"    {model}" for model in models), ""]
     if not changes and not messages:
         lines.append("Nothing to do.")
     return "\n".join(lines)
