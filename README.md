@@ -160,7 +160,7 @@ uv sync
 uv run autoloop version
 ```
 
-Contributions are currently limited to collaborators. A public issue board for ideas and feature requests will be available soon. In the meantime, reach out to andywidjaja@gmail.com.
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first, and comment on an issue before you start work on it. For anything else, reach out to andywidjaja@gmail.com.
 
 ## Quick Start (Local Mode)
 
