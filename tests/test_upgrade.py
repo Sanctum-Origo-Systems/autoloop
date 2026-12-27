@@ -438,7 +438,8 @@ def test_pr_body_starts_with_permission_changes(repo, commands, monkeypatch):
     grants, rest = body.split("## All changes")
     assert "- `Bash(git rm *)` lets agents delete tracked files with `git rm`." in grants
     assert "Bash(gh *)" not in grants
-    assert "add `Bash(gh *)` to `permissions.deny`" in rest
+    assert rest.startswith("\n\n- `.claude/settings.json`\n")
+    assert "  - `add to permissions.deny: Bash(gh *)`\n" in rest
 
 
 def test_deny_rules_are_not_shown_as_grants(repo, commands, monkeypatch, capsys):
@@ -452,7 +453,7 @@ def test_deny_rules_are_not_shown_as_grants(repo, commands, monkeypatch, capsys)
     body = commands.created_pr()["--body"]
     assert "Permission changes" not in body
     assert "lets agents" not in body
-    assert f"`{DENY_LIST[0]}`" in body
+    assert f"  - `add to permissions.deny: {DENY_LIST[0]}`\n" in body
 
 
 def test_pr_body_explains_unknown_allow_rules():

@@ -16,6 +16,7 @@ import tomllib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Protocol
 
 from autoloop import __version__
 from autoloop.config import (
@@ -45,6 +46,24 @@ class UpgradeError(Exception):
     """The preview could not be made, or its changes could not be applied."""
 
 
+class FileChange(Protocol):
+    """A change to one file of the repo.
+
+    Every kind is a frozen dataclass of plain values, because changes are compared with `==`.
+    """
+
+    @property
+    def path(self) -> str:
+        """The file, relative to the repo root."""
+
+    @property
+    def summary(self) -> tuple[str, ...]:
+        """The lines that describe the change in the preview and the pull request."""
+
+    def apply(self, root: Path) -> None:
+        """Make the change under *root*. Another step may have edited the file just before."""
+
+
 @dataclass(frozen=True)
 class Change:
     """Entries to add to the list at *key* (dotted, created if absent) in the JSON file *path*."""
@@ -52,6 +71,11 @@ class Change:
     path: str
     key: str
     rules: tuple[str, ...]
+
+    @property
+    def summary(self) -> tuple[str, ...]:
+        mark = f"  {MORE_ACCESS}" if self.key == ALLOW_KEY else ""
+        return tuple(f"add to {self.key}: {rule}{mark}" for rule in self.rules)
 
     def apply(self, root: Path) -> None:
         """Add the entries that are missing to the file under *root*, keeping the rest as it is."""
@@ -71,6 +95,9 @@ class Message:
     path: str
     text: str
     paste: str
+
+
+Result = FileChange | Message | None
 
 
 @dataclass(frozen=True)
@@ -279,7 +306,7 @@ def _overlaps(rule: str, entry: str) -> bool:
     return any(_pattern_matches(pattern[:end], prefix) for end in range(len(pattern) + 1))
 
 
-def deny_rules(state: RepoState) -> list[Change | Message]:
+def deny_rules(state: RepoState) -> list[Result]:
     """Add the missing DENY_LIST entries, except those that would block what the user allowed."""
     try:
         allow, deny, ask = _permission_rules(state)
@@ -288,7 +315,7 @@ def deny_rules(state: RepoState) -> list[Change | Message]:
         return [Message(SETTINGS_PATH, text, ",\n".join(json.dumps(e) for e in DENY_LIST))]
     deny, ask = _resolve_tool_globs(deny), _resolve_tool_globs(ask)
     to_add: list[str] = []
-    messages: list[Change | Message] = []
+    messages: list[Result] = []
     for entry in DENY_LIST:
         if any(_deny_covers(rule, entry) for rule in deny):
             continue
@@ -307,19 +334,19 @@ def deny_rules(state: RepoState) -> list[Change | Message]:
             messages.append(Message(SETTINGS_PATH, text, json.dumps(entry)))
         else:
             to_add.append(entry)
-    changes = [Change(SETTINGS_PATH, DENY_KEY, tuple(to_add))] if to_add else []
+    changes: list[Result] = [Change(SETTINGS_PATH, DENY_KEY, tuple(to_add))] if to_add else []
     return changes + messages
 
 
 # Each step reads the state and returns a change, a message for a person, a list of these, or None
 # if there is nothing to do. Register each on its own line.
-STEPS: dict[str, Callable[[RepoState], Change | Message | list[Change | Message] | None]] = {
+STEPS: dict[str, Callable[[RepoState], Result | list[Result]]] = {
     "git-rm-rule": git_rm_rule,
     "deny-rules": deny_rules,
 }
 
 
-def _run_steps(state: RepoState) -> list[Change | Message | None]:
+def _run_steps(state: RepoState) -> list[Result]:
     """Return the results of every step that `[upgrade] skip` doesn't name, in one flat list.
 
     Raises UpgradeError if it names a step that doesn't exist.
@@ -330,7 +357,7 @@ def _run_steps(state: RepoState) -> list[Change | Message | None]:
             f"unknown step in upgrade.skip in {CONFIG_PATH} on {default_branch_ref(state.cfg)}: "
             f"{', '.join(unknown)}. Valid steps: {', '.join(STEPS)}"
         )
-    results: list[Change | Message | None] = []
+    results: list[Result] = []
     for name, step in STEPS.items():
         if name in skip:
             continue
@@ -339,10 +366,15 @@ def _run_steps(state: RepoState) -> list[Change | Message | None]:
     return results
 
 
-def _changes(results: list[Change | Message | None]) -> list[Change]:
+def _new_allow_rules(change: FileChange) -> tuple[str, ...]:
+    """Return the rules in *change* that give agents more access."""
+    return change.rules if isinstance(change, Change) and change.key == ALLOW_KEY else ()
+
+
+def _changes(results: list[Result]) -> list[FileChange]:
     """Return the changes in *results*: new allow rules first, then other permission changes."""
-    changes = [r for r in results if isinstance(r, Change)]
-    return sorted(changes, key=lambda c: (c.key != ALLOW_KEY, c.path != SETTINGS_PATH))
+    changes = [r for r in results if r is not None and not isinstance(r, Message)]
+    return sorted(changes, key=lambda c: (not _new_allow_rules(c), c.path != SETTINGS_PATH))
 
 
 # --- Editing JSON text ---
@@ -477,7 +509,15 @@ def _custom_models(cfg: AutoLoopConfig) -> list[str]:
     return lines
 
 
-def format_preview(cfg: AutoLoopConfig, results: list[Change | Message | None]) -> str:
+def _by_path(changes: list[FileChange]) -> list[tuple[str, list[str]]]:
+    """Return each path with the summary lines of all its changes, in order of appearance."""
+    lines: dict[str, list[str]] = {}
+    for change in changes:
+        lines.setdefault(change.path, []).extend(change.summary)
+    return list(lines.items())
+
+
+def format_preview(cfg: AutoLoopConfig, results: list[Result]) -> str:
     """Return the preview text for the step *results*."""
     changes = _changes(results)
     messages = [r for r in results if isinstance(r, Message)]
@@ -489,10 +529,8 @@ def format_preview(cfg: AutoLoopConfig, results: list[Change | Message | None]) 
     ]
     if changes:
         lines.append("Will change:")
-        for change in changes:
-            mark = f"  {MORE_ACCESS}" if change.key == ALLOW_KEY else ""
-            lines.append(f"  {change.path}")
-            lines += [f"    add to {change.key}: {rule}{mark}" for rule in change.rules]
+        for path, summary in _by_path(changes):
+            lines += [f"  {path}", *(f"    {line}" for line in summary)]
         lines.append("")
     if messages:
         lines.append("Needs a person:")
@@ -519,23 +557,22 @@ def _rule_meaning(rule: str) -> str:
     return f"use `{rule}`"
 
 
-def format_pr_body(changes: list[Change]) -> str:
+def format_pr_body(changes: list[FileChange]) -> str:
     """Return the pull request body for *changes*, starting with any new allow rules."""
     lines = []
-    allowed = [rule for change in changes if change.key == ALLOW_KEY for rule in change.rules]
+    allowed = [rule for change in changes for rule in _new_allow_rules(change)]
     if allowed:
         lines += ["## Permission changes", "", "Merging this gives agents more access:", ""]
         lines += [f"- `{rule}` lets agents {_rule_meaning(rule)}." for rule in allowed]
         lines.append("")
     lines += ["## All changes", ""]
-    for change in changes:
-        rules = ", ".join(f"`{rule}`" for rule in change.rules)
-        lines.append(f"- `{change.path}`: add {rules} to `{change.key}`")
+    for path, summary in _by_path(changes):
+        lines += [f"- `{path}`", *(f"  - `{line}`" for line in summary)]
     lines += ["", f"Opened by `autoloop upgrade` (autoloop {__version__})."]
     return "\n".join(lines)
 
 
-def _publish(cfg: AutoLoopConfig, changes: list[Change]) -> str | None:
+def _publish(cfg: AutoLoopConfig, changes: list[FileChange]) -> str | None:
     """Open a pull request with *changes* and return its URL, or None if nothing changed."""
 
     def apply_changes(worktree: Path) -> None:
@@ -546,7 +583,10 @@ def _publish(cfg: AutoLoopConfig, changes: list[Change]) -> str | None:
                 f"{default_branch_ref(cfg)} changed since the preview. Run `autoloop upgrade` again."
             )
         for change in changes:
-            change.apply(worktree)
+            try:
+                change.apply(worktree)
+            except (OSError, ValueError) as exc:
+                raise UpgradeError(f"could not change {change.path}: {exc}") from exc
 
     body = format_pr_body(changes)
     return open_repo_pr(cfg, UPGRADE_BRANCH, PR_TITLE, PR_TITLE, body, apply_changes)
