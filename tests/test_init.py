@@ -11,6 +11,7 @@ from autoloop.init import (
     _extract_command_prefixes,
     build_settings_allowlist,
     check_checkout,
+    create_labels,
     create_review_queue_issue,
     infer_test_pattern,
     main,
@@ -643,6 +644,27 @@ class TestWriteTomlTriageLabels:
 
         cfg = load_config(tmp_path / "autoloop.toml")
         assert "review-queue" in cfg.triage_labels
+
+    @patch("autoloop.init.create_labels")
+    def test_triage_labels_match_config_defaults(self, mock_labels, tmp_path, monkeypatch):
+        """New configs list `external` (#653), and the template keeps up with the defaults."""
+        _make_checkout(tmp_path, monkeypatch)
+        run_init("acme/widgets", verify_cmd="uv run pytest", skip_labels=True)
+        from autoloop.config import AutoLoopConfig, load_config
+
+        cfg = load_config(tmp_path / "autoloop.toml")
+        assert "external" in cfg.triage_labels
+        assert cfg.triage_labels == AutoLoopConfig().triage_labels
+
+
+def test_create_labels_creates_external():
+    with patch("autoloop.init.subprocess.run") as mock_run:
+        mock_run.return_value = subprocess.CompletedProcess([], 0, "", "")
+        create_labels("acme/widgets")
+
+    (cmd,) = [c.args[0] for c in mock_run.call_args_list if c.args[0][3] == "external"]
+    assert cmd[cmd.index("--color") + 1] == "1D76DB"
+    assert cmd[cmd.index("--description") + 1] == "External contribution"
 
 
 class TestWriteTomlJevBlock:

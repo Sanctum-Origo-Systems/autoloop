@@ -84,8 +84,9 @@ def test_partial_toml_keeps_defaults(tmp_path, monkeypatch):
     assert config.verify_cmd == "uv run pytest"
     assert config.lint_command == ""
     assert config.max_story_points == 3
-    assert len(config.triage_labels) == 7
+    assert len(config.triage_labels) == 8
     assert "review-queue" in config.triage_labels
+    assert "external" in config.triage_labels
 
 
 def test_env_var_overrides_toml(autoloop_toml, monkeypatch):

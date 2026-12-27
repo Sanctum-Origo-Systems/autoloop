@@ -56,6 +56,10 @@ class SystemicError(Exception):
     """
 
 
+class OpenPRLookupError(Exception):
+    """GitHub could not say which open pull requests close an issue."""
+
+
 EMPTY_BRANCH_DIAGNOSTIC = """\
 No changes were produced by the implementation agent.
 This usually means the agent could not act, not that the code is wrong.
@@ -625,14 +629,15 @@ def select_top_issue(issues: list[dict]) -> dict | None:
     return best_sub or best_standalone
 
 
-# Labels that park a ready issue until a human acts; batch runs skip these issues.
-PARKED_LABELS = frozenset({"needs-human", "needs-design"})
+# Labels that keep a ready issue out of batch runs: it waits for a human, or an outside
+# contributor is working on it.
+PARKED_LABELS = frozenset({"needs-human", "needs-design", "external"})
 
 
 def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dict | None:
     """Pick the top ready issue, grouping sub-issues by parent.
 
-    Skips issues labelled needs-human or needs-design, and issue numbers in *exclude*.
+    Skips issues with a label in PARKED_LABELS, and issue numbers in *exclude*.
     """
     result = subprocess.run(
         [
@@ -713,6 +718,101 @@ def dependencies_met(issue: dict) -> bool:
         reason = (data.get("state_reason") or "").lower()
         if state != "closed" or reason != "completed":
             return False
+    return True
+
+
+# GitHub decides which PRs close the issue. Raw GraphQL because older gh releases have no
+# --json field for this.
+CLOSING_PRS_QUERY = """\
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    issue(number: $number) {
+      closedByPullRequestsReferences(first: 20, includeClosedPrs: false) {
+        nodes {
+          number
+          url
+          state
+          isCrossRepository
+          headRefName
+          repository { nameWithOwner }
+        }
+      }
+    }
+  }
+}"""
+
+
+def is_own_pr(pr: dict, number: int, repo_name: str | None) -> bool:
+    """True if *pr* is autoloop's own PR for issue *number* in the repo *repo_name*.
+
+    Authors are not compared, since people run autoloop from their own account. A PR in
+    another repo can close this issue too, so the PR's own repo is checked.
+    """
+    return (
+        not pr["isCrossRepository"]
+        and pr["headRefName"].startswith(f"autoloop/{number}-")
+        and pr.get("repository", {}).get("nameWithOwner") == repo_name
+    )
+
+
+def fetch_blocking_prs(number: int) -> list[dict]:
+    """Return the open PRs that close issue *number*, except autoloop's own.
+
+    Raises OpenPRLookupError if the answer can't be read.
+    """
+    owner, _, name = cfg.repo.partition("/")
+    cmd = ["gh", "api", "graphql", "-f", f"query={CLOSING_PRS_QUERY}"]
+    cmd += ["-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+    except OSError as exc:
+        raise OpenPRLookupError(f"could not run gh: {exc}") from exc
+    if result.returncode != 0:
+        detail = " ".join((result.stderr or "").split())
+        raise OpenPRLookupError(f"gh exit {result.returncode}: {detail}")
+    try:
+        reply = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise OpenPRLookupError(f"invalid JSON from gh: {exc}") from exc
+    if isinstance(reply, dict) and reply.get("errors"):
+        raise OpenPRLookupError(f"GraphQL errors: {json.dumps(reply['errors'])}")
+
+    try:
+        repository = reply["data"]["repository"]
+        # Taken from the reply because cfg.repo may differ in case or predate a rename.
+        repo_name = repository.get("nameWithOwner")
+        prs = repository["issue"]["closedByPullRequestsReferences"]["nodes"]
+        return [
+            pr
+            for pr in prs
+            if not is_own_pr(pr, number, repo_name) and pr.get("state", "OPEN") == "OPEN"
+        ]
+    except (AttributeError, KeyError, TypeError) as exc:
+        raise OpenPRLookupError("no readable issue in GitHub's reply") from exc
+
+
+def open_pr_block_reason(number: int) -> str | None:
+    """Say why open PRs keep issue *number* from being built, or None if nothing does.
+
+    A failed lookup is a reason too: without an answer, someone may be fixing the issue.
+    """
+    try:
+        prs = fetch_blocking_prs(number)
+    except OpenPRLookupError as exc:
+        return f"could not check for open pull requests ({exc})"
+    if not prs:
+        return None
+    named = ", ".join(f"#{pr.get('number')} ({pr.get('url')})" for pr in prs)
+    return f"already being fixed by open pull request {named}"
+
+
+def targeted_issue_blocked(number: int) -> bool:
+    """Check open PRs for `implement --issue N`, printing the reason if the run must stop."""
+    reason = open_pr_block_reason(number)
+    if reason is None:
+        return False
+    print(f"#{number}: {reason}, aborting. Use --ignore-open-prs to build it anyway.")
     return True
 
 
@@ -2534,8 +2634,12 @@ def implement_targeted_issue(
     require_design: bool = False,
     auto_fix: bool = False,
     ctx: RepoContext | None = None,
+    ignore_open_prs: bool = False,
 ) -> bool:
-    """Implement a specific issue by number, bypassing label and point checks."""
+    """Implement a specific issue by number, bypassing label and point checks.
+
+    Stops if an open PR already closes the issue, unless *ignore_open_prs* is set.
+    """
     issue = get_issue_by_number(number)
     if not issue:
         print(f"#{number}: could not fetch issue, aborting.")
@@ -2543,6 +2647,9 @@ def implement_targeted_issue(
 
     if not dependencies_met(issue):
         print(f"#{number}: dependencies not met, aborting.")
+        return False
+
+    if not ignore_open_prs and targeted_issue_blocked(number):
         return False
 
     success = implement_single_issue(
@@ -2562,8 +2669,14 @@ def _refresh_review_queue_safely() -> None:
 
 
 def main(
-    ctx: RepoContext | None = None, issue=None, max_issues=1, require_design=False, auto_fix=False
+    ctx: RepoContext | None = None,
+    issue=None,
+    max_issues=1,
+    require_design=False,
+    auto_fix=False,
+    ignore_open_prs=False,
 ):
+    """Implement *issue*, or a batch of ready issues. *ignore_open_prs* only affects *issue*."""
     global cfg
     if cfg is None:
         cfg = load_config()
@@ -2587,25 +2700,42 @@ def main(
         return
 
     try:
+        # Checked before the housekeeping below, which edits labels on GitHub: a blocked
+        # --issue run must change nothing.
+        if issue is not None and not ignore_open_prs and targeted_issue_blocked(issue):
+            return
+
         cleanup_merged_labels()
         unblock_ready_issues()
         run_prune(ctx)
 
         if issue is not None:
             implement_targeted_issue(
-                issue, require_design=require_design, auto_fix=auto_fix, ctx=ctx
+                issue,
+                require_design=require_design,
+                auto_fix=auto_fix,
+                ctx=ctx,
+                ignore_open_prs=True,  # checked above, or the user asked to skip the check
             )
             return
 
         # Each issue gets one attempt per run: a failed issue keeps its ready label, so
         # without this it would be picked again on every pass (#597).
         tried: set[int] = set()
+        # Issues left to an open PR; they count neither toward max_issues nor as failures.
+        skipped: set[int] = set()
         implemented = 0
         while len(tried) < max_issues:
-            top_issue = get_top_ready_issue(exclude=tried)
+            top_issue = get_top_ready_issue(exclude=tried | skipped)
             if not top_issue:
                 print("No more ready issues.")
                 break
+
+            block_reason = open_pr_block_reason(top_issue["number"])
+            if block_reason is not None:
+                print(f"#{top_issue['number']}: {block_reason}, skipping.")
+                skipped.add(top_issue["number"])
+                continue
             tried.add(top_issue["number"])
 
             try:

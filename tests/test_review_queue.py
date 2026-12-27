@@ -827,6 +827,7 @@ def _stub_implement_main(monkeypatch, tmp_path, refresh):
     monkeypatch.setattr(implement_issue, "cleanup_merged_labels", lambda: None)
     monkeypatch.setattr(implement_issue, "unblock_ready_issues", lambda: None)
     monkeypatch.setattr(implement_issue, "prune", lambda ctx, cfg: PruneResult())
+    monkeypatch.setattr(implement_issue, "open_pr_block_reason", lambda number: None)
     monkeypatch.setattr(implement_issue, "refresh_review_queue", refresh)
     return implement_issue, cfg, RepoContext(tmp_path)
 
@@ -843,6 +844,7 @@ def _stub_targeted(monkeypatch, refresh):
         lambda n: {"number": n, "title": "Targeted", "body": "", "labels": []},
     )
     monkeypatch.setattr(implement_issue, "dependencies_met", lambda issue: True)
+    monkeypatch.setattr(implement_issue, "open_pr_block_reason", lambda number: None)
     monkeypatch.setattr(implement_issue, "implement_single_issue", lambda issue, **kw: True)
     return implement_issue, cfg
 

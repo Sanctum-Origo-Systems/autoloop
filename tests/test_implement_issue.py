@@ -58,6 +58,8 @@ from autoloop.implement_issue import (
     log_run,
     mutation_gate,
     NO_CONVENTIONS_NOTE,
+    open_pr_block_reason,
+    OpenPRLookupError,
     parent_issue_number,
     parse_and_strip_metric_targets,
     parse_dependency_numbers,
@@ -98,6 +100,12 @@ def _stub_prune(monkeypatch):
 def _stub_refresh_review_queue(monkeypatch):
     """Keep main() and implement_targeted_issue() from calling gh to rebuild the queue."""
     monkeypatch.setattr(implement_issue, "refresh_review_queue", lambda cfg: None)
+
+
+@pytest.fixture(autouse=True)
+def _stub_open_pr_check(monkeypatch):
+    """Let every issue be built; the open-PR tests restore the real check (#653)."""
+    monkeypatch.setattr(implement_issue, "open_pr_block_reason", lambda number: None)
 
 
 @pytest.fixture(autouse=True)
@@ -2874,7 +2882,7 @@ def test_main_issue_flag_targets_specific_issue(monkeypatch, tmp_path):
     monkeypatch.setattr(
         implement_issue,
         "implement_targeted_issue",
-        lambda number, require_design=False, auto_fix=False, ctx=None: (
+        lambda number, require_design=False, auto_fix=False, ctx=None, ignore_open_prs=False: (
             targeted.append(number) or True
         ),
     )
@@ -3205,9 +3213,9 @@ def test_main_protected_path_issue_is_skipped_once(monkeypatch, tmp_path, capsys
     assert sum(cmd[:3] == ["gh", "issue", "edit"] for cmd in calls) == 1
 
 
-@pytest.mark.parametrize("label", ["needs-human", "needs-design"])
+@pytest.mark.parametrize("label", ["needs-human", "needs-design", "external"])
 def test_get_top_ready_issue_skips_parked_issue(monkeypatch, label):
-    """A ready issue that also has needs-human or needs-design is not picked."""
+    """A ready issue that also has needs-human, needs-design or external is not picked."""
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     stdout = json.dumps([_issue(42, label)])
     monkeypatch.setattr(
@@ -3257,6 +3265,271 @@ def test_main_issue_flag_runs_needs_human_issue(monkeypatch, tmp_path):
     implement_issue.main(issue=42)
 
     assert attempted == [42]
+
+
+# --- open PRs that already close the issue (#653) ---
+
+
+def _closing_pr(number=77, branch="fix-fox", *, fork=False, repo="acme-corp/widget", **extra):
+    return {
+        "number": number,
+        "url": f"https://github.com/{repo}/pull/{number}",
+        "state": "OPEN",
+        "isCrossRepository": fork,
+        "headRefName": branch,
+        "repository": {"nameWithOwner": repo},
+        **extra,
+    }
+
+
+def _pr_reply(*prs, repo="acme-corp/widget") -> tuple[int, str, str]:
+    """(returncode, stdout, stderr) of a lookup that finds *prs*."""
+    issue = {"closedByPullRequestsReferences": {"nodes": list(prs)}}
+    data = {"data": {"repository": {"nameWithOwner": repo, "issue": issue}}}
+    return 0, json.dumps(data), ""
+
+
+FAILED_LOOKUPS = {
+    "gh-fails": (1, "", "gh: Could not resolve to an Issue\nwith the number of 42."),
+    "invalid-json": (0, "<html>", ""),
+    "empty-output": (0, "", ""),
+    "graphql-errors": (0, json.dumps({"errors": [{"message": "über limit"}]}), ""),
+    "partial-with-errors": (
+        0,
+        json.dumps({**json.loads(_pr_reply()[1]), "errors": [{"message": "timeout"}]}),
+        "",
+    ),
+    "no-issue": (0, json.dumps({"data": {"repository": {"issue": None}}}), ""),
+    "no-repository": (0, json.dumps({"data": {"repository": None}}), ""),
+    "null-reply": (0, "null", ""),
+    "list-reply": (0, "[]", ""),
+    "null-pr": _pr_reply(None),
+    "gh-missing": FileNotFoundError("gh"),
+}
+
+
+def _setup_open_prs(monkeypatch, tmp_path, lookups: dict, ready=()) -> tuple[list, list]:
+    """Run the real check and housekeeping against a fake gh; record builds instead of running.
+
+    *lookups* maps issue numbers to the reply for each open-PR lookup. The fake has an
+    in-review and a blocked issue, so housekeeping edits labels if it runs.
+    Returns (numbers built, commands run).
+    """
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        implement_issue, "cfg", _test_cfg(implement_isolation="worktree", repo="acme-corp/widget")
+    )
+    monkeypatch.setattr(implement_issue, "open_pr_block_reason", open_pr_block_reason)
+    built, calls = [], []
+    monkeypatch.setattr(
+        implement_issue,
+        "implement_single_issue",
+        lambda issue, **kw: built.append(issue["number"]) or True,
+    )
+    listings = {"ready": list(ready), "blocked": [_issue(50)], "in-review": [{"number": 60}]}
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        assert len(calls) < 100, "main() keeps picking issues it already skipped"
+        reply = (0, "", "")
+        if cmd[:3] == ["gh", "api", "graphql"]:
+            number = next(a for a in cmd if a.startswith("number=")).removeprefix("number=")
+            reply = lookups[int(number)]
+        elif cmd[:3] == ["gh", "issue", "list"]:
+            reply = (0, json.dumps(listings[cmd[cmd.index("--label") + 1]]), "")
+        elif cmd[:3] == ["gh", "issue", "view"]:
+            reply = (0, json.dumps(_issue(int(cmd[3]), "external")), "")
+        if isinstance(reply, Exception):
+            raise reply
+        return subprocess.CompletedProcess(cmd, *reply)
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    return built, calls
+
+
+def _lookups(calls: list) -> int:
+    return sum(cmd[:3] == ["gh", "api", "graphql"] for cmd in calls)
+
+
+BLOCKING_PRS = {
+    "fork": _closing_pr(fork=True),
+    "hand-written": _closing_pr(),
+    "same-branch-in-fork": _closing_pr(branch="autoloop/42-fox", fork=True),
+    "longer-number": _closing_pr(branch="autoloop/421-fox"),
+    "other-repo": _closing_pr(branch="autoloop/42-fox", repo="acme-corp/gadget"),
+}
+
+
+@pytest.mark.parametrize("pr", BLOCKING_PRS.values(), ids=BLOCKING_PRS)
+def test_main_batch_skips_issue_with_open_pr_and_builds_next(monkeypatch, tmp_path, capsys, pr):
+    """Regression (#653): the skip names the PR and doesn't use up --max-issues."""
+    ready = [_issue(42, "p0", title="fix: the quick brown fox — über"), _issue(43)]
+    lookups = {42: _pr_reply(pr), 43: _pr_reply()}
+    built, calls = _setup_open_prs(monkeypatch, tmp_path, lookups, ready)
+
+    implement_issue.main(max_issues=1)
+
+    out = capsys.readouterr().out
+    assert built == [43]
+    assert "#42: already being fixed by open pull request #77" in out
+    assert pr["url"] in out
+    assert "Implemented 1 issue(s), 0 failed this run." in out
+    edited = [cmd[3] for cmd in calls if cmd[:3] == ["gh", "issue", "edit"]]
+    assert "42" not in edited
+
+
+@pytest.mark.parametrize(
+    "prs",
+    [
+        [],
+        [_closing_pr(branch="autoloop/42-fox")],
+        [_closing_pr(fork=True, state="MERGED"), _closing_pr(78, state="CLOSED")],
+    ],
+    ids=["none", "own", "not-open"],
+)
+def test_main_batch_builds_issue_without_blocking_pr(monkeypatch, tmp_path, prs):
+    built, _ = _setup_open_prs(monkeypatch, tmp_path, {42: _pr_reply(*prs)}, [_issue(42)])
+
+    implement_issue.main(max_issues=1)
+
+    assert built == [42]
+
+
+def test_own_pr_is_recognised_when_configured_repo_name_differs(monkeypatch, tmp_path):
+    """cfg.repo may differ in case from GitHub's name, or predate a rename."""
+    own = _closing_pr(branch="autoloop/42-fox", repo="Acme-Corp/Widget")
+    _setup_open_prs(monkeypatch, tmp_path, {42: _pr_reply(own, repo="Acme-Corp/Widget")})
+
+    assert open_pr_block_reason(42) is None
+
+
+def test_own_pr_does_not_hide_another_open_pr(monkeypatch, tmp_path):
+    prs = [_closing_pr(branch="autoloop/42-fox"), _closing_pr(78, fork=True)]
+    _setup_open_prs(monkeypatch, tmp_path, {42: _pr_reply(*prs)})
+
+    reason = open_pr_block_reason(42)
+
+    assert "#78" in reason
+    assert "#77" not in reason
+
+
+def test_is_own_pr():
+    own = _closing_pr(branch="autoloop/42-fox")
+    assert implement_issue.is_own_pr(own, 42, "acme-corp/widget") is True
+    assert implement_issue.is_own_pr(own, 4, "acme-corp/widget") is False
+    assert implement_issue.is_own_pr(own, 42, "acme-corp/gadget") is False
+
+
+def test_fetch_blocking_prs_queries_configured_repo(monkeypatch, tmp_path):
+    fork = _closing_pr(fork=True)
+    _, calls = _setup_open_prs(monkeypatch, tmp_path, {42: _pr_reply(fork)})
+
+    assert implement_issue.fetch_blocking_prs(42) == [fork]
+    (cmd,) = calls
+    assert {"owner=acme-corp", "name=widget", "number=42"} <= set(cmd)
+    assert "closedByPullRequestsReferences(first: 20, includeClosedPrs: false)" in " ".join(cmd)
+
+
+@pytest.mark.parametrize("reply", FAILED_LOOKUPS.values(), ids=FAILED_LOOKUPS)
+def test_fetch_blocking_prs_raises_on_failed_lookup(monkeypatch, tmp_path, reply):
+    _setup_open_prs(monkeypatch, tmp_path, {42: reply})
+
+    with pytest.raises(OpenPRLookupError):
+        implement_issue.fetch_blocking_prs(42)
+
+
+@pytest.mark.parametrize("reply", FAILED_LOOKUPS.values(), ids=FAILED_LOOKUPS)
+def test_main_batch_skips_issue_when_lookup_fails(monkeypatch, tmp_path, capsys, reply):
+    lookups = {42: reply, 43: _pr_reply()}
+    built, _ = _setup_open_prs(monkeypatch, tmp_path, lookups, [_issue(42, "p0"), _issue(43)])
+
+    implement_issue.main(max_issues=1)
+
+    out = capsys.readouterr().out
+    assert built == [43]
+    assert out.count("#42: could not check for open pull requests (") == 1
+    assert "Implemented 1 issue(s), 0 failed this run." in out
+
+
+def test_main_batch_prints_skipped_issue_once(monkeypatch, tmp_path, capsys):
+    lookups = {42: _pr_reply(_closing_pr(fork=True)), 43: _pr_reply(), 44: _pr_reply()}
+    ready = [_issue(42, "p0"), _issue(43), _issue(44)]
+    built, calls = _setup_open_prs(monkeypatch, tmp_path, lookups, ready)
+
+    implement_issue.main(max_issues=5)
+
+    out = capsys.readouterr().out
+    assert sorted(built) == [43, 44]
+    assert out.count("#42:") == 1
+    assert _lookups(calls) == 3
+    assert "Implemented 2 issue(s), 0 failed this run." in out
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        (_pr_reply(_closing_pr(fork=True)), "open pull request #77"),
+        *((reply, "could not check for open pull requests") for reply in FAILED_LOOKUPS.values()),
+    ],
+    ids=["open-pr", *FAILED_LOOKUPS],
+)
+def test_main_issue_flag_changes_nothing_when_blocked(monkeypatch, tmp_path, capsys, reply, reason):
+    """A blocked --issue run stops before any command but the lookup, housekeeping included."""
+    built, calls = _setup_open_prs(monkeypatch, tmp_path, {42: reply})
+    pruned = []
+    monkeypatch.setattr(implement_issue, "prune", lambda ctx, cfg: pruned.append(ctx))
+
+    implement_issue.main(issue=42)
+
+    out = capsys.readouterr().out
+    assert built == pruned == []
+    # RepoContext reads the remote URL to find its data dir; nothing else may run.
+    commands = [cmd[:3] for cmd in calls if cmd[:3] != ["git", "remote", "get-url"]]
+    assert commands == [["gh", "api", "graphql"]]
+    assert reason in out
+    assert "aborting" in out
+    assert "--ignore-open-prs" in out
+    assert not (tmp_path / ".autoloop.lock").exists()
+
+
+def test_main_issue_flag_builds_external_issue_after_one_lookup(monkeypatch, tmp_path):
+    built, calls = _setup_open_prs(monkeypatch, tmp_path, {42: _pr_reply()})
+
+    implement_issue.main(issue=42)
+
+    assert built == [42]
+    assert _lookups(calls) == 1
+
+
+def test_main_ignore_open_prs_builds_without_lookup(monkeypatch, tmp_path):
+    built, calls = _setup_open_prs(monkeypatch, tmp_path, {})
+
+    implement_issue.main(issue=42, ignore_open_prs=True)
+
+    assert built == [42]
+    assert _lookups(calls) == 0
+
+
+def test_implement_targeted_issue_checks_open_prs(monkeypatch, tmp_path, capsys):
+    """The function guards direct callers too, not only main()."""
+    lookups = {42: _pr_reply(_closing_pr(fork=True))}
+    built, _ = _setup_open_prs(monkeypatch, tmp_path, lookups)
+
+    assert implement_targeted_issue(42) is False
+    assert built == []
+    assert "#77" in capsys.readouterr().out
+
+    assert implement_targeted_issue(42, ignore_open_prs=True) is True
+    assert built == [42]
+
+
+def test_targeted_issue_blocked(monkeypatch, capsys):
+    assert implement_issue.targeted_issue_blocked(42) is False
+    assert capsys.readouterr().out == ""
+
+    monkeypatch.setattr(implement_issue, "open_pr_block_reason", lambda number: "a reason")
+    assert implement_issue.targeted_issue_blocked(42) is True
+    assert "#42: a reason, aborting." in capsys.readouterr().out
 
 
 # --- implement_single_issue: non-systemic failures return False ---

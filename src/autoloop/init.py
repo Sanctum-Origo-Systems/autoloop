@@ -21,6 +21,7 @@ LABELS = [
     ("needs-human", "D4C5F9", "Blocked, requires human input"),
     ("needs-design", "C2E0C6", "Requires design review before implementation"),
     ("design-required", "C2E0C6", "Issue requires a design doc"),
+    ("external", "1D76DB", "External contribution"),
     ("review-queue", "0075CA", "Review queue tracking issue"),
     ("p0", "B60205", "Critical priority"),
     ("p1", "D93F0B", "High priority"),
@@ -76,6 +77,7 @@ triage_labels = [
     "in-progress",
     "in-review",
     "needs-human",
+    "external",
     "review-queue",
 ]
 

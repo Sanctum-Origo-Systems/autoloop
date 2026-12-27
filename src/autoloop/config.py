@@ -103,6 +103,7 @@ class AutoLoopConfig:
             "in-progress",
             "in-review",
             "needs-human",
+            "external",
             REVIEW_QUEUE_LABEL,
         ]
     )

@@ -109,6 +109,11 @@ def build_parser():
         help="Max fixes with --auto-fix, each after a failed review; the last fix is reviewed "
         "too (at least 1; default: 3, from config)",
     )
+    impl_parser.add_argument(
+        "--ignore-open-prs",
+        action="store_true",
+        help="With --issue, build without checking whether an open PR already closes the issue",
+    )
 
     # status
     subparsers.add_parser("status", help="Show last run, ready issues, next scheduled timers")
@@ -281,6 +286,9 @@ def main():
         triage_main(ctx, issue=args.issue, drain=args.drain, max_rounds=args.max_rounds)
 
     elif args.command == "implement":
+        if args.ignore_open_prs and args.issue is None:
+            parser.error("--ignore-open-prs requires --issue")
+
         import autoloop.implement_issue as impl
         from autoloop.config import load_config
 
@@ -294,6 +302,7 @@ def main():
             max_issues=args.max_issues,
             require_design=args.require_design,
             auto_fix=args.auto_fix,
+            ignore_open_prs=args.ignore_open_prs,
         )
 
     elif args.command == "status":

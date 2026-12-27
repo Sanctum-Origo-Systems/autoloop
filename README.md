@@ -302,17 +302,25 @@ Triage evaluates each untriaged issue and applies a label:
 | `rejected` | Missing required fields (autoloop attempts to auto-fix and re-triage once) |
 | `needs-human` | Touches protected paths or requires human judgment |
 
+If someone outside the project is working on an issue, add the `external` label yourself. Triage and batch `implement` runs then leave the issue alone. `autoloop init` creates the label and lists it in `triage_labels`. In a repo set up earlier, create the label and, if your `autoloop.toml` sets `triage_labels`, add `external` to that list.
+
 ### 6. Implement
 
 ```bash
 autoloop implement              # implements the top ready issue
 autoloop implement --issue 42   # implements a specific issue
+autoloop implement --issue 42 --ignore-open-prs  # even if an open PR already closes it
 autoloop implement --max-issues 5  # attempts up to 5 issues in sequence, each once
 autoloop implement --auto-fix   # auto-fix PR review findings (up to max_pr_review_rounds fixes)
 autoloop implement --auto-fix --max-pr-review-rounds 5  # allow up to 5 fixes
 ```
 
-Batch runs skip ready issues that also carry `needs-human` or `needs-design`; remove that label to put an issue back in the queue. `--issue N` ignores labels.
+Batch runs skip ready issues that also carry `needs-human`, `needs-design` or `external`; remove that label to put an issue back in the queue. `--issue N` ignores labels.
+
+Just before building an issue, implement asks GitHub whether an open PR already closes it, for example with `Fixes #42` in the PR description. Autoloop's own PR, from an `autoloop/42-…` branch in the same repo, doesn't count. Any other PR does, whether it comes from a fork or from a branch in the repo. If there is one, or if GitHub can't be asked:
+
+- A batch run prints the reason and goes on to the next ready issue. The skipped issue keeps its labels and doesn't count toward `--max-issues` or as a failure.
+- `--issue N` prints the reason and stops without changing anything on GitHub. Add `--ignore-open-prs` to skip the check and build anyway. The flag only works with `--issue`.
 
 Each auto-fix round runs `autoloop review-pr --json` and, if the review fails, passes its findings to `autoloop fix-pr --findings-file`. Rounds count fixes: after `max_pr_review_rounds` fixes, a closing review checks the last one, so 3 rounds are at most 3 fixes and 4 reviews. If the closing review fails too, the loop labels `needs-human`. If a fix round adds no commit to the PR, the loop stops early, labels `needs-human`, and comments with the last findings.
 
@@ -748,7 +756,7 @@ The commands above backfill autoloop's own repo. For another repo, run the scrip
 | `autoloop doctor` | Verify environment and configuration (`--live` adds a paid permission probe) |
 | `autoloop plan` | Create issues from a spec file |
 | `autoloop triage` | Triage untriaged issues |
-| `autoloop implement` | Implement top ready issue |
+| `autoloop implement` | Implement top ready issue, unless an open PR already closes it (`--issue N --ignore-open-prs` skips that check) |
 | `autoloop fix-pr` | Fix a PR (rebase, resolve conflicts, fix checks). `--findings-file PATH` also has Claude address review findings, even when checks pass |
 | `autoloop review-pr` | Review a PR (mutation gate + semantic review, no merge) |
 | `autoloop status` | Show last run, ready issues, timers |
