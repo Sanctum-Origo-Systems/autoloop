@@ -57,6 +57,7 @@ autoloop fix-pr 42                         # fix a broken PR
 # Diagnostics
 autoloop status                            # check pipeline state
 autoloop doctor                            # verify environment
+autoloop upgrade --dry-run                 # preview what this repo needs after an upgrade
 ```
 
 ## Pipeline
@@ -136,6 +137,25 @@ Verify: `autoloop version`
 If you use the MCP server, include the `mcp` extra when you upgrade: `uv tool install --force "autoloop[mcp] @ git+https://github.com/Sanctum-Origo-Systems/autoloop@v<new-version>"`. `--force` rebuilds the tool environment with only the extras you name, so leaving it out removes `fastmcp` and `autoloop-mcp` stops starting.
 
 If running on a VPS with systemd timers, reinstall there too and restart any Claude Code sessions in tmux to pick up the new MCP tools.
+
+After upgrading, run `autoloop upgrade --dry-run` in each repo set up earlier. It previews the changes that repo's files need, because `autoloop init` never rewrites existing files:
+
+```
+autoloop <version>
+Repo: owner/repo
+Default branch: main
+
+Will change:
+  .claude/settings.json
+    add to permissions.allow: Bash(git rm *)  GIVES AGENTS MORE ACCESS
+
+This is a preview. Nothing was changed.
+```
+
+- It is read-only: it fetches the default branch and reads `autoloop.toml` and `.claude/settings.json` from there, so local edits and unmerged branches don't count. Your checkout is not touched. For now, `autoloop upgrade` without the flag does the same, so make the listed changes by hand.
+- So far it checks one thing: that agents may delete files with `git rm`. It proposes `Bash(git rm *)` unless a rule in `permissions.allow` already allows that, or one in `permissions.deny` forbids it. The notes below list the other manual steps.
+- If it can't make sense of `.claude/settings.json`, for example because it is invalid JSON, it prints the rule to paste instead.
+- It exits 0 whether or not there are changes to make, and non-zero if the fetch fails or `autoloop.toml` is missing or invalid on the default branch.
 
 **Upgrading to v0.26.0 from an earlier release:** `autoloop init` never rewrites existing files, so two steps are by hand in each repo set up earlier:
 
@@ -781,6 +801,7 @@ The commands above backfill autoloop's own repo. For another repo, run the scrip
 | `autoloop auto-close-parent` | Close parent when all sub-issues done |
 | `autoloop review-queue` | Rebuild the Review Queue issue from live PR state. Needs only `gh` access, no Claude session. The cleanup workflow runs it when a PR or its CI changes |
 | `autoloop prune` | Remove worktrees and local `autoloop/*` branches whose PRs are merged or closed; keeps dirty worktrees, open PRs, and unmerged commits (listed for human review). `autoloop implement` runs prune at the start of each run, and autoloop removes a worktree right after it auto-merges that PR. `--dry-run` reports what would be removed without removing anything |
+| `autoloop upgrade --dry-run` | Preview the changes this repo's files need for the installed autoloop version, read from the default branch. Changes nothing. See [Upgrading](#upgrading) |
 | `autoloop eval` | Performance tracking: snapshots, trends, per-module breakdown (zero LLM cost) |
 | `autoloop jev-report` | Print the JEV report from the Jev shadow log: agreement, action zones, calibration, baseline (`--output PATH` writes it to a file; `--publish [--pr]` writes `JEV.md` and commits it or opens a PR) |
 | `autoloop version` | Print installed version |
