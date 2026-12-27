@@ -29,6 +29,7 @@ from autoloop.triage_issues import (
     jev_triage,
     load_project_context,
     log_run,
+    parse_duplicate_confirmation,
     parse_file_discovery_response,
     parse_rewritten_body,
     parse_sub_issue_response,
@@ -83,6 +84,39 @@ def _cfg(**overrides):
     }
     defaults.update(overrides)
     return SimpleNamespace(**defaults)
+
+
+# --- Fenced replies parse like bare ones (#634) ---
+
+_FENCE = "`" * 3
+_JSON_TEXT = "Write `run/settings.json` and `fox.jsonl`; `--json` prints `json.loads(line)`"
+_FENCED_TEXT = f"{_JSON_TEXT}\n{_FENCE}bash\nfox --json\n{_FENCE}\nand more"
+_FENCE_CASES = [
+    (parse_triage_response, lambda text: {"verdict": "ready", "reason": text}),
+    (parse_duplicate_confirmation, lambda text: {"duplicate": True, "reason": text}),
+    (
+        parse_file_discovery_response,
+        lambda text: {"files_to_modify": [{"path": "src/json_writer.py", "reason": text}]},
+    ),
+    (
+        parse_sub_issue_response,
+        lambda text: {"expected_behavior": text, "acceptance_criteria": [text]},
+    ),
+]
+
+
+@pytest.mark.parametrize("text", [_JSON_TEXT, _FENCED_TEXT])
+@pytest.mark.parametrize(("parse", "build"), _FENCE_CASES)
+def test_parsers_fenced_reply_equals_bare_reply(parse, build, text):
+    """Regression (#634): fenced replies lost every "json" and broke on an inner fence."""
+    reply = build(text)
+    expected = reply.get("files_to_modify", reply)
+    bare = json.dumps(reply)
+    assert parse(bare) == expected
+    for info in ("", "json", "JSON"):
+        fenced = f"{_FENCE}{info}\n{bare}\n{_FENCE}"
+        assert parse(fenced) == expected
+        assert parse(f"Here it is:\n{fenced}\nDone.") == expected
 
 
 # --- Pure function tests: parse_triage_response ---

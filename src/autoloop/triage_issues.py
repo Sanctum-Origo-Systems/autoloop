@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from autoloop.config import AutoLoopConfig, RepoContext
 
-from autoloop.claude_runner import ClaudeResult, run_claude
+from autoloop.claude_runner import ClaudeResult, extract_json_object, run_claude
 from autoloop.config import REVIEW_QUEUE_LABEL
 from autoloop.create_issue import build_issue_body
 from autoloop.implement_issue import detect_issue_type, parse_spec_references, read_conventions
@@ -447,38 +447,24 @@ def detect_duplicate_issues(
 
 def parse_triage_response(stdout: str) -> dict:
     """Extract JSON verdict from Claude's triage output."""
-    text = stdout.strip()
-    if "```" in text:
-        text = text.split("```")[1].replace("json", "").strip()
-    try:
-        return json.loads(text)
-    except (json.JSONDecodeError, IndexError):
+    data = extract_json_object(stdout, "verdict")
+    if data is None:
         return {"verdict": "rejected", "reason": "Failed to parse triage response"}
+    return data
 
 
 def parse_duplicate_confirmation(stdout: str) -> dict | None:
     """Extract {"duplicate": bool, "reason": str} from Claude's output, or None."""
-    text = stdout.strip()
-    if "```" in text:
-        text = text.split("```")[1].replace("json", "").strip()
-    try:
-        data = json.loads(text)
-    except (json.JSONDecodeError, IndexError):
-        return None
-    if not isinstance(data, dict) or not isinstance(data.get("duplicate"), bool):
+    data = extract_json_object(stdout, "duplicate")
+    if data is None or not isinstance(data["duplicate"], bool):
         return None
     return {"duplicate": data["duplicate"], "reason": str(data.get("reason") or "")}
 
 
 def parse_file_discovery_response(stdout: str) -> list[dict]:
     """Extract file list JSON from Claude's file discovery output."""
-    text = stdout.strip()
-    if "```" in text:
-        text = text.split("```")[1].replace("json", "").strip()
-    try:
-        return json.loads(text).get("files_to_modify", [])
-    except (json.JSONDecodeError, IndexError):
-        return []
+    data = extract_json_object(stdout, "files_to_modify")
+    return data["files_to_modify"] if data else []
 
 
 def validate_discovered_files(files: list[dict], repo_dir: Path) -> list[dict]:
@@ -488,16 +474,7 @@ def validate_discovered_files(files: list[dict], repo_dir: Path) -> list[dict]:
 
 def parse_sub_issue_response(stdout: str) -> dict | None:
     """Extract sub-issue fields JSON from Claude's output."""
-    text = stdout.strip()
-    if "```" in text:
-        text = text.split("```")[1].replace("json", "").strip()
-    try:
-        data = json.loads(text)
-    except (json.JSONDecodeError, IndexError):
-        return None
-    if not isinstance(data, dict) or "expected_behavior" not in data:
-        return None
-    return data
+    return extract_json_object(stdout, "expected_behavior")
 
 
 def parse_rewritten_body(stdout: str) -> str | None:

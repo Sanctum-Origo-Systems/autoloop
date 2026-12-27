@@ -25,6 +25,7 @@ from autoloop.create_issue import (
     prompt_multiline,
     prompt_optional,
     prompt_required,
+    spec_to_issue_fields,
     suggest_fields,
     update_issue,
 )
@@ -558,6 +559,42 @@ def test_prompt_multiline_empty_immediately(monkeypatch):
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     result = prompt_multiline("Files")
     assert result == ""
+
+
+# --- Fenced replies parse like bare ones (#634) ---
+
+_FENCE = "`" * 3
+
+
+def _model_reply_fields(caller, stdout, monkeypatch, ctx):
+    """Return the fields *caller* parses when the claude CLI prints *stdout*."""
+    result = SimpleNamespace(returncode=0, stdout=stdout)
+    monkeypatch.setattr("shutil.which", lambda cmd: "/usr/bin/claude")
+    with patch("autoloop.create_issue.subprocess.run", return_value=result):
+        if caller == "suggest":
+            return suggest_fields("Fix something", "bug", _cfg(), ctx)
+        return spec_to_issue_fields({"title": "T", "body": "B"}, _cfg())
+
+
+@pytest.mark.parametrize("caller", ["suggest", "spec"])
+@pytest.mark.parametrize("info", ["", "json", "JSON"])
+def test_field_callers_fenced_reply_equals_bare_reply(caller, info, monkeypatch, ctx):
+    """Regression (#634): fenced replies lost every "json" and broke on an inner fence."""
+    fields = {
+        "files": ["package.json", "src/json_writer.py"],
+        "expected_behavior": f"`--json` writes `fox.jsonl`\n{_FENCE}bash\nfox --json\n{_FENCE}",
+        "acceptance_criteria": ["`json.loads(line)` works"],
+    }
+    bare = json.dumps(fields)
+    fenced = f"{_FENCE}{info}\n{bare}\n{_FENCE}"
+    assert _model_reply_fields(caller, bare, monkeypatch, ctx) == fields
+    assert _model_reply_fields(caller, fenced, monkeypatch, ctx) == fields
+    assert _model_reply_fields(caller, f"Sure:\n{fenced}\nDone.", monkeypatch, ctx) == fields
+
+
+@pytest.mark.parametrize("caller", ["suggest", "spec"])
+def test_field_callers_no_json_returns_none(caller, monkeypatch, ctx):
+    assert _model_reply_fields(caller, "no fields here", monkeypatch, ctx) is None
 
 
 # --- cfg.triage_model tests ---

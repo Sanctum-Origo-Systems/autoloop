@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from autoloop.claude_runner import extract_json_object
+
 if TYPE_CHECKING:
     from autoloop.config import AutoLoopConfig, RepoContext
 
@@ -123,6 +125,15 @@ Rules:
 - Do not include generic criteria like "tests pass" or "lint clean" — those are added automatically.
 """
 
+# The fields each prompt asks for; an object with none of them is not the reply.
+SUGGEST_KEYS = (
+    "files",
+    "current_behavior",
+    "expected_behavior",
+    "acceptance_criteria",
+    "implementation_hints",
+)
+
 
 def suggest_fields(
     summary: str, issue_type: str, cfg: AutoLoopConfig, ctx: RepoContext
@@ -157,13 +168,7 @@ def suggest_fields(
     if result.returncode != 0:
         return None
 
-    text = result.stdout.strip()
-    if "```" in text:
-        text = text.split("```")[1].replace("json", "").strip()
-    try:
-        return json.loads(text)
-    except (json.JSONDecodeError, IndexError):
-        return None
+    return extract_json_object(result.stdout, *SUGGEST_KEYS)
 
 
 SPEC_TO_ISSUE_PROMPT = """\
@@ -191,6 +196,8 @@ Rules:
 - Do not include generic criteria like "tests pass" or "lint clean" — those are added automatically.
 - deps should contain "Depends on: #N" if the spec mentions dependencies, else empty string.
 """
+
+SPEC_TO_ISSUE_KEYS = ("title", "files", "expected_behavior", "acceptance_criteria", "deps")
 
 
 SPEC_TASK_HEADING = re.compile(r"^## (?:Task|Enhancement)\s*\d*[.:]\s*(.+)")
@@ -274,13 +281,7 @@ def spec_to_issue_fields(enhancement: dict, cfg: AutoLoopConfig) -> dict | None:
     if result.returncode != 0:
         return None
 
-    text = result.stdout.strip()
-    if "```" in text:
-        text = text.split("```")[1].replace("json", "").strip()
-    try:
-        return json.loads(text)
-    except (json.JSONDecodeError, IndexError):
-        return None
+    return extract_json_object(result.stdout, *SPEC_TO_ISSUE_KEYS)
 
 
 def extract_files_from_spec(body: str) -> list[str]:
