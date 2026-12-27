@@ -29,6 +29,7 @@ from autoloop.upgrade import (
 
 TOML = 'repo = "acme-corp/widget"\n'
 RM_CHANGE = Change(SETTINGS_PATH, ALLOW_KEY, (GIT_RM_RULE,))
+SKIP_RM = '[upgrade]\nskip = ["git-rm-rule"]\n'
 PASTE_LINE = '    "Bash(git rm *)"'
 
 _REAL_RUN = subprocess.run
@@ -226,6 +227,103 @@ def test_format_preview_only_marks_allow_rules():
     assert lines[start + 1 : start + 3] == ["    job:", "      run: true"]
 
 
+# --- Skipped steps ---
+
+
+@pytest.mark.parametrize("settings", [_settings(), "{not json"], ids=["change", "message"])
+def test_skipped_step_prints_nothing_and_others_run(repo, monkeypatch, capsys, settings):
+    other = Change("other.json", "some.list", ("entry",))
+    monkeypatch.setitem(upgrade.STEPS, "other-step", lambda state: other)
+    _publish(repo, settings, TOML + SKIP_RM)
+
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+
+    out = capsys.readouterr().out
+    assert "    add to some.list: entry\n" in out
+    assert SETTINGS_PATH not in out
+    assert "git rm" not in out
+    assert "git-rm-rule" not in out
+
+
+def test_skipping_every_step_leaves_nothing_to_do(repo, monkeypatch, capsys):
+    _publish(repo, _settings(), TOML + SKIP_RM)
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+    assert capsys.readouterr().out.endswith("Default branch: main\n\nNothing to do.\n")
+
+
+def test_step_added_later_can_be_skipped(repo, monkeypatch, capsys):
+    monkeypatch.setitem(upgrade.STEPS, "other-step", lambda state: pytest.fail("step ran"))
+    _publish(repo, _settings(), TOML + '[upgrade]\nskip = ["other-step"]\n')
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+    assert GIT_RM_RULE in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("checkout_skips", [True, False])
+def test_skip_is_read_from_the_default_branch(repo, monkeypatch, capsys, checkout_skips):
+    skipping = TOML + SKIP_RM
+    _publish(repo, _settings(), TOML if checkout_skips else skipping)
+    (repo / "autoloop.toml").write_text(skipping if checkout_skips else TOML)
+
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+
+    assert (GIT_RM_RULE in capsys.readouterr().out) is checkout_skips
+
+
+# --- Left alone ---
+
+
+def test_custom_model_is_left_alone(repo, monkeypatch, capsys):
+    _publish(repo, _settings([GIT_RM_RULE]), TOML + 'impl_model = "claude-old-1"\n')
+
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+
+    default = AutoLoopConfig().impl_model
+    assert capsys.readouterr().out.endswith(
+        "Default branch: main\n"
+        "\n"
+        "Left alone:\n"
+        "  autoloop.toml\n"
+        f'    impl_model = "claude-old-1" (the default is now {default})\n'
+        "\n"
+        "Nothing to do.\n"
+    )
+
+
+def test_review_and_triage_models_are_left_alone(repo, monkeypatch, capsys):
+    toml = TOML + 'review_model = "claude-old-1"\ntriage_model = "claude-old-2"\n'
+    _publish(repo, _settings(), toml)
+
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+
+    out = capsys.readouterr().out
+    defaults = AutoLoopConfig()
+    # review_model has no default of its own: it follows impl_model.
+    assert f'review_model = "claude-old-1" (the default is now {defaults.impl_model})' in out
+    assert f'triage_model = "claude-old-2" (the default is now {defaults.triage_model})' in out
+    assert "impl_model =" not in out
+    assert "Will change:" in out
+    assert "Nothing to do" not in out
+
+
+@pytest.mark.parametrize("models", ["unset", "default", "empty-review"])
+def test_default_models_are_not_listed(repo, monkeypatch, capsys, models):
+    defaults = AutoLoopConfig()
+    toml = {
+        "unset": "",
+        "default": f'impl_model = "{defaults.impl_model}"\n'
+        f'review_model = "{defaults.impl_model}"\n'
+        f'triage_model = "{defaults.triage_model}"\n',
+        "empty-review": 'review_model = ""\n',
+    }[models]
+    # Only autoloop.toml counts, not the environment.
+    monkeypatch.setenv("AUTOLOOP_IMPL_MODEL", "claude-old-1")
+    _publish(repo, _settings(), TOML + toml)
+
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+
+    assert "Left alone" not in capsys.readouterr().out
+
+
 # --- Source of truth ---
 
 
@@ -333,11 +431,28 @@ def test_missing_toml_on_default_branch(repo, monkeypatch, capsys):
 
 @pytest.mark.parametrize(
     ("toml", "error"),
-    [("repo = ", "not valid TOML"), ("repo = 3\n", "repo in autoloop.toml must be a string")],
+    [
+        ("repo = ", "not valid TOML"),
+        ("repo = 3\n", "repo in autoloop.toml must be a string"),
+        ("impl_model = 3\n", "impl_model in autoloop.toml must be a string"),
+        ('[upgrade]\nskip = "git-rm-rule"\n', "upgrade.skip must be a list of step names"),
+    ],
 )
 def test_invalid_toml(repo, monkeypatch, capsys, toml, error):
     _publish(repo, _settings(), toml)
     _assert_fails(monkeypatch, capsys, error)
+
+
+def test_unknown_step_in_skip(repo, monkeypatch, capsys):
+    monkeypatch.setitem(upgrade.STEPS, "other-step", lambda state: pytest.fail("step ran"))
+    _publish(repo, _settings(), TOML + '[upgrade]\nskip = ["git-rm-rule", "no-such-step"]\n')
+    _assert_fails(
+        monkeypatch,
+        capsys,
+        "on origin/main: no-such-step. Valid steps: git-rm-rule",
+        f"Valid steps: {', '.join(upgrade.STEPS)}\n",
+        "other-step",
+    )
 
 
 def test_git_not_installed(tmp_path, monkeypatch):

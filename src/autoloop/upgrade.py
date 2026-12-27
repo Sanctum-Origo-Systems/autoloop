@@ -17,13 +17,19 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from autoloop import __version__
-from autoloop.config import AutoLoopConfig, default_branch_name, default_branch_ref
+from autoloop.config import (
+    AutoLoopConfig,
+    default_branch_name,
+    default_branch_ref,
+    parse_upgrade_skip,
+)
 
 CONFIG_PATH = "autoloop.toml"
 SETTINGS_PATH = ".claude/settings.json"
 ALLOW_KEY = "permissions.allow"
 GIT_RM_RULE = "Bash(git rm *)"
 MORE_ACCESS = "GIVES AGENTS MORE ACCESS"
+MODEL_KEYS = ("impl_model", "review_model", "triage_model")
 
 
 class UpgradeError(Exception):
@@ -95,8 +101,9 @@ def _origin_default_branch(repo_dir: Path) -> str:
 def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
     """Fetch *branch*, updating only origin/<branch>, and read autoloop.toml from it.
 
-    The returned state's cfg only has the fields that name the repo: repo, project_dir and
-    default_branch. The last is what autoloop.toml sets, or *branch* if it sets none.
+    The returned state's cfg only has the fields that name the repo (repo, project_dir and
+    default_branch), the models and upgrade_skip. default_branch is what autoloop.toml sets, or
+    *branch* if it sets none. The models ignore environment variables.
     """
     # The explicit refspec updates origin/<branch> even in a single-branch clone.
     _git(
@@ -117,9 +124,15 @@ def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
         raise UpgradeError(
             f"{CONFIG_PATH} on {default_branch_ref(cfg)} is not valid TOML: {exc}"
         ) from exc
-    for key in ("repo", "default_branch"):
+    for key in ("repo", "default_branch", *MODEL_KEYS):
         if not isinstance(data.get(key, ""), str):
             raise UpgradeError(f"{key} in {CONFIG_PATH} must be a string")
+    try:
+        cfg.upgrade_skip = parse_upgrade_skip(data)
+    except ValueError as exc:
+        raise UpgradeError(f"{CONFIG_PATH} on {default_branch_ref(cfg)}: {exc}") from exc
+    for key in MODEL_KEYS:
+        setattr(cfg, key, data.get(key, getattr(cfg, key)))
     # The same precedence as load_config().
     cfg.repo = os.environ.get("AUTOLOOP_REPO") or data.get("repo", cfg.repo)
     cfg.default_branch = data.get("default_branch") or branch
@@ -211,7 +224,32 @@ STEPS: dict[str, Callable[[RepoState], Change | Message | None]] = {
 }
 
 
+def _run_steps(state: RepoState) -> list[Change | Message | None]:
+    """Run every step that `[upgrade] skip` doesn't name; an unknown name is an UpgradeError."""
+    skip = state.cfg.upgrade_skip
+    if unknown := [name for name in skip if name not in STEPS]:
+        raise UpgradeError(
+            f"unknown step in upgrade.skip in {CONFIG_PATH} on {default_branch_ref(state.cfg)}: "
+            f"{', '.join(unknown)}. Valid steps: {', '.join(STEPS)}"
+        )
+    return [step(state) for name, step in STEPS.items() if name not in skip]
+
+
 # --- Preview ---
+
+
+def _custom_models(cfg: AutoLoopConfig) -> list[str]:
+    """Return a line for each model that autoloop.toml sets to something other than the default."""
+    defaults = AutoLoopConfig()
+    lines = []
+    for key in MODEL_KEYS:
+        value = getattr(cfg, key)
+        # review_model is empty by default, which means that it follows impl_model.
+        default = getattr(defaults, key) or defaults.impl_model
+        if value not in (getattr(defaults, key), default):
+            quoted = json.dumps(value, ensure_ascii=False)
+            lines.append(f"{key} = {quoted} (the default is now {default})")
+    return lines
 
 
 def format_preview(cfg: AutoLoopConfig, results: list[Change | Message | None]) -> str:
@@ -237,6 +275,8 @@ def format_preview(cfg: AutoLoopConfig, results: list[Change | Message | None]) 
             lines.append(f"  {message.path} {message.text}")
             lines += [f"    {line}" for line in message.paste.splitlines()]
         lines.append("")
+    if models := _custom_models(cfg):
+        lines += ["Left alone:", f"  {CONFIG_PATH}", *(f"    {model}" for model in models), ""]
     if changes or messages:
         lines.append("This is a preview. Nothing was changed.")
     else:
@@ -248,7 +288,7 @@ def run_upgrade(repo_dir: Path) -> int:
     """Print the upgrade preview for the repo at *repo_dir*; return the exit code."""
     try:
         state = load_state(repo_dir)
-        results = [step(state) for step in STEPS.values()]
+        results = _run_steps(state)
     except UpgradeError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

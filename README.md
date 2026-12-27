@@ -155,7 +155,14 @@ This is a preview. Nothing was changed.
 - It is read-only: it fetches the default branch and reads `autoloop.toml` and `.claude/settings.json` from there, so local edits and unmerged branches don't count. Your checkout is not touched. For now, `autoloop upgrade` without the flag does the same, so make the listed changes by hand.
 - So far it checks one thing: that agents may delete files with `git rm`. It proposes `Bash(git rm *)` unless a rule in `permissions.allow` already allows that, or one in `permissions.deny` or `permissions.ask` covers it. The notes below list the other manual steps.
 - If it can't make sense of `.claude/settings.json`, for example because it is invalid JSON, it prints the rule to paste instead.
-- It exits 0 whether or not there are changes to make, and non-zero if the fetch fails or `autoloop.toml` is missing or invalid on the default branch.
+- `Left alone` lists `impl_model`, `review_model` and `triage_model` when `autoloop.toml` sets them to something other than the installed default, for example `impl_model = "claude-opus-5-5" (the default is now claude-opus-5-6)`. It is information only: these values are never changed.
+- To turn a step off for a repo, name it in `[upgrade] skip` in `autoloop.toml` and merge that to the default branch. The step then never runs and prints nothing. The only step so far is `git-rm-rule`:
+
+  ```toml
+  [upgrade]
+  skip = ["git-rm-rule"]
+  ```
+- It exits 0 whether or not there are changes to make, and non-zero if the fetch fails, `autoloop.toml` is missing or invalid on the default branch, or `skip` names an unknown step. That last error lists the valid names.
 
 **Upgrading to v0.26.0 from an earlier release:** `autoloop init` never rewrites existing files, so two steps are by hand in each repo set up earlier:
 
@@ -649,6 +656,7 @@ Example workflow from your phone:
 | `mutation.timeout` | `120` | Timeout (seconds) for each mutant's test run |
 | `mutation.memory_limit` | `4096` | Memory limit (MB) for each mutant's test run, applied to the combined memory of its process group. A mutant over the limit is stopped, counts as killed, and is named in the output. `0` turns the limit off; negative values are refused. Memory is polled about every 0.1 seconds, so it can overshoot the limit between polls, and by more on a busy machine, where each reading takes longer. A process that starts its own session is not counted |
 | `mutation.threshold` | `0` | Minimum mutation score (percent of mutants killed) required to pass. `0` is report-only: the score is reported but never fails the run |
+| `upgrade.skip` | `[]` (list of strings) | Steps that `autoloop upgrade` never runs in this repo (e.g. `["git-rm-rule"]`). Read from the default branch. An unknown name is an error that lists the valid ones. See [Upgrading](#upgrading) |
 | `triage_labels` | `["ready", "rejected", ...]` | Labels that indicate an issue has been triaged |
 
 All fields can be overridden by environment variables (e.g. `AUTOLOOP_IMPL_MODEL`, `AUTOLOOP_TIMEOUT`).
