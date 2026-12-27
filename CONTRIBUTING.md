@@ -6,6 +6,7 @@ Bug reports, ideas and pull requests are welcome.
 
 **Comment on the issue first, and wait for a reply before you write code.** Autoloop builds many of its own issues, often within hours of filing. A short comment lets us hold the automated build so that two people don't fix the same thing.
 
+- Once a maintainer agrees that you're taking an issue, it gets the `external` label and autoloop leaves it alone.
 - An issue labelled `in-progress` or `in-review` is already being built.
 - An issue labelled `needs-human` or `needs-design` needs a decision from a maintainer first.
 - For something new, open an issue before a pull request. Small documentation fixes don't need one.
