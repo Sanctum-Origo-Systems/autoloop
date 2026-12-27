@@ -14,7 +14,13 @@ import pytest
 from autoloop import __version__, upgrade
 from autoloop.cli import main
 from autoloop.config import AutoLoopConfig
-from autoloop.init import DENY_LIST, LABELS, TOML_TEMPLATE, build_settings_allowlist
+from autoloop.init import (
+    DENY_LIST,
+    LABELS,
+    TOML_TEMPLATE,
+    WORKFLOW_TEMPLATE,
+    build_settings_allowlist,
+)
 from autoloop.upgrade import (
     ALLOW_KEY,
     DENY_KEY,
@@ -37,6 +43,7 @@ from autoloop.upgrade import (
     git_rm_rule,
     load_state,
 )
+from autoloop.upgrade_workflow import WORKFLOW_PATH
 
 TOML = 'repo = "acme-corp/widget"\n'
 RM_CHANGE = Change(SETTINGS_PATH, ALLOW_KEY, (GIT_RM_RULE,))
@@ -146,13 +153,20 @@ def repo(tmp_path, monkeypatch, commands) -> Path:
     return clone
 
 
-def _publish(repo: Path, settings: str | None, toml: str | None = TOML, branch="main") -> str:
+def _publish(
+    repo: Path,
+    settings: str | None,
+    toml: str | None = TOML,
+    branch: str = "main",
+    workflow: str | None = WORKFLOW_TEMPLATE,
+) -> str:
     """Commit the given files to *branch* on origin from another clone; return the commit."""
     seed = repo.parent / "seed"
     _git(seed, "checkout", "-B", branch)
-    for name, content in (("autoloop.toml", toml), (SETTINGS_PATH, settings)):
+    files = {"autoloop.toml": toml, SETTINGS_PATH: settings, WORKFLOW_PATH: workflow}
+    for name, content in files.items():
         path = seed / name
-        path.parent.mkdir(exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.unlink(missing_ok=True)
         if content is not None:
             path.write_bytes(content.encode())

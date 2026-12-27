@@ -28,6 +28,20 @@ from autoloop.config import (
 from autoloop.init import DENY_LIST, LABELS
 from autoloop.repo_pr import RepoPRError, _find_open_pr, _run, open_repo_pr
 from autoloop.upgrade_toml import add_to_toml_list
+from autoloop.upgrade_workflow import (
+    AUTOLOOP_REPO,
+    FORK_CONDITION,
+    REVIEW_QUEUE_JOB,
+    WORKFLOW_PATH,
+    ForkCondition,
+    NewPins,
+    find_job,
+    handles_forks,
+    old_pins,
+    parse_version,
+    review_queue_paste,
+    runs_review_queue,
+)
 
 CONFIG_PATH = "autoloop.toml"
 SETTINGS_PATH = ".claude/settings.json"
@@ -409,12 +423,80 @@ def external_label(state: RepoState) -> list[Result]:
     return results
 
 
+def _workflow(state: RepoState) -> str | None:
+    """Return the cleanup workflow, or None if it is missing."""
+    content = state.read(WORKFLOW_PATH)
+    try:
+        return None if content is None else content.decode()
+    except UnicodeDecodeError as exc:
+        raise UpgradeError(f"{WORKFLOW_PATH} is not valid UTF-8: {exc}") from exc
+
+
+def fork_condition(state: RepoState) -> Result:
+    """Skip the review-queue job on pull requests from forks, where its token is read-only."""
+    text = _workflow(state)
+    if text is None or not runs_review_queue(text):
+        return None  # review_queue_job() reports the missing job.
+    try:
+        job = find_job(text, REVIEW_QUEUE_JOB)
+        problem = f"runs `autoloop {REVIEW_QUEUE_JOB}` in a job with another name"
+    except ValueError as exc:
+        job, problem = None, str(exc)
+    if job is None:
+        advice = f"{problem}. If that job has no condition for pull requests from forks, add this:"
+        return Message(WORKFLOW_PATH, advice, FORK_CONDITION)
+    if handles_forks(job):
+        return None
+    if job.condition is None:
+        return ForkCondition()
+    advice = (
+        f"has its own `if:` on the {REVIEW_QUEUE_JOB} job. Combine it with this one, "
+        "or the job fails on pull requests from forks:"
+    )
+    return Message(WORKFLOW_PATH, advice, FORK_CONDITION)
+
+
+def _release_exists(repo_dir: Path, version: str) -> bool:
+    """Return True if autoloop's repo has the tag of *version*."""
+    url = f"https://github.com/{AUTOLOOP_REPO}.git"
+    return bool(_git(repo_dir, "ls-remote", "--tags", url, f"refs/tags/v{version}"))
+
+
+def workflow_pins(state: RepoState) -> Result:
+    """Raise old version pins to the installed version, if that has been released."""
+    text, target = _workflow(state), parse_version(__version__)
+    if text is None or target is None:
+        return None
+    old = old_pins(text, target)
+    if not old or not _release_exists(Path(state.cfg.project_dir), __version__):
+        return None
+    return NewPins(tuple(old), target)
+
+
+def review_queue_job(state: RepoState) -> Result:
+    """Tell the user how to add the review-queue job. A whole job is too much to add unasked."""
+    text = _workflow(state)
+    if text is None:
+        advice = "is missing on the default branch. This creates it and keeps your existing files:"
+        return Message(WORKFLOW_PATH, advice, f"autoloop init --repo {state.cfg.repo}")
+    if runs_review_queue(text):
+        return None
+    advice = (
+        f"has no `{REVIEW_QUEUE_JOB}` job, so the Review Queue issue is only refreshed at the end "
+        "of an implement run. To add it, merge these triggers and this job into the file:"
+    )
+    return Message(WORKFLOW_PATH, advice, review_queue_paste(text, __version__))
+
+
 # Each step reads the state and returns a change, a message for a person, a list of these, or None
 # if there is nothing to do. Register each on its own line.
 STEPS: dict[str, Callable[[RepoState], Result | list[Result]]] = {
     "git-rm-rule": git_rm_rule,
     "deny-rules": deny_rules,
     "external-label": external_label,
+    "fork-condition": fork_condition,
+    "workflow-pins": workflow_pins,
+    "review-queue-job": review_queue_job,
 }
 
 
