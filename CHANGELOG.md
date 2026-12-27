@@ -9,6 +9,7 @@ AutoLoop stays out of the way of other people's work, and two bugs that could wa
 - feat: `run_shell()` can limit the combined memory of a command's process group (#661) ($1.19)
 - fix: each mutant's test run has a memory limit, `mutation.memory_limit` (default 4096 MB); a mutant over it is stopped, counts as killed and is named in the output (#662) ($1.87)
 - fix: the memory limit keeps working when `ps` is slow; a reading that takes up to 10 seconds is waited for, never past the command's own timeout (#674) (written by hand)
+- test: the endless-loop memory test reaches its limit on Python 3.15 too (#670) (written by hand)
 
 ### Fix-pr
 - fix: resolve each conflicting commit in a rebase, up to 10; refuse a resolution that leaves conflict markers or changes other files, put the branch back, and name the commit in the PR comment (#659) ($2.36)
