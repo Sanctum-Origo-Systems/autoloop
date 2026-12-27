@@ -5269,8 +5269,8 @@ def test_auto_fix_loop_exhaustion_labels_needs_human(monkeypatch):
 
     review_calls = [c for c in calls if c[:2] == ["autoloop", "review-pr"]]
     fix_calls = [c for c in calls if c[:2] == ["autoloop", "fix-pr"]]
-    assert len(review_calls) == 3
-    assert len(fix_calls) == 2
+    assert len(review_calls) == 4
+    assert len(fix_calls) == 3
 
     issue_edit_calls = [
         c
@@ -5635,7 +5635,7 @@ def test_auto_fix_loop_review_output_without_findings_key(monkeypatch):
     run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
 
     fix_calls = [c for c in state["calls"] if c[:2] == ["autoloop", "fix-pr"]]
-    assert fix_calls == [["autoloop", "fix-pr", "99"]]
+    assert fix_calls == [["autoloop", "fix-pr", "99"]] * 2
     assert len(_comment_bodies(state["calls"])) == 1
 
 
@@ -5667,6 +5667,7 @@ def test_auto_fix_loop_exhaustion_quotes_last_findings(monkeypatch):
         [
             (1, _review_json(["first round finding"])),
             (1, _review_json(["second round finding"])),
+            (1, _review_json(["third round finding"])),
             (1, _review_json([_FOX])),
         ]
     )
@@ -5676,18 +5677,67 @@ def test_auto_fix_loop_exhaustion_quotes_last_findings(monkeypatch):
 
     review_calls = [c for c in state["calls"] if c[:2] == ["autoloop", "review-pr"]]
     fix_calls = [c for c in state["calls"] if c[:2] == ["autoloop", "fix-pr"]]
-    assert len(review_calls) == 3
-    assert len(fix_calls) == 2
+    assert len(review_calls) == 4
+    assert len(fix_calls) == 3
     assert [text for _, text in state["fix_files"]] == [
         "- first round finding",
         "- second round finding",
+        "- third round finding",
     ]
     bodies = _comment_bodies(state["calls"])
     assert len(bodies) == 1
-    assert "**AutoLoop auto-fix exhausted (3 rounds):**" in bodies[0]
+    assert "**AutoLoop auto-fix exhausted (3 fixes):**" in bodies[0]
     assert _FOX in bodies[0]
-    assert "first round finding" not in bodies[0]
+    assert "round finding" not in bodies[0]
     assert "No review findings available." not in bodies[0]
+
+
+@pytest.mark.parametrize(("rounds", "fixes_text"), [(1, "1 fix"), (2, "2 fixes"), (3, "3 fixes")])
+def test_auto_fix_loop_rounds_count_fixes(monkeypatch, rounds, fixes_text):
+    """Regression (#636): N rounds are N fixes and N + 1 reviews, then needs-human once each."""
+    fake_run, state = _auto_fix_fake_run([(1, _review_json([_FOX]))])
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    result = run_auto_fix_loop(
+        99, {"number": 42, "labels": []}, _test_cfg(max_pr_review_rounds=rounds)
+    )
+
+    assert result == (False, None)
+    steps = [c[1] for c in state["calls"] if c[0] == "autoloop"]
+    assert steps == ["review-pr", "fix-pr"] * rounds + ["review-pr"]
+    labelled = [c[1:4] for c in state["calls"] if "--add-label" in c and "needs-human" in c]
+    assert labelled == [["issue", "edit", "42"], ["pr", "edit", "99"]]
+    (body,) = _comment_bodies(state["calls"])
+    assert f"**AutoLoop auto-fix exhausted ({fixes_text}):**" in body
+
+
+def test_auto_fix_loop_one_round_passes_after_fix(monkeypatch, capsys):
+    """Regression (#636): with 1 round, a PR repaired by the only fix is not sent to a person."""
+    fake_run, state = _auto_fix_fake_run([(1, _review_json([_FOX])), (0, _review_json([], True))])
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    result = run_auto_fix_loop(99, {"number": 42, "labels": []}, _test_cfg(max_pr_review_rounds=1))
+
+    assert result == (True, "sha1")
+    steps = [c[1] for c in state["calls"] if c[0] == "autoloop"]
+    assert steps == ["review-pr", "fix-pr", "review-pr"]
+    assert not any("needs-human" in c for c in state["calls"])
+    assert _comment_bodies(state["calls"]) == []
+    out = capsys.readouterr().out
+    assert "Auto-fix round 1/1: review failed" in out
+    assert "Auto-fix closing review passed" in out
+
+
+def test_auto_fix_loop_last_fix_without_commit_stops(monkeypatch):
+    """The last allowed fix also stops the loop when it makes no commit: no closing review."""
+    fake_run, state = _auto_fix_fake_run([(1, _review_json([_FOX]))], fix_commits=False)
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    run_auto_fix_loop(99, {"number": 42, "labels": []}, _test_cfg(max_pr_review_rounds=1))
+
+    assert [c[1] for c in state["calls"] if c[0] == "autoloop"] == ["review-pr", "fix-pr"]
+    (body,) = _comment_bodies(state["calls"])
+    assert "**AutoLoop auto-fix stopped (round 1):** the fix made no change" in body
 
 
 def test_auto_fix_loop_approved_first_round_never_fixes(monkeypatch):
@@ -5710,7 +5760,7 @@ def test_auto_fix_loop_removes_findings_file(monkeypatch):
 
     run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
 
-    assert len(state["fix_files"]) == 2
+    assert len(state["fix_files"]) == 3
     for path, _ in state["fix_files"]:
         assert not path.exists()
 
@@ -5727,8 +5777,9 @@ def test_auto_fix_loop_removes_findings_file_when_fix_pr_fails(monkeypatch):
 
     run_auto_fix_loop(99, {"number": 42, "labels": []}, test_cfg)
 
-    assert len(state["fix_files"]) == 1
-    assert not state["fix_files"][0][0].exists()
+    assert len(state["fix_files"]) == 2
+    for path, _ in state["fix_files"]:
+        assert not path.exists()
 
 
 def test_auto_fix_loop_removes_findings_file_when_fix_pr_raises(monkeypatch):
@@ -7421,7 +7472,7 @@ def _run_with_auto_merge(monkeypatch, tmp_path, repo, *, approved, **cfg_overrid
 
 def test_auto_merge_skipped_when_review_never_passes(monkeypatch, tmp_path):
     """Regression (#633): a PR that failed every review is not merged."""
-    repo = _FakeMergeRepo(reviews=[1, 1])
+    repo = _FakeMergeRepo(reviews=[1, 1, 1])
 
     decision = _run_with_auto_merge(monkeypatch, tmp_path, repo, approved=False)
 
@@ -7535,7 +7586,7 @@ def test_try_auto_merge_unknown_reviewed_commit(monkeypatch):
     ("reviews", "labels", "expected"),
     [
         ([0], [], (True, _SHA)),
-        ([1, 1], [], (False, None)),
+        ([1, 1, 1], [], (False, None)),
         ([], ["needs-human"], (False, None)),
     ],
 )

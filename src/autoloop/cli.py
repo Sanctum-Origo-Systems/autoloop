@@ -18,6 +18,17 @@ if TYPE_CHECKING:
     from autoloop.config import RepoContext
 
 
+def _positive_int(value: str) -> int:
+    """argparse type: an integer of at least 1."""
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, got {number}")
+    return number
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="autoloop",
@@ -88,14 +99,15 @@ def build_parser():
     impl_parser.add_argument(
         "--auto-fix",
         action="store_true",
-        help="Automatically fix PR review findings up to max-pr-review-rounds",
+        help="Automatically fix PR review findings, with up to max-pr-review-rounds fixes",
     )
     impl_parser.add_argument(
         "--max-pr-review-rounds",
-        type=int,
+        type=_positive_int,
         default=None,
         metavar="N",
-        help="Max rounds of PR review+fix (default: 3, from config)",
+        help="Max fixes with --auto-fix, each after a failed review; the last fix is reviewed "
+        "too (at least 1; default: 3, from config)",
     )
 
     # status

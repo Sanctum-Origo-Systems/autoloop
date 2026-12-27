@@ -1799,8 +1799,10 @@ def run_auto_fix_loop(
 ) -> tuple[bool, str | None]:
     """Bounded review→fix loop on a PR. Labels needs-human on exhaustion.
 
-    Each round's review-pr findings are handed to fix-pr. The loop stops early when a
-    fix round leaves the PR head commit unchanged.
+    A round is a review and, if it fails, a fix that gets the review's findings. After
+    cfg.max_pr_review_rounds fixes, a closing review checks the last one, so N rounds are
+    at most N fixes and N + 1 reviews. The loop stops early when a fix leaves the PR head
+    commit unchanged.
 
     Returns (passed, reviewed_sha): whether the last review passed, and the PR head commit
     it covered. reviewed_sha is None when the review didn't pass or the head is unknown.
@@ -1811,7 +1813,9 @@ def run_auto_fix_loop(
 
     findings = ""
     no_change_round = None
-    for round_num in range(1, cfg.max_pr_review_rounds + 1):
+    max_fixes = cfg.max_pr_review_rounds
+    for round_num in range(1, max_fixes + 2):
+        is_closing_review = round_num > max_fixes
         # Read before the review: a commit pushed while it runs must not count as reviewed.
         reviewed_sha = _get_pr_head_sha(pr_number, cfg.repo)
         review = subprocess.run(
@@ -1820,17 +1824,15 @@ def run_auto_fix_loop(
             text=True,
             cwd=repo_dir,
         )
-        print(
-            f"  Auto-fix round {round_num}/{cfg.max_pr_review_rounds}: "
-            f"review {'passed' if review.returncode == 0 else 'failed'}"
-        )
+        step = "closing review" if is_closing_review else f"round {round_num}/{max_fixes}: review"
+        print(f"  Auto-fix {step} {'passed' if review.returncode == 0 else 'failed'}")
 
         if review.returncode == 0:
             return True, reviewed_sha
 
         findings = format_findings(parse_review_pr_findings(review.stdout))
 
-        if round_num < cfg.max_pr_review_rounds:
+        if not is_closing_review:
             head_before = _get_pr_head_sha(pr_number, cfg.repo)
             _run_fix_pr(pr_number, findings, repo_dir)
             head_after = _get_pr_head_sha(pr_number, cfg.repo)
@@ -1876,7 +1878,8 @@ def run_auto_fix_loop(
             f"(no new commit on the PR). Last review findings:\n\n{body}"
         )
     else:
-        comment = f"**AutoLoop auto-fix exhausted ({cfg.max_pr_review_rounds} rounds):**\n\n{body}"
+        fixes = "1 fix" if max_fixes == 1 else f"{max_fixes} fixes"
+        comment = f"**AutoLoop auto-fix exhausted ({fixes}):**\n\n{body}"
     subprocess.run(
         [
             "gh",

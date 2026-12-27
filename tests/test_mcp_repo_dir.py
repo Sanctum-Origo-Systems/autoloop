@@ -746,7 +746,7 @@ def test_implement_auto_fix(mcp_tools):
     assert "--max-pr-review-rounds" in cmd
     assert "3" in cmd
     assert "auto-fix" in result
-    assert "max 3 review rounds" in result
+    assert "max 3 fix rounds" in result
 
 
 def test_implement_auto_fix_custom_rounds(mcp_tools):
@@ -770,7 +770,17 @@ def test_implement_auto_fix_custom_rounds(mcp_tools):
         "--max-pr-review-rounds",
         "5",
     ]
-    assert "max 5 review rounds" in result
+    assert "max 5 fix rounds" in result
+
+
+@pytest.mark.parametrize("rounds", [0, -1])
+def test_implement_auto_fix_refuses_rounds_below_one(mcp_tools, rounds):
+    """A value the CLI would refuse is reported to the caller, and nothing is spawned."""
+    with patch("autoloop.mcp_server.subprocess.Popen") as popen:
+        result = mcp_tools["autoloop_implement"](auto_fix=True, max_pr_review_rounds=rounds)
+
+    assert result == f"Not started: max_pr_review_rounds must be at least 1, got {rounds}."
+    popen.assert_not_called()
 
 
 def test_implement_auto_fix_with_issue(mcp_tools):

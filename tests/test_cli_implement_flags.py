@@ -32,6 +32,26 @@ def test_implement_max_pr_review_rounds_default_is_none():
     assert args.max_pr_review_rounds is None
 
 
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        ("0", "must be at least 1, got 0"),
+        ("-1", "must be at least 1, got -1"),
+        ("two", "invalid int value: 'two'"),
+    ],
+)
+def test_implement_max_pr_review_rounds_refuses_bad_value(capsys, value, message):
+    with pytest.raises(SystemExit) as exc_info:
+        build_parser().parse_args(["implement", "--max-pr-review-rounds", value])
+    assert exc_info.value.code == 2
+    assert f"argument --max-pr-review-rounds: {message}" in capsys.readouterr().err
+
+
+def test_implement_max_pr_review_rounds_accepts_one():
+    args = build_parser().parse_args(["implement", "--max-pr-review-rounds", "1"])
+    assert args.max_pr_review_rounds == 1
+
+
 def test_implement_auto_fix_with_max_rounds():
     parser = build_parser()
     args = parser.parse_args(["implement", "--auto-fix", "--max-pr-review-rounds", "10"])

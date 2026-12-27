@@ -565,6 +565,20 @@ def test_max_pr_review_rounds_loaded_from_toml(tmp_path, monkeypatch):
     assert config.max_pr_review_rounds == 7
 
 
+@pytest.mark.parametrize("value", [0, -1])
+def test_max_pr_review_rounds_below_one_refused(tmp_path, value):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(f"max_pr_review_rounds = {value}\n")
+    with pytest.raises(ValueError, match=f"max_pr_review_rounds must be at least 1, got {value}"):
+        load_config(toml_path)
+
+
+def test_max_pr_review_rounds_one_accepted(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text("max_pr_review_rounds = 1\n")
+    assert load_config(toml_path).max_pr_review_rounds == 1
+
+
 def test_max_pr_review_rounds_omitted_uses_default(tmp_path, monkeypatch):
     for var in (
         "AUTOLOOP_TRIAGE_MODEL",

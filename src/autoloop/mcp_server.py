@@ -202,9 +202,16 @@ def main():
             issue: Specific issue number to implement.
             max_issues: Maximum number of issues to implement.
             auto_fix: Enable auto-fix mode (rebase, lint-fix, re-review loop).
-            max_pr_review_rounds: Max review-fix cycles when auto_fix is True.
+            max_pr_review_rounds: Max fixes when auto_fix is True, each after a failed review.
+                The last fix is reviewed too. Must be at least 1.
             repo_dir: Target repository directory. Defaults to server's working directory.
         """
+        # The detached CLI would refuse this too, but only in its log file.
+        if auto_fix and max_pr_review_rounds < 1:
+            return (
+                f"Not started: max_pr_review_rounds must be at least 1, got {max_pr_review_rounds}."
+            )
+
         cmd = ["autoloop", "implement"]
         if issue is not None:
             cmd.extend(["--issue", str(issue)])
@@ -220,7 +227,7 @@ def main():
         else:
             msg = f"Started implementation (max {max_issues} issue(s))"
         if auto_fix:
-            msg += f" (auto-fix, max {max_pr_review_rounds} review rounds)"
+            msg += f" (auto-fix, max {max_pr_review_rounds} fix rounds)"
         return f"{msg}. Log: {log_path}"
 
     @server.tool()
