@@ -1,7 +1,11 @@
 """Tests for the CI workflow matrix configuration."""
 
+import json
 import subprocess
 from pathlib import Path
+
+import pytest
+import yaml
 
 CI_WORKFLOW = Path(__file__).resolve().parent.parent / ".github" / "workflows" / "ci.yml"
 SRC_DIR = Path(__file__).resolve().parent.parent / "src" / "autoloop"
@@ -46,26 +50,72 @@ def test_ci_workflow_exists():
     assert CI_WORKFLOW.exists()
 
 
-def test_matrix_includes_ubuntu():
-    content = _read_ci()
-    assert "ubuntu-latest" in content
+REPO = "acme/widget"
 
 
-def test_matrix_includes_macos():
-    content = _read_ci()
-    assert "macos-latest" in content
+def _matrix_os(event_name, *, title="", head_repo=REPO):
+    """Evaluate the matrix ``os`` expression the way GitHub does for one event."""
+    expr = yaml.safe_load(_read_ci())["jobs"]["test"]["strategy"]["matrix"]["os"]
+    assert expr.startswith("${{") and expr.endswith("}}")
+    code = " ".join(expr[3:-2].split()).replace("&&", "and").replace("||", "or")
+    # A pull_request payload is missing on other events, where GitHub yields an empty value.
+    is_pr = event_name == "pull_request"
+    for name, value in {
+        "github.event.pull_request.head.repo.full_name": head_repo if is_pr else "",
+        "github.event.pull_request.title": title if is_pr else "",
+        "github.event_name": event_name,
+        "github.repository": REPO,
+    }.items():
+        code = code.replace(name, repr(value))
+    functions = {
+        "fromJSON": json.loads,
+        "startsWith": lambda text, prefix: text.lower().startswith(prefix.lower()),
+    }
+    return eval(code, {"__builtins__": {}}, functions)
 
 
-def test_matrix_os_list_has_both_runners():
-    content = _read_ci()
-    for line in content.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("os:"):
-            assert "ubuntu-latest" in stripped
-            assert "macos-latest" in stripped
-            break
-    else:
-        raise AssertionError("No 'os:' line found in CI workflow matrix")
+@pytest.mark.parametrize(
+    ("event_name", "pull_request"),
+    [
+        ("push", {}),
+        ("merge_group", {}),
+        ("pull_request", {"title": "fix: read every dependency — über (#123)"}),
+        ("pull_request", {"title": "docs: explain chore: release v1.2.3"}),
+        ("pull_request", {"title": "chore: release v1.2.3", "head_repo": "jordan/widget"}),
+    ],
+)
+def test_ordinary_runs_use_ubuntu_only(event_name, pull_request):
+    assert _matrix_os(event_name, **pull_request) == ["ubuntu-latest"]
+
+
+@pytest.mark.parametrize(
+    ("event_name", "pull_request"),
+    [
+        ("workflow_dispatch", {}),
+        ("pull_request", {"title": "chore: release v1.2.3"}),
+        ("pull_request", {"title": "chore: release v1.2.3 (#123)"}),
+    ],
+)
+def test_release_runs_add_macos(event_name, pull_request):
+    assert _matrix_os(event_name, **pull_request) == ["ubuntu-latest", "macos-latest"]
+
+
+def test_required_check_name_is_stable():
+    """The branch rules require ``test (ubuntu-latest)``, so the job must keep that name."""
+    job = yaml.safe_load(_read_ci())["jobs"]["test"]
+    assert "name" not in job
+    assert "if" not in job
+    assert list(job["strategy"]["matrix"]) == ["os"]
+
+
+def test_macos_failure_does_not_cancel_ubuntu():
+    assert yaml.safe_load(_read_ci())["jobs"]["test"]["strategy"]["fail-fast"] is False
+
+
+def test_manual_run_checks_out_the_requested_ref():
+    checkout = yaml.safe_load(_read_ci())["jobs"]["test"]["steps"][0]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"] == {"ref": "${{ inputs.ref }}"}
 
 
 def test_runs_on_uses_matrix_os():
@@ -99,6 +149,10 @@ def test_ci_triggers_on_pull_request_without_filter():
 
 def test_ci_triggers_on_merge_group_without_filter():
     assert _read_triggers().get("merge_group:") == []
+
+
+def test_ci_can_be_run_by_hand():
+    assert "workflow_dispatch:" in _read_triggers()
 
 
 # --- check-path-cwd gate ---

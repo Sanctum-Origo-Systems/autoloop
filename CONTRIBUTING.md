@@ -50,6 +50,7 @@ AI-assisted pull requests are fine; autoloop is built that way too. Read and tes
 ## What happens next
 
 - For a first-time contributor, GitHub holds the automated checks until a maintainer approves them.
+- The checks run on Ubuntu. macOS is tested before each release, so mention it if your change could behave differently there.
 - A maintainer reviews every outside pull request and makes the final decision. We may ask for changes, or finish small gaps in a follow-up.
 - Merges go through a queue, so an approved pull request can take a little while to land.
 
