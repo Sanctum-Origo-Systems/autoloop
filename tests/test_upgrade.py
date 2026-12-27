@@ -1,10 +1,11 @@
-"""Tests for the upgrade preview: real git against a local bare origin, through the CLI."""
+"""Tests for `autoloop upgrade`: real git against a local bare origin, with every gh call stubbed."""
 
 from __future__ import annotations
 
 import json
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +24,7 @@ from autoloop.upgrade import (
     Change,
     Message,
     UpgradeError,
+    _add_to_json_list,
     _bash_pattern,
     _deny_covers,
     _overlaps,
@@ -30,6 +32,7 @@ from autoloop.upgrade import (
     _resolve_tool_globs,
     _rule_matches,
     deny_rules,
+    format_pr_body,
     format_preview,
     git_rm_rule,
     load_state,
@@ -38,6 +41,9 @@ from autoloop.upgrade import (
 TOML = 'repo = "acme-corp/widget"\n'
 RM_CHANGE = Change(SETTINGS_PATH, ALLOW_KEY, (GIT_RM_RULE,))
 PASTE_LINE = '    "Bash(git rm *)"'
+BRANCH = "chore/autoloop-upgrade"
+PROMPT = "Open a pull request with these changes? [y/N] "
+PR_URL = "https://github.com/acme-corp/widget/pull/7"
 
 _REAL_RUN = subprocess.run
 
@@ -53,21 +59,45 @@ def _settings(allow=("Read",), deny=DENY_LIST) -> str:
 
 
 class Commands:
-    """Stand-in for subprocess.run: records calls and only lets git through.
+    """Stand-in for subprocess.run: records calls, stubs gh, and passes git through.
 
-    Set `failures["git fetch"]` and the like to make a git command fail with that stderr.
+    Set `failures["git fetch"]` and the like to make a git command fail with that stderr, and
+    `open_prs` to what `gh pr list` returns.
     """
 
     def __init__(self):
         self.calls: list[list[str]] = []
         self.failures: dict[str, str] = {}
+        self.open_prs: list[dict] = []
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
+        if cmd[:3] == ["gh", "pr", "list"]:
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(self.open_prs), "")
+        if cmd[:3] == ["gh", "pr", "create"]:
+            return subprocess.CompletedProcess(cmd, 0, f"{PR_URL}\n", "")
         assert cmd[0] == "git", f"unexpected command: {cmd}"
         if stderr := self.failures.get(" ".join(cmd[:2])):
+            if kwargs.get("text"):
+                return subprocess.CompletedProcess(cmd, 128, "", stderr)
             return subprocess.CompletedProcess(cmd, 128, b"", stderr.encode())
         return _REAL_RUN(cmd, **kwargs)
+
+    def created_pr(self) -> dict[str, str]:
+        """Return the options of the only `gh pr create` call, such as `--body`."""
+        (create,) = [cmd for cmd in self.calls if cmd[:3] == ["gh", "pr", "create"]]
+        return dict(zip(create[3::2], create[4::2], strict=True))
+
+    def assert_nothing_published(self) -> None:
+        """Fail if a command that makes a worktree, branch, commit or pull request was run."""
+        assert not {" ".join(cmd[:2]) for cmd in self.calls if cmd[0] == "git"} & {
+            "git branch",
+            "git worktree",
+            "git add",
+            "git commit",
+            "git push",
+        }
+        assert not [cmd for cmd in self.calls if cmd[:3] == ["gh", "pr", "create"]]
 
 
 @pytest.fixture()
@@ -84,6 +114,9 @@ def repo(tmp_path, monkeypatch) -> Path:
         monkeypatch.setenv(f"GIT_{role}_NAME", "Test Bot")
         monkeypatch.setenv(f"GIT_{role}_EMAIL", "bot@example.com")
     monkeypatch.delenv("AUTOLOOP_REPO", raising=False)
+    temp_dir = tmp_path / "temp"
+    temp_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_dir))
     origin, seed, clone = tmp_path / "origin.git", tmp_path / "seed", tmp_path / "repo"
     _git(tmp_path, "init", "--bare", "-b", "main", str(origin))
     _git(tmp_path, "init", "-b", "main", str(seed))
@@ -106,20 +139,27 @@ def _publish(repo: Path, settings: str | None, toml: str | None = TOML, branch="
         path.parent.mkdir(exist_ok=True)
         path.unlink(missing_ok=True)
         if content is not None:
-            path.write_text(content)
+            path.write_bytes(content.encode())
     _git(seed, "add", "--all")
     _git(seed, "commit", "--allow-empty", "-m", "publish")
     _git(seed, "push", "origin", branch)
     return _git(seed, "rev-parse", "HEAD")
 
 
-def _run_cli(monkeypatch, *flags: str) -> int:
-    """Run `autoloop upgrade` and return its exit code; reading input fails the test."""
+def _run_cli(monkeypatch, *flags: str, answer: str | None = None) -> int:
+    """Run `autoloop upgrade` and return its exit code.
+
+    *answer* is the reply to the confirmation prompt. Without it, reading input fails the test.
+    """
 
     def no_input(*args):
         pytest.fail("upgrade read input")
 
-    monkeypatch.setattr("builtins.input", no_input)
+    def reply(prompt):
+        print(prompt)
+        return answer
+
+    monkeypatch.setattr("builtins.input", no_input if answer is None else reply)
     monkeypatch.setattr(sys, "argv", ["autoloop", "upgrade", *flags])
     with patch.object(sys.stdin, "read", no_input), patch.object(sys.stdin, "readline", no_input):
         with pytest.raises(SystemExit) as exc:
@@ -162,7 +202,7 @@ def test_preview_lists_missing_rule(repo, commands, monkeypatch, capsys):
     )
 
 
-@pytest.mark.parametrize("flags", [["--dry-run"], []], ids=["dry-run", "no-flags"])
+@pytest.mark.parametrize("flags", [["--dry-run"], ["--dry-run", "--yes"]], ids=["alone", "yes"])
 def test_preview_changes_nothing(repo, commands, monkeypatch, capsys, isolated_home, flags):
     _publish(repo, _settings())
     # A RepoContext would copy this file to the data dir under the home directory.
@@ -178,12 +218,12 @@ def test_preview_changes_nothing(repo, commands, monkeypatch, capsys, isolated_h
     assert {cmd[1] for cmd in commands.calls} == {"ls-remote", "fetch", "ls-tree", "show"}
 
 
-def test_no_flags_prints_same_preview(repo, monkeypatch, capsys):
+def test_no_flags_prints_same_preview(repo, commands, monkeypatch, capsys):
     _publish(repo, _settings())
     _run_cli(monkeypatch, "--dry-run")
-    dry_run = capsys.readouterr().out
-    _run_cli(monkeypatch)
-    assert capsys.readouterr().out == dry_run
+    preview = capsys.readouterr().out.removesuffix("This is a preview. Nothing was changed.\n")
+    _run_cli(monkeypatch, answer="n")
+    assert capsys.readouterr().out == f"{preview}{PROMPT}\nNothing was changed.\n"
 
 
 def test_nothing_to_do(repo, monkeypatch, capsys):
@@ -232,6 +272,378 @@ def test_format_preview_only_marks_allow_rules():
     assert "    add to permissions.deny: Bash(three)" in lines
     start = lines.index("  b.yml needs a new job:")
     assert lines[start + 1 : start + 3] == ["    job:", "      run: true"]
+
+
+def test_format_preview_puts_permission_changes_first():
+    results = [
+        Change("a.json", "labels", ("one",)),
+        Change(SETTINGS_PATH, DENY_KEY, ("Bash(two)",)),
+        RM_CHANGE,
+    ]
+    preview = format_preview(AutoLoopConfig(default_branch="trunk"), results)
+    assert preview.index(GIT_RM_RULE) < preview.index("Bash(two)") < preview.index("a.json")
+
+
+# --- Publishing ---
+
+
+def _add_step(monkeypatch, *rules: str, key: str = DENY_KEY, path: str = SETTINGS_PATH) -> None:
+    """Register a step that adds the *rules* missing from the list at *key* (section.name)."""
+
+    def step(state):
+        section, name = key.split(".")
+        present = json.loads(state.read(path)).get(section, {}).get(name, [])
+        missing = tuple(rule for rule in rules if rule not in present)
+        return Change(path, key, missing) if missing else None
+
+    # First, so that the order of the preview and the pull request is not that of the steps.
+    monkeypatch.setattr(upgrade, "STEPS", {"stub": step, **upgrade.STEPS})
+
+
+def _committed(repo: Path, path: str = SETTINGS_PATH) -> str:
+    """Return the exact content of *path* on the upgrade branch on origin."""
+    cmd = ["git", "show", f"{BRANCH}:{path}"]
+    result = _REAL_RUN(cmd, cwd=repo.parent / "origin.git", capture_output=True, check=True)
+    return result.stdout.decode()
+
+
+def _changed_files(repo: Path) -> list[str]:
+    return _git(
+        repo.parent / "origin.git", "diff", "--name-only", f"{BRANCH}^", BRANCH
+    ).splitlines()
+
+
+def _dirty_checkout(repo: Path) -> dict:
+    """Leave the checkout on another branch with modified and untracked files; snapshot it."""
+    _git(repo, "checkout", "-b", "local-work")
+    (repo / "local.txt").write_text("committed\n")
+    _git(repo, "add", "local.txt")
+    _git(repo, "commit", "-m", "local-only commit")
+    (repo / "README.md").write_text("modified\n")
+    (repo / "untracked.txt").write_text("untracked\n")
+    return _snapshot(repo)
+
+
+def _assert_checkout_unchanged(repo: Path, before: dict) -> None:
+    """Fail if the checkout differs from *before* or a temporary worktree or branch is left."""
+    after = _snapshot(repo)
+    assert {**after, "origin": None} == {**before, "origin": None}
+    assert BRANCH not in after["branches"]
+    assert list((repo.parent / "temp").iterdir()) == []
+
+
+@pytest.mark.parametrize("answer", ["y", " YES "])
+def test_confirmed_upgrade_adds_exactly_the_missing_rules(
+    repo, commands, monkeypatch, capsys, answer
+):
+    settings = {
+        "model": "opus",
+        "permissions": {
+            "allow": ["Write", "Bash(git add*)", "Read"],
+            "deny": [DENY_LIST[2], "Bash(sudo *)", DENY_LIST[0]],
+            "ask": ["WebFetch"],
+        },
+        "env": {"DEBUG": "1"},
+    }
+    _publish(repo, json.dumps(settings, indent=2) + "\n")
+
+    assert _run_cli(monkeypatch, answer=answer) == 0
+
+    settings["permissions"]["allow"].append(GIT_RM_RULE)
+    settings["permissions"]["deny"] += [DENY_LIST[1], DENY_LIST[3]]
+    assert _committed(repo) == json.dumps(settings, indent=2) + "\n"
+    assert _changed_files(repo) == [SETTINGS_PATH]
+    out = capsys.readouterr().out
+    assert PROMPT in out
+    assert out.endswith(f"Pull request: {PR_URL}\n")
+    pr = commands.created_pr()
+    assert (pr["--head"], pr["--base"], pr["--repo"]) == (BRANCH, "main", "acme-corp/widget")
+
+
+def test_formatting_and_non_ascii_text_are_kept(repo, commands, monkeypatch):
+    lines = [
+        "{",
+        '\t"note" : "Größe – 日本語 \\u00e9 🚀",',
+        '\t"permissions": {',
+        '\t\t"allow": [ "Read",  "Bash(écho *)" ],',
+        "",
+        '\t\t"deny": [',
+        '\t\t\t\t"Bash(git push*)"',
+        "\t\t]",
+        "\t} }",
+    ]
+    _publish(repo, "\r\n".join(lines))
+    _add_step(monkeypatch, "Bash(ünsafe *)")
+
+    assert _run_cli(monkeypatch, "--yes") == 0
+
+    lines[3] = '\t\t"allow": [ "Read",  "Bash(écho *)",  "Bash(git rm *)" ],'
+    lines[6] += ","
+    added = ["Bash(ünsafe *)", *(rule for rule in DENY_LIST if rule != "Bash(git push*)")]
+    lines[7:7] = ",\r\n".join(f'\t\t\t\t"{rule}"' for rule in added).split("\r\n")
+    committed = _committed(repo)
+    assert committed == "\r\n".join(lines)
+    assert json.loads(committed)["permissions"]["allow"][-1] == GIT_RM_RULE
+
+
+@pytest.mark.parametrize("answer", ["", "n", "yep"])
+def test_declined_upgrade_changes_nothing(repo, commands, monkeypatch, capsys, answer):
+    _publish(repo, _settings())
+    before = _dirty_checkout(repo)
+
+    assert _run_cli(monkeypatch, answer=answer) == 0
+
+    assert "Nothing was changed." in capsys.readouterr().out
+    commands.assert_nothing_published()
+    assert _snapshot(repo) == before
+
+
+@pytest.mark.parametrize("stop", [EOFError, KeyboardInterrupt])
+def test_no_answer_means_no(repo, commands, monkeypatch, capsys, stop):
+    _publish(repo, _settings())
+
+    def no_answer(prompt):
+        raise stop
+
+    monkeypatch.setattr("builtins.input", no_answer)
+    assert upgrade.run_upgrade(repo) == 0
+
+    assert "Nothing was changed." in capsys.readouterr().out
+    commands.assert_nothing_published()
+
+
+def test_yes_publishes_without_asking(repo, commands, monkeypatch, capsys):
+    _publish(repo, _settings())
+
+    assert _run_cli(monkeypatch, "--yes") == 0
+
+    out = capsys.readouterr().out
+    assert f"{GIT_RM_RULE}  {MORE_ACCESS}" in out
+    assert PROMPT not in out
+    assert "Nothing was changed" not in out
+    assert PR_URL in out
+    assert commands.created_pr()["--head"] == BRANCH
+    assert _git(repo.parent / "origin.git", "rev-list", "--count", f"main..{BRANCH}") == "1"
+
+
+def test_pr_body_starts_with_permission_changes(repo, commands, monkeypatch):
+    _publish(repo, _settings(deny=[rule for rule in DENY_LIST if rule != "Bash(gh *)"]))
+
+    assert _run_cli(monkeypatch, "--yes") == 0
+
+    body = commands.created_pr()["--body"]
+    assert body.startswith("## Permission changes\n")
+    grants, rest = body.split("## All changes")
+    assert "- `Bash(git rm *)` lets agents delete tracked files with `git rm`." in grants
+    assert "Bash(gh *)" not in grants
+    assert "add `Bash(gh *)` to `permissions.deny`" in rest
+
+
+def test_deny_rules_are_not_shown_as_grants(repo, commands, monkeypatch, capsys):
+    _publish(repo, _settings([GIT_RM_RULE], deny=()))
+
+    assert _run_cli(monkeypatch, "--yes") == 0
+
+    out = capsys.readouterr().out
+    assert f"add to permissions.deny: {DENY_LIST[0]}" in out
+    assert MORE_ACCESS not in out
+    body = commands.created_pr()["--body"]
+    assert "Permission changes" not in body
+    assert "lets agents" not in body
+    assert f"`{DENY_LIST[0]}`" in body
+
+
+def test_pr_body_explains_unknown_allow_rules():
+    body = format_pr_body([Change(SETTINGS_PATH, ALLOW_KEY, ("Bash(make *)", "WebFetch"))])
+    assert "- `Bash(make *)` lets agents run commands that match `make *`." in body
+    assert "- `WebFetch` lets agents use `WebFetch`." in body
+
+
+@pytest.mark.parametrize("flags", [[], ["--yes"]], ids=["no-flags", "yes"])
+def test_every_rule_present_publishes_nothing(repo, commands, monkeypatch, capsys, flags):
+    _publish(repo, _settings([GIT_RM_RULE], DENY_LIST))
+    _add_step(monkeypatch, *DENY_LIST)
+    before = _snapshot(repo)
+
+    assert _run_cli(monkeypatch, *flags) == 0
+
+    assert "Nothing to do." in capsys.readouterr().out
+    commands.assert_nothing_published()
+    assert _snapshot(repo) == before
+
+
+def test_only_messages_publishes_nothing(repo, commands, monkeypatch, capsys):
+    _publish(repo, "{not json")
+
+    assert _run_cli(monkeypatch, "--yes") == 0
+
+    assert PASTE_LINE in capsys.readouterr().out.splitlines()
+    commands.assert_nothing_published()
+
+
+def test_open_pr_is_reported(repo, commands, monkeypatch, capsys):
+    _publish(repo, _settings())
+    url = "https://github.com/acme-corp/widget/pull/3"
+    commands.open_prs = [{"url": url, "isCrossRepository": False}]
+    before = _snapshot(repo)
+
+    # No answer: there is nothing to ask, so reading input fails the test.
+    assert _run_cli(monkeypatch) == 0
+
+    assert f"already open: {url}\n" in capsys.readouterr().out
+    commands.assert_nothing_published()
+    assert _snapshot(repo) == before
+
+
+def test_commit_is_based_on_the_default_branch(repo, commands, monkeypatch):
+    _publish(repo, _settings(["Old"]))
+    _git(repo, "pull")
+    before = _dirty_checkout(repo)
+    latest = _publish(repo, _settings(["New"]))
+
+    assert _run_cli(monkeypatch, "--yes") == 0
+
+    assert _git(repo.parent / "origin.git", "rev-parse", f"{BRANCH}^") == latest
+    assert json.loads(_committed(repo))["permissions"]["allow"] == ["New", GIT_RM_RULE]
+    _assert_checkout_unchanged(repo, before)
+
+
+def test_failed_push_leaves_nothing_behind(repo, commands, monkeypatch, capsys):
+    _publish(repo, _settings())
+    before = _dirty_checkout(repo)
+    commands.failures["git push"] = "remote: quota exceeded"
+
+    assert _run_cli(monkeypatch, "--yes") == 1
+
+    assert "remote: quota exceeded" in capsys.readouterr().err
+    _assert_checkout_unchanged(repo, before)
+    assert BRANCH not in _git(repo.parent / "origin.git", "for-each-ref")
+
+
+def test_default_branch_changed_since_the_preview(repo, commands, monkeypatch, capsys):
+    """Another rule is needed after the preview, so what was confirmed is not published."""
+    _publish(repo, _settings(deny=["Bash(gh *)"]))
+    _add_step(monkeypatch, "Bash(gh *)")
+
+    def publish_then_confirm():
+        _publish(repo, _settings())
+        return True
+
+    monkeypatch.setattr(upgrade, "_confirm", publish_then_confirm)
+    before = _snapshot(repo)
+
+    assert _run_cli(monkeypatch) == 1
+
+    assert "origin/main changed since the preview" in capsys.readouterr().err
+    _assert_checkout_unchanged(repo, before)
+    assert BRANCH not in _git(repo.parent / "origin.git", "for-each-ref")
+
+
+def test_autoloop_toml_is_unchanged(repo, commands, monkeypatch):
+    toml = TOML + 'impl_model = "custom-model"  # ours\n'
+    _publish(repo, _settings(), toml)
+
+    assert _run_cli(monkeypatch, answer="y") == 0
+
+    assert _committed(repo, "autoloop.toml") == toml
+    assert _changed_files(repo) == [SETTINGS_PATH]
+
+
+def test_changes_to_other_files_are_applied(repo, commands, monkeypatch):
+    _publish(repo, _settings())
+    seed = repo.parent / "seed"
+    (seed / "other.json").write_text('{"tools": {"names": ["a"]}}\n')
+    _publish(repo, _settings())
+    _add_step(monkeypatch, "b", key="tools.names", path="other.json")
+
+    assert _run_cli(monkeypatch, "--yes") == 0
+
+    assert _changed_files(repo) == [SETTINGS_PATH, "other.json"]
+    assert _committed(repo, "other.json") == '{"tools": {"names": ["a", "b"]}}\n'
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], {"dry_run": False, "yes": False}),
+        (["--yes"], {"dry_run": False, "yes": True}),
+        (["--dry-run", "--yes"], {"dry_run": True, "yes": True}),
+    ],
+)
+def test_cli_passes_flags(monkeypatch, tmp_path, flags, expected):
+    monkeypatch.chdir(tmp_path)
+    with patch("autoloop.upgrade.run_upgrade", return_value=0) as run_upgrade:
+        assert _run_cli(monkeypatch, *flags) == 0
+    run_upgrade.assert_called_once_with(Path.cwd(), **expected)
+
+
+# --- Editing JSON text ---
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('{"p": {"a": ["x"]}}', '{"p": {"a": ["x", "1", "2"]}}'),
+        ('{"p":{"a":["x","y"]}}', '{"p":{"a":["x","y","1","2"]}}'),
+        ('{"p": {"a": []}}', '{"p": {"a": ["1", "2"]}}'),
+        ('{"p": {"b": ["]}"]}}', '{"p": {"b": ["]}"], "a": ["1", "2"]}}'),
+        ("{}", '{\n  "p": {\n    "a": [\n      "1",\n      "2"\n    ]\n  }\n}'),
+        (
+            '{\n    "p": {\n        "a": []\n    }\n}\n',
+            '{\n    "p": {\n        "a": [\n            "1",\n            "2"\n        ]\n    }\n}\n',
+        ),
+        (
+            '{\n  "p": {\n    "a": [\n    ]\n  }\n}\n',
+            '{\n  "p": {\n    "a": [\n      "1",\n      "2"\n    ]\n  }\n}\n',
+        ),
+        (
+            '{\r\n  "é": 1\r\n}\r\n',
+            '{\r\n  "é": 1,\r\n  "p": {\r\n    "a": [\r\n      "1",\r\n      "2"\r\n    ]\r\n  }'
+            "\r\n}\r\n",
+        ),
+        (
+            '{"p": {"a": [\n    "x"\n  , "y"\n]}}',
+            '{"p": {"a": [\n    "x"\n  , "y"\n  , "1"\n  , "2"\n]}}',
+        ),
+        ('{"p": {"a": ["1"]}}', '{"p": {"a": ["1", "2"]}}'),
+        ('{"p": {"a": ["2", "1"]}}', '{"p": {"a": ["2", "1"]}}'),
+        ('{"p": 0, "p": {"a": ["x"]}}', '{"p": 0, "p": {"a": ["x", "1", "2"]}}'),
+        ('\ufeff{"p": {"a": ["x"]}}', '\ufeff{"p": {"a": ["x", "1", "2"]}}'),
+    ],
+    ids=[
+        "one-line",
+        "compact",
+        "empty-inline",
+        "missing-list-inline",
+        "empty-file",
+        "empty-list",
+        "empty-list-two-lines",
+        "missing-parent-crlf",
+        "comma-first",
+        "one-present",
+        "all-present",
+        "duplicate-key",
+        "byte-order-mark",
+    ],
+)
+def test_add_to_json_list(text, expected):
+    result = _add_to_json_list(text, "p.a", ("1", "2"))
+    assert result == expected
+    assert {"1", "2"} <= set(json.loads(result.removeprefix("\ufeff"))["p"]["a"])
+
+
+@pytest.mark.parametrize("text", ["{", "[]", '{"p": []}', '{"p": {"a": "x"}}'])
+def test_add_to_json_list_refuses_other_shapes(text):
+    with pytest.raises(ValueError):
+        _add_to_json_list(text, "p.a", ("1",))
+
+
+@pytest.mark.parametrize("content", [None, b"[]", b"\xff"], ids=["missing", "shape", "encoding"])
+def test_apply_reports_a_file_it_cannot_edit(tmp_path, content):
+    if content is not None:
+        (tmp_path / "a.json").write_bytes(content)
+    with pytest.raises(UpgradeError, match="could not add to p.a in a.json"):
+        Change("a.json", "p.a", ("1",)).apply(tmp_path)
 
 
 # --- Source of truth ---

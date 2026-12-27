@@ -175,12 +175,16 @@ def build_parser():
 
     # upgrade
     upgrade_parser = subparsers.add_parser(
-        "upgrade", help="Preview the changes this repo needs for the installed autoloop version"
+        "upgrade",
+        help="Open a pull request with the changes this repo needs for the installed version",
     )
     upgrade_parser.add_argument(
-        "--dry-run",
+        "--dry-run", action="store_true", help="Only show the preview, even with --yes"
+    )
+    upgrade_parser.add_argument(
+        "--yes",
         action="store_true",
-        help="Only show the preview (for now, also what happens without this flag)",
+        help="Show the preview, then open the pull request without asking",
     )
 
     # eval
@@ -260,7 +264,7 @@ def main():
 
     from autoloop.config import RepoContext
 
-    # upgrade is read-only, and creating a RepoContext can copy history files to the data dir.
+    # upgrade doesn't use the data dir, and creating a RepoContext can copy history files there.
     needs_ctx = args.command not in ("init", "status", "upgrade")
     ctx = RepoContext(repo_dir=Path.cwd()) if needs_ctx else None
 
@@ -492,8 +496,7 @@ def main():
     elif args.command == "upgrade":
         from autoloop.upgrade import run_upgrade
 
-        # There is only a preview so far, so --dry-run makes no difference.
-        sys.exit(run_upgrade(Path.cwd()))
+        sys.exit(run_upgrade(Path.cwd(), dry_run=args.dry_run, yes=args.yes))
 
 
 def _run_jev_shadow(
