@@ -35,7 +35,7 @@ repo = "{repo}"
 
 # Models
 triage_model = "sonnet"
-impl_model = "claude-opus-5-5"
+impl_model = "claude-opus-5-6"
 
 # Timeouts (seconds)
 impl_timeout = 900
