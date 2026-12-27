@@ -584,7 +584,8 @@ Example workflow from your phone:
 | `test_gate_skip_types` | `["refactor", "docs", "chore"]` | Issue types that skip the "must add test files" verification check |
 | `test_integrity_guard` | `false` | Opt-in guard that flags diffs weakening tests (deleted tests, skip markers, removed assertions) |
 | `test_integrity_patterns` | `["pytest.mark.skip", "pytest.mark.xfail"]` | Patterns to detect in added test lines that indicate weakening |
-| `auto_merge` | `false` | Opt-in unsupervised merging. When `true`, PRs that pass the auto-merge gate are merged without human review |
+| `auto_merge` | `false` | Opt-in unsupervised merging. When `true`, a PR is merged without human review if its last review passed, it passes the auto-merge gate and CI, and neither it nor its issue has a blocking label (`needs-human`, plus any in `auto_merge_block_labels`). See [Graduated Autonomy](#graduated-autonomy) |
+| `auto_merge_block_labels` | `[]` (list of strings) | Extra labels that block auto-merge when they are on the issue or the PR (e.g. `["needs-owner-review"]`). `needs-human` always blocks, even if it isn't listed here |
 | `auto_merge_edit_rate_threshold` | `0.05` | Maximum human edit rate for auto-merge eligibility (edit_rate must be strictly below this) |
 | `auto_merge_success_threshold` | `0.90` | Minimum first-attempt success rate for auto-merge eligibility (success_rate must be strictly above this) |
 | `auto_merge_volume_floor` | `10` | Minimum merged-clean PRs required before auto-merge can activate |
@@ -633,6 +634,17 @@ The auto-merge gate controls when autoloop earns the right to merge PRs without 
 | First-attempt success rate | `auto_merge_success_threshold` | `0.90` | Must be strictly above |
 | Human edit rate | `auto_merge_edit_rate_threshold` | `0.05` | Must be strictly below |
 | Clean merge volume | `auto_merge_volume_floor` | `10` | Must be at or above |
+
+Qualifying metrics are not enough on their own. Each PR must also meet these conditions:
+
+- **Its last review passed.** With `--auto-fix`, a PR that fails review and passes after a fix can still merge. One that never passes is not merged (decision `skipped-review` in the run log).
+- **No blocking label** is on the issue or the PR. `needs-human` always blocks, and `auto_merge_block_labels` adds more. Labels are read after CI finishes, just before merging, so one added while CI runs still counts. If they can't be read, the PR is not merged. Both cases are logged as `skipped-label`.
+- **Its head is still the reviewed commit.** A commit pushed after the review stops the merge.
+
+```toml
+auto_merge = true
+auto_merge_block_labels = ["needs-owner-review"]
+```
 
 **Promotion levels** (`auto_merge_promotion_level`):
 

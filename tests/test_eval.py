@@ -697,6 +697,27 @@ def test_main_snapshot(tmp_path, monkeypatch, capsys):
     assert len(files) == 1
 
 
+@pytest.mark.parametrize("decision", ["skipped-review", "skipped-label"])
+def test_main_accepts_auto_merge_skip_decisions(tmp_path, capsys, decision):
+    """Run rows with the #633 auto-merge decisions count like any other implement run."""
+    ctx = _make_ctx(tmp_path)
+    row = {
+        "type": "implement",
+        "issue": 1,
+        "success": True,
+        "attempts": 1,
+        "cost_usd": 1.0,
+        "duration_seconds": 120,
+        "auto_merge": {"decision": decision, "gates": {}},
+    }
+    ctx.data_dir.mkdir(parents=True, exist_ok=True)
+    (ctx.data_dir / "run_history.jsonl").write_text(json.dumps(row) + "\n")
+
+    main(ctx=ctx)
+
+    assert "(1/1 implement runs)" in capsys.readouterr().out
+
+
 def test_main_trend(tmp_path, capsys):
     snap_dir = tmp_path / "autoloop" / "eval_snapshots"
     snap_dir.mkdir(parents=True)

@@ -113,6 +113,8 @@ class AutoLoopConfig:
     auto_merge_volume_floor: int = 10
     auto_merge_promotion_level: str = "module"
     auto_merge: bool = False
+    # Extra labels that block auto-merge; needs-human always blocks.
+    auto_merge_block_labels: list[str] = field(default_factory=list)
     eval_min_n: int = 20
     fixup_window_days: int = 7
     fixup_ignore: list[str] = field(default_factory=list)
@@ -254,6 +256,13 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
 
     if "auto_merge" in data:
         config.auto_merge = bool(data["auto_merge"])
+
+    if "auto_merge_block_labels" in data:
+        block_labels = data["auto_merge_block_labels"]
+        # A bare string would become a list of letters and silently block nothing.
+        if not isinstance(block_labels, list) or not all(isinstance(n, str) for n in block_labels):
+            raise ValueError("auto_merge_block_labels must be a list of label names")
+        config.auto_merge_block_labels = block_labels
 
     if "auto_merge_promotion_level" in data:
         level = str(data["auto_merge_promotion_level"])

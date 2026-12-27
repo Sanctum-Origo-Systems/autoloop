@@ -2407,6 +2407,19 @@ class TestYardstickNoData:
         md = capsys.readouterr().out
         assert "- **Baseline (7-day human edit):** always unedited: 100%, n=1" in md
 
+    @pytest.mark.parametrize("decision", ["skipped-review", "skipped-label"])
+    def test_main_accepts_auto_merge_skip_decisions(self, tmp_path, capsys, decision):
+        """Run rows with the #633 auto-merge decisions don't disturb the report."""
+        ctx = RepoContext.for_data_dir(tmp_path, repo_dir=tmp_path)
+        _write_jsonl(tmp_path / "jev_decisions.jsonl", [_automerge_record(pr=11, prob=0.9)])
+        run = {**_run(11, []), "auto_merge": {"decision": decision, "gates": {}}}
+        _write_jsonl(tmp_path / "run_history.jsonl", [run])
+
+        jev_report.main(ctx=ctx)
+
+        md = capsys.readouterr().out
+        assert "- **Baseline (7-day human edit):** always unedited: 100%, n=1" in md
+
 
 class TestYardstickLabels:
     def _lines(self):
