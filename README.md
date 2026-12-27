@@ -306,13 +306,13 @@ Triage evaluates each untriaged issue and applies a label:
 autoloop implement              # implements the top ready issue
 autoloop implement --issue 42   # implements a specific issue
 autoloop implement --max-issues 5  # attempts up to 5 issues in sequence, each once
-autoloop implement --auto-fix   # auto-fix PR review findings (up to max_pr_review_rounds)
-autoloop implement --auto-fix --max-pr-review-rounds 5  # override max rounds
+autoloop implement --auto-fix   # auto-fix PR review findings (up to max_pr_review_rounds fixes)
+autoloop implement --auto-fix --max-pr-review-rounds 5  # allow up to 5 fixes
 ```
 
 Batch runs skip ready issues that also carry `needs-human` or `needs-design`; remove that label to put an issue back in the queue. `--issue N` ignores labels.
 
-Each auto-fix round runs `autoloop review-pr --json` and passes its findings to `autoloop fix-pr --findings-file`. If a fix round adds no commit to the PR, the loop stops early, labels `needs-human`, and comments with the last findings.
+Each auto-fix round runs `autoloop review-pr --json` and, if the review fails, passes its findings to `autoloop fix-pr --findings-file`. Rounds count fixes: after `max_pr_review_rounds` fixes, a closing review checks the last one, so 3 rounds are at most 3 fixes and 4 reviews. If the closing review fails too, the loop labels `needs-human`. If a fix round adds no commit to the PR, the loop stops early, labels `needs-human`, and comments with the last findings.
 
 For each issue, autoloop:
 1. Creates a feature branch
@@ -594,7 +594,7 @@ Example workflow from your phone:
 | `eval.fixup_window_days` | `7` | Days after an autoloop PR merges during which a later non-autoloop PR touching the same files counts as a fixup (release and eval-report PRs never count) |
 | `eval.module_prefixes` | `[]` | Path prefixes that define modules for per-module metrics and module-level auto-merge promotion (e.g. `["api/", "worker/", "shared/"]`). The longest matching prefix wins and files matching none count as `other`. Empty auto-detects `src/<app>/` modules |
 | `eval.fixup_ignore` | `[]` | Glob patterns for shared files (e.g. `["docs/**", "*.lock"]`) that never count as fixups, in addition to the built-in ignore list |
-| `max_pr_review_rounds` | `3` | Max rounds of automated PR review+fix when `--auto-fix` is used |
+| `max_pr_review_rounds` | `3` | Max fixes when `--auto-fix` is used, each after a failed PR review. The last fix is reviewed too, so N allows up to N fixes and N + 1 reviews. Must be at least 1 |
 | `implement.isolation` | `"off"` | `"off"` — run in project directory (default). `"worktree"` — run in a persistent git worktree. See [Worktree Isolation](#worktree-isolation) |
 | `mutation.mode` | `""` | Empty (default) disables the changed-lines mutation stage. `"changed-lines"` (the only non-empty mode) mutates lines changed by the PR after the revert check passes. It needs a non-empty `test_pattern`. Surviving mutants and skipped (non-Python or unparsable) files are posted in the PR review comment. With `--auto-fix`, a retry after a threshold failure is asked to add a test that kills each survivor |
 | `mutation.test_cmd` | `""` | Test command run against each mutant. Empty falls back to `verify_cmd` |

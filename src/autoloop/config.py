@@ -106,6 +106,7 @@ class AutoLoopConfig:
             REVIEW_QUEUE_LABEL,
         ]
     )
+    # Rounds count fixes: up to N fixes, each after a failed review, then a closing review.
     max_pr_review_rounds: int = 3
     max_decomposition_depth: int = 2
     auto_merge_edit_rate_threshold: float = 0.05
@@ -243,6 +244,11 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
     ):
         if key in data:
             setattr(config, key, int(data[key]))
+
+    if config.max_pr_review_rounds < 1:
+        raise ValueError(
+            f"max_pr_review_rounds must be at least 1, got {config.max_pr_review_rounds}"
+        )
 
     for key in (
         "auto_merge_edit_rate_threshold",
