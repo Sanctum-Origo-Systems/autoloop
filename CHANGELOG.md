@@ -1,5 +1,36 @@
 # Changelog
 
+## v0.26.0
+
+AutoLoop stays out of the way of other people's work, and two bugs that could waste a run or take down a machine are fixed. This release includes the first contribution from outside the project. `implement` no longer builds an issue that someone else's open pull request already closes, and the new `external` label keeps an issue out of triage and batch runs. Dependency, file and spec lines inside sample code are no longer read as real ones. A mutant that turns a loop endless is now stopped at a memory limit before it can use up the machine's memory. `fix-pr` resolves every conflicting commit in a rebase instead of only the first.
+
+### Implement
+- fix: skip an issue that someone else's open pull request already closes, or when GitHub can't say; `implement --issue N` stops unless `--ignore-open-prs` is given; batch runs also skip issues labelled `external`, and `init` creates the label (#653) ($2.53)
+- feat: `run_shell()` can limit the combined memory of a command's process group (#661) ($1.19)
+- fix: each mutant's test run has a memory limit, `mutation.memory_limit` (default 4096 MB); a mutant over it is stopped, counts as killed and is named in the output (#662) ($1.87)
+- fix: the memory limit keeps working when `ps` is slow; a reading that takes up to 10 seconds is waited for, never past the command's own timeout (#674) (written by hand)
+- test: the endless-loop memory test reaches its limit on Python 3.15 too (#670) (written by hand)
+
+### Fix-pr
+- fix: resolve each conflicting commit in a rebase, up to 10; refuse a resolution that leaves conflict markers or changes other files, put the branch back, and name the commit in the PR comment (#659) ($2.36)
+
+### Triage
+- fix: ignore `Depends on:`, `**Files:**` and `Spec:` lines inside code blocks, and `Depends on:` in inline code (#645, PR #647) ($0.00, external contribution)
+- fix: the same for code blocks inside lists and a sample `## Dependencies` section (#645, PR #652) (written by hand)
+
+### CI
+- fix: the `review-queue` job skips pull requests from forks, whose read-only token made it fail (#654) ($0.75)
+- ci: AutoLoop's own macOS tests run on release pull requests and by hand, not on every pull request (#664) (written by hand)
+- chore: AutoLoop's own repo allows `git rm` for its agents (#646) and skips `external` issues in triage (#653) (written by hand)
+- chore: AutoLoop's own repo raises `spec_truncation` to 10,000, so long issue bodies aren't cut off (#673) (written by hand)
+
+### Docs
+- docs: add `CONTRIBUTING.md` and welcome outside contributions (#651), and explain the `external` label (#660) (written by hand)
+- docs: explain the `macos-check` label (#665) ($0.47)
+- docs: README install examples and the `templates/autoloop-cleanup.yml` pin point at v0.26.0. The upgrade note covers the `external` label, the fork condition, the open pull request check and the memory limit.
+
+Total: 15 PRs, $9.17 (6 built by AutoLoop, 8 written by hand, 1 external contribution)
+
 ## v0.25.0
 
 Fixes for five problems found while running AutoLoop on another repo, and a new default model. With `auto_merge` on, a PR now merges only if its last review passed, nobody asked for a person, and its head is still the reviewed commit; before, a PR that failed every review could be merged. `max_pr_review_rounds` counts fixes, so 1 allows one fix instead of none. Fenced model replies are parsed without editing their text, so names like `settings.json` survive and a reply with an inner code fence no longer gets a good issue rejected. Sub-issues keep the parent's `Spec:` lines and handling labels. PR descriptions show denied commands in one short line each, without file contents. The default `impl_model` is `claude-opus-5-6`.
