@@ -520,6 +520,12 @@ def test_extract_files_ignores_fenced_code_and_keeps_inline_paths():
     assert extract_files_from_spec(body) == ["src/fox/jump.py"]
 
 
+def test_extract_files_does_not_read_past_a_fence():
+    """Text after a fenced block isn't taken as the value of a bare **Files:** line."""
+    body = "**Files:**\n```\nsrc/a.py\n```\n\nLeave `config/app.toml` alone."
+    assert extract_files_from_spec(body) == []
+
+
 # --- Pure function tests: extract_problem_from_spec ---
 
 

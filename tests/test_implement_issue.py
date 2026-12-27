@@ -4246,6 +4246,30 @@ def test_parse_spec_references_ignores_fenced_code():
     assert implement_issue.parse_spec_references(body) == ["docs/specs/real.md#kept"]
 
 
+@pytest.mark.parametrize("fenced", [True, False])
+def test_protected_path_in_fenced_sample_does_not_add_needs_human(monkeypatch, fenced):
+    """Only a **Files:** line outside a code fence routes to needs-human (#645)."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(protected_paths=["config/"]))
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    monkeypatch.setattr(implement_issue, "ensure_clean_main", lambda repo_dir=None: None)
+    # The design gate is the first step after the protected-path check; stop there.
+    gated = []
+    monkeypatch.setattr(implement_issue, "design_gate", lambda issue, *a, **kw: gated.append(issue))
+
+    line = "**Files:** `config/app.toml`"
+    body = f"```markdown\n{line}\n```\n" if fenced else line
+    implement_single_issue({"number": 42, "title": "Jump", "body": body, "labels": []})
+
+    assert any("needs-human" in c for c in calls) is not fenced
+    assert bool(gated) is fenced
+
+
 def test_build_context_block_empty_without_context_paths(monkeypatch, tmp_path):
     _setup_spec_prompt(monkeypatch, tmp_path)
     block = implement_issue.build_context_block("Spec: docs/specs/01.md#admission", tmp_path)

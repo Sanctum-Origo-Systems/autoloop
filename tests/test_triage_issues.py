@@ -5128,6 +5128,57 @@ def test_replace_dependency_leaves_code_samples_unchanged():
     assert result.endswith("Depends on: #501, #502\n")
 
 
+def test_replace_dependency_leaves_samples_unchanged_with_crlf():
+    """Only the real line is rewritten; samples keep their numbers (#645)."""
+    from autoloop.triage_issues import replace_dependency
+
+    body = (
+        "Quote `Depends on: #500` — über\r\n\r\n```python\r\nDepends on: #500\r\n```\r\n\r\n"
+        "Depends on: {}\r\n\r\n~~~\r\nDepends on: #500\r\n~~~\r\n"
+    )
+    result = replace_dependency(body.format("#3 and #500"), 500, [501, 502])
+    assert result == body.format("#3, #501, #502")
+
+
+def test_extract_parent_dependency_numbers_ignores_fenced_sample():
+    """Sub-issues must not inherit a dependency from the parent's sample (#645)."""
+    sample = "```markdown\n## Dependencies\nDepends on: #305\n```\n\n"
+    assert _extract_parent_dependency_numbers(sample) == []
+    body = sample + "## Dependencies\n- `#306`\n"
+    assert _extract_parent_dependency_numbers(body) == [306]
+
+
+@pytest.mark.parametrize("fenced", [True, False])
+def test_triage_issue_protected_path_in_fenced_sample(monkeypatch, fenced):
+    """Only a **Files:** line outside a code fence routes to needs-human (#645)."""
+    cfg = _cfg(protected_paths=["config/"])
+    monkeypatch.setattr(
+        "autoloop.triage_issues.load_project_context", lambda *_a, **_k: ("", "# CLAUDE.md")
+    )
+    verdict = {"verdict": "ready", "points": 1, "priority": "p1", "reason": "ok"}
+    monkeypatch.setattr(
+        "autoloop.triage_issues.run_claude",
+        lambda *_a, **_k: ClaudeResult(json.dumps(verdict), 0.01, 100, 50, 0, 0, True),
+    )
+    monkeypatch.setattr("autoloop.triage_issues.list_issues_with_labels", lambda *_a: [])
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    line = "**Files:** `config/app.toml`"
+    body = f"```markdown\n{line}\n```\n" if fenced else line
+    with patch("autoloop.triage_issues.subprocess.run", side_effect=fake_run):
+        from autoloop.triage_issues import triage_issue
+
+        triage_issue(_mock_ctx(), {"number": 60, "title": "Jump", "body": body}, cfg)
+
+    labels = [c[c.index("--add-label") + 1] for c in calls if "--add-label" in c]
+    assert any("needs-human" in label for label in labels) is not fenced
+    assert any("ready" in label for label in labels) is fenced
+
+
 def test_build_dependency_rewrite_comment_names_parent_and_sub_issues():
     from autoloop.triage_issues import build_dependency_rewrite_comment
 

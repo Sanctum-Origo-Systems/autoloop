@@ -239,6 +239,50 @@ def test_parse_depends_on_keeps_line_after_unclosed_fence():
     assert parse_dependency_numbers(body) == [99]
 
 
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "```\nDepends on: #5\n```",
+        "~~~\nDepends on: #5\n~~~",
+        "```\r\nDepends on: #5\r\n```\r",
+        "````markdown\n```python\nx = 1\n```\nDepends on: #5\n````",
+        "~~~\n```\nDepends on: #5\n~~~",
+        "```\n~~~\nDepends on: #5\n```",
+        "```\n```python\nDepends on: #5\n```",
+        "```python\nbody = '''\n    ```\nDepends on: #5\n'''\n```",
+        "```\nDepends on: #5\n`````",
+        "- ```\n  Depends on: #5\n  ```",
+        "1. Run:\n\n     ```\n     Depends on: #5\n     ```",
+        "Add a `Depends on: #5` line",
+        "Add a ``Depends on: #5 ` `` line",
+    ],
+)
+def test_parse_depends_on_ignores_code_but_reads_lines_around_it(sample):
+    assert parse_dependency_numbers(sample) == []
+    body = f"Depends on: #1, #2 and #3\n\n{sample}\n\nDepends on: #4"
+    assert parse_dependency_numbers(body) == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "```python\nx = 1\n\nDepends on: #5",
+        "````\nx = 1\n```\n\nDepends on: #5",
+        "```\nx = 1\n~~~\n\nDepends on: #5",
+        "A stray ` here\nDepends on: #5\nand ` there",
+        "```x``` is inline\nDepends on: #5\n```\ny\n```",
+        r"\`Depends on: #5\`",
+    ],
+)
+def test_parse_depends_on_reads_line_after_unclosed_code(body):
+    assert parse_dependency_numbers(body) == [5]
+
+
+def test_parse_depends_on_does_not_match_across_code():
+    assert parse_dependency_numbers("Depends on:\n```\nx\n```\n#5 is related") == []
+    assert parse_dependency_numbers("Depends on: `x`\n#5 is related") == []
+
+
 # --- refresh_review_queue ---
 
 

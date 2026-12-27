@@ -83,8 +83,15 @@ def fetch_ci_status(pr_number: int, cfg: AutoLoopConfig) -> str:
     return "pass"
 
 
-_OPEN_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
-_INLINE_CODE_RE = re.compile(r"(`+)([^\n]*?)\1")
+# An opening code fence, indented or on a list item's first line.
+_OPEN_FENCE_RE = re.compile(r"^([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)*)(`{3,}|~{3,})(.*)$")
+_CLOSE_FENCE_RE = re.compile(r"^([ \t]*)(`{3,}|~{3,})[ \t]*$")
+
+# Inline code within one line: a run of backticks up to the next run of the same length.
+_INLINE_CODE_RE = re.compile(r"(?<![`\\])(`+)(?!`)[^\n]+?(?<!`)\1(?!`)")
+
+# Stands in for removed code, so that a pattern can't match across it.
+_CODE_PLACEHOLDER = "```"
 
 
 def _split_inline_code(text: str) -> list[tuple[str, bool]]:
@@ -105,7 +112,8 @@ def iter_markdown_segments(body: str, *, inline: bool = False) -> list[tuple[str
     """Split *body* into ``(text, is_code)`` segments.
 
     Closed fenced code blocks (backticks or tildes; a fence closes only on the
-    same character with at least the same length) are marked ``is_code=True``.
+    same character with at least the same length) are marked ``is_code=True``,
+    including fences inside list items.
     An unclosed fence is left as ordinary text so nothing after it is dropped.
     When *inline* is true, backtick inline code spans outside fences are also
     marked ``is_code=True``.
@@ -113,8 +121,8 @@ def iter_markdown_segments(body: str, *, inline: bool = False) -> list[tuple[str
     segments: list[tuple[str, bool]] = []
     plain_buf: list[str] = []
     fence_buf: list[str] = []
-    fence_char: str | None = None
-    fence_len = 0
+    fence: str | None = None
+    max_indent = 0
 
     def _flush_plain() -> None:
         if not plain_buf:
@@ -128,25 +136,29 @@ def iter_markdown_segments(body: str, *, inline: bool = False) -> list[tuple[str
 
     for line in body.splitlines(keepends=True):
         bare = line.rstrip("\r\n")
-        if fence_char is None:
+        if fence is None:
             match = _OPEN_FENCE_RE.match(bare)
             if match:
-                marker, info = match.group(1), match.group(2)
+                prefix, marker, info = match.groups()
                 if marker[0] != "`" or "`" not in info:
-                    fence_char = marker[0]
-                    fence_len = len(marker)
+                    fence = marker
+                    # A fence indented further than this is part of the sample, not its end.
+                    max_indent = len(prefix.expandtabs(4)) + 3
                     fence_buf.append(line)
                     continue
             plain_buf.append(line)
         else:
             fence_buf.append(line)
-            close_re = rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
-            if re.match(close_re, bare):
+            closing = _CLOSE_FENCE_RE.match(bare)
+            if (
+                closing
+                and closing.group(2).startswith(fence)
+                and len(closing.group(1).expandtabs(4)) <= max_indent
+            ):
                 _flush_plain()
                 segments.append(("".join(fence_buf), True))
                 fence_buf.clear()
-                fence_char = None
-                fence_len = 0
+                fence = None
 
     # An unclosed fence stays ordinary text so trailing content is never dropped.
     if fence_buf:
@@ -156,13 +168,17 @@ def iter_markdown_segments(body: str, *, inline: bool = False) -> list[tuple[str
 
 
 def strip_markdown_code(body: str, *, inline: bool = False) -> str:
-    """Return *body* with closed fenced code blocks (and optionally inline code) removed.
+    """Return *body* with closed fenced code blocks (and optionally inline code) blanked out.
 
+    Each piece of code becomes three backticks, so the text around it isn't joined up.
     An unclosed fence is left intact so text after it is never dropped.
     """
-    return "".join(
-        text for text, is_code in iter_markdown_segments(body, inline=inline) if not is_code
-    )
+    parts: list[str] = []
+    for text, is_code in iter_markdown_segments(body, inline=inline):
+        if is_code:
+            text = _CODE_PLACEHOLDER + ("\n" if text.endswith("\n") else "")
+        parts.append(text)
+    return "".join(parts)
 
 
 # "Depends on:" followed by a run of #N refs separated by commas, spaces, or "and".
