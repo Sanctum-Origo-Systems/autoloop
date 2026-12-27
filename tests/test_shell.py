@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -270,7 +271,44 @@ class TestMemoryLimit:
         assert orphan_probe.alive() == []
 
 
+class TestSlowPs:
+    """A busy machine can make `ps` take seconds; the limit must hold there too (#674)."""
+
+    def test_slow_reading_still_stops_the_command(self, fake_ps, tmp_path, capsys):
+        env = fake_ps(f'sleep 1.5; exec {shutil.which("ps")} "$@"')
+        with pytest.raises(MemoryLimitExceeded, match="over the 100 MB limit"):
+            run_shell(
+                _alloc_command(), cwd=tmp_path, env=env, timeout=LONG_TIMEOUT, memory_limit=100
+            )
+        assert capsys.readouterr().err == ""
+
+    def test_stuck_ps_does_not_delay_the_timeout(self, fake_ps, orphan_probe, tmp_path):
+        env = fake_ps("exec sleep 20")
+        start = time.monotonic()
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+            run_shell(
+                orphan_probe.command("grandchild"),
+                cwd=tmp_path,
+                env=env,
+                timeout=TIMEOUT,
+                memory_limit=1000,
+            )
+        assert time.monotonic() - start < TIMEOUT + shell._PS_TIMEOUT_SECONDS / 2
+        assert excinfo.value.timeout == TIMEOUT
+        assert orphan_probe.alive() == []
+
+    def test_reading_cut_short_by_the_timeout_does_not_warn(self, fake_ps, capsys):
+        fake_ps("exec sleep 20")
+        assert shell._group_rss_kb(7, max_wait=0.05) is None
+        assert capsys.readouterr().err == ""
+
+
 class TestUnreadableMemory:
+    @pytest.fixture(autouse=True)
+    def short_ps_timeout(self, monkeypatch):
+        """Let the `ps` that hangs count as stuck while the short commands here still run."""
+        monkeypatch.setattr(shell, "_PS_TIMEOUT_SECONDS", 0.3)
+
     @BROKEN_PS
     def test_warns_once_across_runs_that_finish_normally(self, fake_ps, tmp_path, capsys, script):
         env = fake_ps(script)
