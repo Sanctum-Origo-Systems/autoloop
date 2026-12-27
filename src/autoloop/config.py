@@ -143,6 +143,7 @@ class AutoLoopConfig:
     mutation_max_mutants: int = 20
     mutation_timeout: int = 120
     mutation_threshold: int = 0
+    mutation_memory_limit: int = 4096
     project_dir: str = ""
     default_branch: str = ""
     # Cache for default_branch_name(); filled on first detection so git runs once per config.
@@ -348,6 +349,13 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
         config.mutation_timeout = int(mutation["timeout"])
     if "threshold" in mutation:
         config.mutation_threshold = int(mutation["threshold"])
+    if "memory_limit" in mutation:
+        config.mutation_memory_limit = int(mutation["memory_limit"])
+    if config.mutation_memory_limit < 0:
+        raise ValueError(
+            "mutation.memory_limit must be 0 (off) or a positive number of MB, "
+            f"got {config.mutation_memory_limit}"
+        )
 
     eval_section = data.get("eval", {})
     if "fixup_window_days" in eval_section:

@@ -8,12 +8,13 @@ import py_compile
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from autoloop import mutation
+from autoloop import mutation, shell
 from autoloop.config import AutoLoopConfig
 from autoloop.mutation import (
     MODULE_PLACEHOLDER,
@@ -25,6 +26,7 @@ from autoloop.mutation import (
     parse_diff_hunks,
     run_mutants,
 )
+from autoloop.shell import MemoryLimitExceeded
 
 
 def _added_file_diff(path: str, source: str) -> str:
@@ -664,6 +666,158 @@ class TestTestRunFailed:
     @pytest.mark.parametrize(("command", "failed"), [("exit 0", False), ("exit 1", True)])
     def test_exit_code(self, tmp_path, command, failed):
         assert mutation._test_run_failed(command, tmp_path, 10) is failed
+
+    def test_memory_stop_raises(self, tmp_path):
+        _write(tmp_path, "hog.py", HOG_SRC)
+        with pytest.raises(MemoryLimitExceeded):
+            mutation._test_run_failed(_python("hog.py"), tmp_path, 60, 100)
+
+
+# Dropping the statement that advances `start` makes the loop endless while `hits` grows.
+FIND_ALL_SRC = '''\
+def find_all(text, needle):
+    """Return the start of every match — "ü" counts as one character."""
+    hits = []
+    start = 0
+    while (index := text.find(needle, start)) != -1:
+        hits.append(index)
+        start = index + len(needle)  # "ü" advances by one — not by its two bytes
+    return hits
+'''
+
+# Hard cap that needs no rlimit (macOS doesn't enforce one on memory): the text refuses more
+# than MAX_FINDS searches. A hit costs about 40 bytes, so without a working limit the endless
+# loop still ends with an error near 400 MB. Records its own PID and that of a helper process.
+FIND_ALL_CHECK = r"""
+import os, subprocess, sys
+from finder import find_all
+
+MAX_FINDS = 10_000_000
+
+class BoundedText(str):
+    finds = 0
+
+    def find(self, *args):
+        self.finds += 1
+        if self.finds > MAX_FINDS:
+            raise RuntimeError("find_all never ends")
+        return super().find(*args)
+
+helper = subprocess.Popen(["sleep", "30"])
+try:
+    with open(sys.argv[1], "a") as f:
+        f.write(f"{os.getpid()} {helper.pid} ")
+    text = BoundedText("." * 1000 + "\u00fc..\u00fc")
+    assert find_all(text, "\u00fc") == [1000, 1003]
+finally:
+    helper.kill()
+"""
+
+# Allocates 10 MB at a time up to 300 MB, then ends without an error.
+HOG_SRC = """\
+import time
+blocks = []
+for _ in range(30):
+    blocks.append(b"x" * (10 << 20))
+    time.sleep(0.05)
+time.sleep(5)
+VALUE = 1
+"""
+
+
+class TestMemoryLimit:
+    def test_endless_find_all_is_stopped_for_memory(self, repo, orphan_probe, capsys):
+        """Regression (#650): a dropped loop advance grew a list until the timeout."""
+        target = repo / "finder.py"
+        original = FIND_ALL_SRC.encode("utf-8")
+        target.write_bytes(original)
+        _write(repo, "check.py", FIND_ALL_CHECK)
+        command = f"{_python('check.py')} {shlex.quote(str(orphan_probe.pid_file))}"
+        # Control: the check passes on the unmutated source.
+        subprocess.run(command, shell=True, cwd=repo, check=True, timeout=60)
+        orphan_probe.pid_file.unlink()
+
+        lines = FIND_ALL_SRC.split("\n")
+        line = next(n for n, text in enumerate(lines, 1) if "start = index" in text)
+        mutants = [
+            m
+            for m in mutate_source("finder.py", FIND_ALL_SRC, [(line, line)])
+            if m.description == "drop statement `Assign`"
+        ]
+        assert len(mutants) == 1
+        cfg = AutoLoopConfig(
+            mutation_test_cmd=command, mutation_timeout=120, mutation_memory_limit=150
+        )
+        started = time.monotonic()
+        result = run_mutants(mutants, repo, cfg)
+
+        assert time.monotonic() - started < 60
+        assert (result.killed, result.survived, result.errored) == (1, 0, [])
+        # Reaching MAX_FINDS also counts as killed, so check what stopped the mutant.
+        assert capsys.readouterr().out == (
+            f"Mutant stopped for memory (over 150 MB): finder.py:{line} in find_all: "
+            "drop statement `Assign`\n"
+        )
+        assert target.read_bytes() == original
+        assert len(orphan_probe.pids()) == 2
+        assert orphan_probe.alive() == []
+
+    def test_next_mutants_run_and_are_scored(self, repo, capsys):
+        _write(repo, "mod.py", "VALUE = 1\n")
+        _write(repo, "check.py", "import mod\nassert mod.VALUE < 3\n")
+        _commit(repo)
+        before = _snapshot(repo)
+        mutants = [
+            Mutant("mod.py", MODULE_PLACEHOLDER, 1, "hog", HOG_SRC),
+            Mutant("mod.py", MODULE_PLACEHOLDER, 1, "constant 1 -> 2", "VALUE = 2\n"),
+            Mutant("mod.py", MODULE_PLACEHOLDER, 1, "constant 1 -> 3", "VALUE = 3\n"),
+        ]
+        cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"), mutation_memory_limit=100)
+        result = run_mutants(mutants, repo, cfg)
+        assert result.killed == 2
+        assert result.survivors == [Survivor("mod.py", MODULE_PLACEHOLDER, "constant 1 -> 2")]
+        assert capsys.readouterr().out == (
+            "Mutant stopped for memory (over 100 MB): mod.py:1 in <module>: hog\n"
+        )
+        assert _snapshot(repo) == before
+
+    def test_output_names_only_mutants_stopped_for_memory(self, repo, capsys):
+        outcomes = [
+            MemoryLimitExceeded("over"),
+            subprocess.CompletedProcess("tests", 1),
+            subprocess.TimeoutExpired("tests", 1),
+            subprocess.CompletedProcess("tests", 0),
+            MemoryLimitExceeded("over"),
+        ]
+        cfg = AutoLoopConfig(mutation_memory_limit=512)
+        with patch("autoloop.mutation.run_shell", side_effect=outcomes):
+            result = run_mutants(_fake_mutants(5), repo, cfg)
+        assert (result.killed, result.survived) == (4, 1)
+        assert capsys.readouterr().out.splitlines() == [
+            "Mutant stopped for memory (over 512 MB): calc.py:2 in add: mutation 0",
+            "Mutant stopped for memory (over 512 MB): calc.py:2 in add: mutation 4",
+        ]
+
+    @pytest.mark.parametrize("limit", [512, 0])
+    def test_limit_passed_to_run_shell(self, repo, limit):
+        with patch("autoloop.mutation.run_shell", side_effect=_ok) as run:
+            run_mutants(_fake_mutants(1), repo, AutoLoopConfig(mutation_memory_limit=limit))
+        assert run.call_args.kwargs["memory_limit"] == limit
+
+    @pytest.mark.parametrize(("expected", "killed"), [(3, 1), (None, 0)])
+    def test_result_under_limit_matches_unlimited_run(self, repo, capsys, expected, killed):
+        """Memory is read only when a limit is set, and the score is the same either way."""
+        check = f"import time, calc\ntime.sleep(0.5)\nassert calc.add(1, 2) == {expected}\n"
+        _write(repo, "check.py", check)
+        results = {}
+        for limit in (1000, 0):
+            cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"), mutation_memory_limit=limit)
+            with patch.object(shell, "_group_rss_kb", wraps=shell._group_rss_kb) as read_memory:
+                results[limit] = run_mutants(_add_mutants(), repo, cfg)
+            assert read_memory.called is (limit > 0)
+        assert results[1000] == results[0]
+        assert results[0].killed == killed
+        assert capsys.readouterr().out == ""
 
 
 class TestKillRate:
