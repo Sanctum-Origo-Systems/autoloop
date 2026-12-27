@@ -1,17 +1,45 @@
 name: CI
+# Names a manual run after the commit it tests. Other events keep GitHub's default name.
+run-name: ${{ inputs.ref && format('CI on {0}', inputs.ref) || '' }}
 on:
   push:
     branches: [main]
   pull_request:
   merge_group:
+  # Runs Ubuntu and macOS on any commit, e.g. the one about to be tagged:
+  #   gh workflow run ci.yml -f ref=<commit>
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit, tag or branch to test. Leave empty for the selected branch.
+        required: false
+        type: string
 jobs:
   test:
     strategy:
+      # A macOS failure must not cancel the Ubuntu run, which is a required check.
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Waiting for a macOS runner can take far longer than the tests, so macOS runs only
+        # for a release: on pull requests from this repo titled "chore: release v...", and
+        # on manual runs. It isn't a required check, so look at its result before tagging.
+        os: >-
+          ${{ fromJSON(
+            (
+              github.event_name == 'workflow_dispatch' ||
+              (
+                github.event_name == 'pull_request' &&
+                github.event.pull_request.head.repo.full_name == github.repository &&
+                startsWith(github.event.pull_request.title, 'chore: release v')
+              )
+            ) && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]'
+          ) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Empty except on a manual run, where checkout then uses its default.
+          ref: ${{ inputs.ref }}
       - uses: astral-sh/setup-uv@v4
       - run: uv sync
       - run: uv lock --check
