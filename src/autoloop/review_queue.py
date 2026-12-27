@@ -83,6 +83,88 @@ def fetch_ci_status(pr_number: int, cfg: AutoLoopConfig) -> str:
     return "pass"
 
 
+_OPEN_FENCE_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+_INLINE_CODE_RE = re.compile(r"(`+)([^\n]*?)\1")
+
+
+def _split_inline_code(text: str) -> list[tuple[str, bool]]:
+    """Split non-fenced *text* into ``(chunk, is_code)`` segments for inline backtick spans."""
+    segments: list[tuple[str, bool]] = []
+    pos = 0
+    for match in _INLINE_CODE_RE.finditer(text):
+        if match.start() > pos:
+            segments.append((text[pos : match.start()], False))
+        segments.append((match.group(0), True))
+        pos = match.end()
+    if pos < len(text):
+        segments.append((text[pos:], False))
+    return segments
+
+
+def iter_markdown_segments(body: str, *, inline: bool = False) -> list[tuple[str, bool]]:
+    """Split *body* into ``(text, is_code)`` segments.
+
+    Closed fenced code blocks (backticks or tildes; a fence closes only on the
+    same character with at least the same length) are marked ``is_code=True``.
+    An unclosed fence is left as ordinary text so nothing after it is dropped.
+    When *inline* is true, backtick inline code spans outside fences are also
+    marked ``is_code=True``.
+    """
+    segments: list[tuple[str, bool]] = []
+    plain_buf: list[str] = []
+    fence_buf: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+
+    def _flush_plain() -> None:
+        if not plain_buf:
+            return
+        chunk = "".join(plain_buf)
+        plain_buf.clear()
+        if inline:
+            segments.extend(_split_inline_code(chunk))
+        else:
+            segments.append((chunk, False))
+
+    for line in body.splitlines(keepends=True):
+        bare = line.rstrip("\r\n")
+        if fence_char is None:
+            match = _OPEN_FENCE_RE.match(bare)
+            if match:
+                marker, info = match.group(1), match.group(2)
+                if marker[0] != "`" or "`" not in info:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    fence_buf.append(line)
+                    continue
+            plain_buf.append(line)
+        else:
+            fence_buf.append(line)
+            close_re = rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$"
+            if re.match(close_re, bare):
+                _flush_plain()
+                segments.append(("".join(fence_buf), True))
+                fence_buf.clear()
+                fence_char = None
+                fence_len = 0
+
+    # An unclosed fence stays ordinary text so trailing content is never dropped.
+    if fence_buf:
+        plain_buf.extend(fence_buf)
+    _flush_plain()
+    return segments
+
+
+def strip_markdown_code(body: str, *, inline: bool = False) -> str:
+    """Return *body* with closed fenced code blocks (and optionally inline code) removed.
+
+    An unclosed fence is left intact so text after it is never dropped.
+    """
+    return "".join(
+        text for text, is_code in iter_markdown_segments(body, inline=inline) if not is_code
+    )
+
+
 # "Depends on:" followed by a run of #N refs separated by commas, spaces, or "and".
 # Separators use [ \t] so a list never spills onto the next line.
 _DEPENDS_ON_RE = re.compile(
@@ -95,9 +177,10 @@ def parse_dependency_numbers(body: str) -> list[int]:
     """Extract every issue number from all ``Depends on: #A, #B and #C`` lists in *body*.
 
     Numbers are returned in order of appearance with duplicates removed.
+    Dependencies inside fenced code blocks or inline code are ignored.
     """
     numbers: list[int] = []
-    for match in _DEPENDS_ON_RE.finditer(body):
+    for match in _DEPENDS_ON_RE.finditer(strip_markdown_code(body, inline=True)):
         for n in re.findall(r"#(\d+)", match.group(1)):
             if int(n) not in numbers:
                 numbers.append(int(n))

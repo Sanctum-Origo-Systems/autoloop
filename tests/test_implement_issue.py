@@ -4241,6 +4241,11 @@ def test_parse_spec_references_none():
     assert implement_issue.parse_spec_references("Spec: docs/specs/01.md\nno refs") == []
 
 
+def test_parse_spec_references_ignores_fenced_code():
+    body = "```markdown\nSpec: docs/specs/sample.md#ignored\n```\n\nSpec: docs/specs/real.md#kept\n"
+    assert implement_issue.parse_spec_references(body) == ["docs/specs/real.md#kept"]
+
+
 def test_build_context_block_empty_without_context_paths(monkeypatch, tmp_path):
     _setup_spec_prompt(monkeypatch, tmp_path)
     block = implement_issue.build_context_block("Spec: docs/specs/01.md#admission", tmp_path)
