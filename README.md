@@ -153,8 +153,10 @@ This is a preview. Nothing was changed.
 ```
 
 - It is read-only: it fetches the default branch and reads `autoloop.toml` and `.claude/settings.json` from there, so local edits and unmerged branches don't count. Your checkout is not touched. For now, `autoloop upgrade` without the flag does the same, so make the listed changes by hand.
-- So far it checks one thing: that agents may delete files with `git rm`. It proposes `Bash(git rm *)` unless a rule in `permissions.allow` already allows that, or one in `permissions.deny` or `permissions.ask` covers it. The notes below list the other manual steps.
-- If it can't make sense of `.claude/settings.json`, for example because it is invalid JSON, it prints the rule to paste instead.
+- So far it checks two things. The notes below list the other manual steps.
+  - Agents may delete files with `git rm`. It proposes `Bash(git rm *)` unless a rule in `permissions.allow` already allows that, or one in `permissions.deny` or `permissions.ask` covers it.
+  - `permissions.deny` has the rules that `autoloop init` writes, such as `Bash(git push*)`. It proposes the ones that no equivalent or broader rule covers. A deny rule beats an allow rule, so a rule that would block something in your `permissions.allow` or `permissions.ask` is left out, and the preview names both rules so you can decide.
+- If it can't make sense of `.claude/settings.json`, for example because it is invalid JSON, it prints the rules to paste instead.
 - It exits 0 whether or not there are changes to make, and non-zero if the fetch fails or `autoloop.toml` is missing or invalid on the default branch.
 
 **Upgrading to v0.26.0 from an earlier release:** `autoloop init` never rewrites existing files, so two steps are by hand in each repo set up earlier:

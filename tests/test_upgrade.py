@@ -13,15 +13,23 @@ import pytest
 from autoloop import __version__, upgrade
 from autoloop.cli import main
 from autoloop.config import AutoLoopConfig
+from autoloop.init import DENY_LIST, build_settings_allowlist
 from autoloop.upgrade import (
     ALLOW_KEY,
+    DENY_KEY,
     GIT_RM_RULE,
     MORE_ACCESS,
     SETTINGS_PATH,
     Change,
     Message,
     UpgradeError,
+    _bash_pattern,
+    _deny_covers,
+    _overlaps,
+    _pattern_matches,
+    _resolve_tool_globs,
     _rule_matches,
+    deny_rules,
     format_preview,
     git_rm_rule,
     load_state,
@@ -40,7 +48,7 @@ def _git(cwd: Path, *args: str) -> str:
     ).stdout.strip()
 
 
-def _settings(allow=("Read",), deny=()) -> str:
+def _settings(allow=("Read",), deny=DENY_LIST) -> str:
     return json.dumps({"permissions": {"allow": list(allow), "deny": list(deny)}})
 
 
@@ -446,3 +454,212 @@ def test_message_for_unrecognised_settings(settings, reason):
 )
 def test_rule_matches(rule, command, expected):
     assert _rule_matches(rule, command) is expected
+
+
+# --- deny-rules ---
+
+
+def _run_with(repo, monkeypatch, capsys, settings: str) -> str:
+    """Return the preview for a repo whose default branch has the given settings file."""
+    _publish(repo, settings)
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+    return capsys.readouterr().out
+
+
+def _proposed(out: str) -> list[str]:
+    """Return the deny rules that the preview lists under `Will change`."""
+    section = out.partition("Will change:\n")[2].partition("\n\n")[0]
+    prefix = f"    add to {DENY_KEY}: "
+    return [line.removeprefix(prefix) for line in section.splitlines() if line.startswith(prefix)]
+
+
+def test_deny_step_is_registered():
+    assert upgrade.STEPS["deny-rules"] is deny_rules
+
+
+def test_deny_list_entries_end_in_their_only_star():
+    """_deny_covers() and _overlaps() rely on this."""
+    for entry in DENY_LIST:
+        pattern = _bash_pattern(entry)
+        assert pattern is not None and pattern.index("*") == len(pattern) - 1
+
+
+def test_only_missing_deny_rules_are_proposed(repo, monkeypatch, capsys):
+    settings = _settings([GIT_RM_RULE], ["Bash(gh *)", "Read(.env)", "Bash(rm -rf*)"])
+
+    out = _run_with(repo, monkeypatch, capsys, settings)
+
+    assert _proposed(out) == ["Bash(git push*)", "Bash(git reset*)"]
+    assert "Bash(gh *)" not in out
+    assert "Bash(rm -rf*)" not in out
+    assert "Needs a person" not in out
+    assert MORE_ACCESS not in out
+
+
+def test_deny_rule_that_would_block_an_allowed_command(repo, monkeypatch, capsys):
+    settings = _settings([GIT_RM_RULE, "Bash(gh issue view*)"], ["Bash(git push*)"])
+
+    out = _run_with(repo, monkeypatch, capsys, settings)
+
+    assert _proposed(out) == ["Bash(git reset*)", "Bash(rm -rf*)"]
+    message = next(line for line in out.splitlines() if "is left out" in line)
+    assert "`Bash(gh issue view*)` in permissions.allow" in message
+    assert "`Bash(gh *)`" in message
+    assert '    "Bash(gh *)"' in out.splitlines()
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        json.dumps({"permissions": {"allow": [GIT_RM_RULE]}}),
+        _settings([GIT_RM_RULE], []),
+    ],
+    ids=["missing", "empty"],
+)
+def test_every_deny_rule_is_proposed_when_there_are_none(repo, monkeypatch, capsys, settings):
+    out = _run_with(repo, monkeypatch, capsys, settings)
+    assert _proposed(out) == DENY_LIST
+    assert "Needs a person" not in out
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        json.dumps({"permissions": {"allow": [GIT_RM_RULE], "deny": "Bash(git push*)"}}),
+        "{not json",
+    ],
+    ids=["deny-not-a-list", "invalid-json"],
+)
+def test_unrecognised_settings_give_deny_rules_to_paste(repo, monkeypatch, capsys, settings):
+    out = _run_with(repo, monkeypatch, capsys, settings)
+
+    assert "Will change" not in out
+    lines = out.splitlines()
+    start = next(i for i, line in enumerate(lines) if line.endswith("to permissions.deny:")) + 1
+    pasted = "".join(lines[start : start + len(DENY_LIST)])
+    assert json.loads(f"[{pasted}]") == DENY_LIST
+
+
+def test_ask_rule_also_keeps_a_deny_rule_out():
+    permissions = {
+        "allow": ["Bash(gh pr view*)"],
+        "ask": ["Bash(gh pr create*)"],
+        "deny": [rule for rule in DENY_LIST if rule != "Bash(gh *)"],
+    }
+    [message] = deny_rules(FakeState(json.dumps({"permissions": permissions})))
+    assert isinstance(message, Message)
+    assert "`Bash(gh pr view*)` in permissions.allow" in message.text
+    assert "`Bash(gh pr create*)` in permissions.ask" in message.text
+
+
+def test_covered_deny_rule_is_not_reported_as_a_conflict():
+    """The commands are blocked already, so there is nothing to add or decide."""
+    assert deny_rules(FakeState(_settings(["Bash(gh issue view*)"]))) == []
+
+
+def test_tool_globs_count_in_deny_and_ask_but_not_in_allow():
+    assert deny_rules(FakeState(_settings(deny=["*"]))) == []
+    asks = deny_rules(FakeState(json.dumps({"permissions": {"ask": ["*"]}})))
+    assert [json.loads(message.paste) for message in asks] == DENY_LIST
+    change = Change(SETTINGS_PATH, DENY_KEY, tuple(DENY_LIST))
+    assert deny_rules(FakeState(_settings(["*"], []))) == [change]
+
+
+def test_allow_rules_from_init_do_not_conflict():
+    settings = build_settings_allowlist("uv run pytest", "uv run ruff check")
+    assert deny_rules(FakeState(json.dumps(settings))) == []
+    del settings["permissions"]["deny"]
+    change = Change(SETTINGS_PATH, DENY_KEY, tuple(DENY_LIST))
+    assert deny_rules(FakeState(json.dumps(settings))) == [change]
+
+
+@pytest.mark.parametrize(
+    ("rule", "entry"),
+    [
+        ("Bash(git push*)", "Bash(git push*)"),
+        ("Bash(git push *)", "Bash(git push*)"),
+        ("Bash(git push:*)", "Bash(git push*)"),
+        ("Bash(git *)", "Bash(git push*)"),
+        ("Bash(git:*)", "Bash(git reset*)"),
+        ("Bash(gh:*)", "Bash(gh *)"),
+        ("Bash(gh*)", "Bash(gh *)"),
+        ("Bash(rm *)", "Bash(rm -rf*)"),
+        ("Bash(rm -r*)", "Bash(rm -rf*)"),
+        ("Bash(*)", "Bash(gh *)"),
+        ("Bash", "Bash(gh *)"),
+    ],
+)
+def test_equivalent_or_broader_deny_rule_counts_as_present(rule, entry):
+    assert _deny_covers(rule, entry)
+    others = [other for other in DENY_LIST if other != entry]
+    assert deny_rules(FakeState(_settings(deny=[*others, rule]))) == []
+
+
+@pytest.mark.parametrize(
+    ("rule", "entry"),
+    [
+        ("Bash(git push)", "Bash(git push*)"),
+        ("Bash(git push --force*)", "Bash(git push*)"),
+        ("Bash(git push * main)", "Bash(git push*)"),
+        ("Bash(git reset --hard*)", "Bash(git reset*)"),
+        ("Bash(gh pr merge*)", "Bash(gh *)"),
+        ("Read(git push*)", "Bash(git push*)"),
+    ],
+)
+def test_narrower_deny_rule_does_not_count_as_present(rule, entry):
+    assert not _deny_covers(rule, entry)
+    others = [other for other in DENY_LIST if other != entry]
+    change = Change(SETTINGS_PATH, DENY_KEY, (entry,))
+    assert deny_rules(FakeState(_settings(deny=[*others, rule]))) == [change]
+
+
+@pytest.mark.parametrize(
+    ("rule", "entry", "expected"),
+    [
+        ("Bash(gh issue view*)", "Bash(gh *)", True),
+        ("Bash(gh issue list)", "Bash(gh *)", True),
+        ("Bash(gh:*)", "Bash(gh *)", True),
+        ("Bash(gh)", "Bash(gh *)", True),
+        ("Bash(g*)", "Bash(gh *)", True),
+        ("Bash(* --version)", "Bash(gh *)", True),
+        ("Bash(git *)", "Bash(git push*)", True),
+        ("Bash(git * main)", "Bash(git push*)", True),
+        ("Bash(rm *)", "Bash(rm -rf*)", True),
+        ("Bash(*)", "Bash(rm -rf*)", True),
+        ("Bash", "Bash(rm -rf*)", True),
+        ("Bash(ghq *)", "Bash(gh *)", False),
+        ("Bash(git status)", "Bash(git push*)", False),
+        ("Bash(git pus)", "Bash(git push*)", False),
+        ("Bash(rm docs/*)", "Bash(rm -rf*)", False),
+        ("Bash(echo gh *)", "Bash(gh *)", False),
+        ("Read", "Bash(gh *)", False),
+    ],
+)
+def test_overlaps(rule, entry, expected):
+    assert _overlaps(rule, entry) is expected
+
+
+@pytest.mark.parametrize(
+    ("rule", "expected"),
+    [
+        ("Bash", "*"),
+        ("Bash(git rm:*)", "git rm *"),
+        ("Bash(git:* push)", "git:* push"),
+        ("Read(docs/*)", None),
+    ],
+)
+def test_bash_pattern(rule, expected):
+    assert _bash_pattern(rule) == expected
+
+
+@pytest.mark.parametrize(
+    ("pattern", "command", "expected"),
+    [("git * main", "git push main", True), ("git", "git push", False), ("", "", True)],
+)
+def test_pattern_matches(pattern, command, expected):
+    assert _pattern_matches(pattern, command) is expected
+
+
+def test_resolve_tool_globs():
+    rules = ["*", "B*", "mcp__*", "Bash(gh *)", "Read"]
+    assert _resolve_tool_globs(rules) == ["Bash", "Bash", "mcp__*", "Bash(gh *)", "Read"]
