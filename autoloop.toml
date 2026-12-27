@@ -23,7 +23,7 @@ max_retries = 3
 tree_truncation = 3000
 diff_truncation = 8000
 error_truncation = 2000
-spec_truncation = 4000
+spec_truncation = 10000
 
 # Paths the builder must never modify — issues targeting these get needs-human
 protected_paths = ["autoloop.toml"]
