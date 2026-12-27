@@ -280,7 +280,7 @@ You don't need to list which files to modify. Triage identifies the relevant fil
 
 Issues can be any size. If an issue is too large, triage automatically decomposes it into ordered sub-issues with dependency tracking. Each sub-issue keeps the parent's `Spec:` lines and its labels, except labels that describe triage state (`triage_labels`, `review-queue`, and `p0` to `p3`).
 
-To order issues yourself, add a `Depends on:` line to the issue body, e.g. `Depends on: #12, #15`. Implement skips the issue until every listed issue is closed. If a dependency's state can't be read, the issue counts as blocked. A hand-written PR can carry the same line in its body, and the [Review Queue](#the-review-queue-issue) lists it as `blocked` until the dependency closes.
+To order issues yourself, add a `Depends on:` line to the issue body, e.g. `Depends on: #12, #15`. Write it as plain text: a line in a code block or inline code is treated as an example and ignored. Implement skips the issue until every listed issue is closed. If a dependency's state can't be read, the issue counts as blocked. A hand-written PR can carry the same line in its body, and the [Review Queue](#the-review-queue-issue) lists it as `blocked` until the dependency closes.
 
 ### 5. Triage
 

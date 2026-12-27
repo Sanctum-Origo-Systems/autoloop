@@ -24,6 +24,7 @@ from autoloop.review_queue import (
     _DEPENDS_ON_RE,
     iter_markdown_segments,
     parse_dependency_numbers,
+    strip_markdown_code,
 )
 
 PRIORITY_LABELS = ("p0", "p1", "p2", "p3")
@@ -217,10 +218,11 @@ def _extract_dependency_notes(body: str) -> str:
 def _extract_parent_dependency_numbers(body: str) -> list[int]:
     """Collect dependency numbers from bare ``Depends on:`` lines and a '## Dependencies' section.
 
-    Numbers are returned in order of appearance with duplicates removed.
+    Fenced code blocks are ignored. Numbers are returned in order of appearance with
+    duplicates removed.
     """
     numbers = parse_dependency_numbers(body)
-    for n in re.findall(r"#(\d+)", _extract_dependency_notes(body)):
+    for n in re.findall(r"#(\d+)", _extract_dependency_notes(strip_markdown_code(body))):
         if int(n) not in numbers:
             numbers.append(int(n))
     return numbers
