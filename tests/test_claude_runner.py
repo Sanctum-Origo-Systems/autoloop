@@ -4,9 +4,55 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 import autoloop.claude_runner as claude_runner
-from autoloop.claude_runner import ClaudeResult, run_claude
+from autoloop.claude_runner import ClaudeResult, extract_json_object, run_claude
 from autoloop.config import AutoLoopConfig
+
+_F = "`" * 3
+_REPLY = {
+    "verdict": "ready",
+    "reason": f"Write `a.json`, `b.jsonl`; `--json`, `json.loads(x)`\n{_F}json\n{{}}\n{_F}",
+}
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "@",
+        f"{_F}\n@\n{_F}",
+        f"{_F}json\n@\n{_F}",
+        f"{_F}JSON\n@\n{_F}",
+        f"Here is the verdict:\n\n{_F}json\n@\n{_F}\n\nThe {{path}} is a guess.",
+        "Verdict: @ Done.",
+    ],
+)
+def test_extract_json_object_ignores_wrapping(template, indent):
+    """Regression (#634): a wrapped reply parses to the same value as the bare JSON."""
+    text = template.replace("@", json.dumps(_REPLY, indent=indent))
+    assert extract_json_object(text, "verdict") == _REPLY
+
+
+def test_extract_json_object_skips_stray_objects_in_prose():
+    text = f'The default is {{}} or {{"a": 1}}, not {{x}}.\n{_F}json\n{json.dumps(_REPLY)}\n{_F}'
+    assert extract_json_object(text, "verdict") == _REPLY
+
+
+def test_extract_json_object_returns_first_match_on_any_key():
+    assert extract_json_object('{"b": 1} {"a": 2}', "a", "b") == {"b": 1}
+
+
+def test_extract_json_object_truncated_reply_does_not_return_inner_object():
+    text = '{"verdict": "needs-decomposition", "decomposition": [{"order": 1}, {"ord'
+    assert extract_json_object(text, "verdict") is None
+
+
+@pytest.mark.parametrize("text", ["", "not json", "[1, 2]", '{"other": 1}', f"{_F}json\n{_F}"])
+def test_extract_json_object_none_without_match(text):
+    assert extract_json_object(text, "verdict") is None
+
 
 _FULL_RESPONSE = {
     "result": "the response text",

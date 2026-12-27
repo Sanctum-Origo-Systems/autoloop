@@ -118,3 +118,24 @@ def run_claude(
         )
     except (json.JSONDecodeError, KeyError):
         return ClaudeResult(result.stdout, 0, 0, 0, 0, 0, success=True)
+
+
+def extract_json_object(text: str, *keys: str) -> dict | None:
+    """Return the first JSON object in *text* that has any of *keys*, or None.
+
+    Accepts bare JSON, a fenced block and surrounding prose by decoding from every `{`,
+    and never edits the text. Requiring a key skips stray objects in prose and the inner
+    objects of a truncated reply.
+    """
+    decoder = json.JSONDecoder()
+    idx = text.find("{")
+    while idx != -1:
+        try:
+            obj, end = decoder.raw_decode(text, idx)
+        except json.JSONDecodeError:
+            end = idx + 1
+        else:
+            if any(key in obj for key in keys):
+                return obj
+        idx = text.find("{", end)
+    return None
