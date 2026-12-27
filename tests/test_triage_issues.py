@@ -5111,6 +5111,23 @@ def test_replace_dependency_no_duplicates_and_leaves_other_numbers():
     assert replace_dependency("Depends on: #5000", 500, [502]) == "Depends on: #5000"
 
 
+def test_replace_dependency_leaves_code_samples_unchanged():
+    from autoloop.triage_issues import replace_dependency
+
+    body = (
+        "Example:\n\n"
+        "```python\n"
+        'sample = "The quick brown fox — über.\\nDepends on: #500\\n"\n'
+        "```\n\n"
+        "Inline `Depends on: #500` stays.\n\n"
+        "Depends on: #500\n"
+    )
+    result = replace_dependency(body, 500, [501, 502])
+    assert 'sample = "The quick brown fox — über.\\nDepends on: #500\\n"' in result
+    assert "Inline `Depends on: #500` stays." in result
+    assert result.endswith("Depends on: #501, #502\n")
+
+
 def test_build_dependency_rewrite_comment_names_parent_and_sub_issues():
     from autoloop.triage_issues import build_dependency_rewrite_comment
 

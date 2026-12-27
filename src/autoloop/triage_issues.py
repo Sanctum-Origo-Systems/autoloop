@@ -20,7 +20,11 @@ from autoloop.claude_runner import ClaudeResult, extract_json_object, run_claude
 from autoloop.config import REVIEW_QUEUE_LABEL
 from autoloop.create_issue import build_issue_body
 from autoloop.implement_issue import detect_issue_type, parse_spec_references, read_conventions
-from autoloop.review_queue import _DEPENDS_ON_RE, parse_dependency_numbers
+from autoloop.review_queue import (
+    _DEPENDS_ON_RE,
+    iter_markdown_segments,
+    parse_dependency_numbers,
+)
 
 PRIORITY_LABELS = ("p0", "p1", "p2", "p3")
 
@@ -272,7 +276,10 @@ def replace_dependency(body: str, old: int, new: list[int]) -> str:
         prefix = match.group(0)[: match.start(1) - match.start(0)]
         return prefix + ", ".join(f"#{n}" for n in refs)
 
-    return _DEPENDS_ON_RE.sub(_rewrite, body)
+    return "".join(
+        text if is_code else _DEPENDS_ON_RE.sub(_rewrite, text)
+        for text, is_code in iter_markdown_segments(body, inline=True)
+    )
 
 
 def build_dependency_rewrite_comment(parent: int, new: list[int]) -> str:

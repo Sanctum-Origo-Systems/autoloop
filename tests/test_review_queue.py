@@ -203,6 +203,42 @@ def test_parse_depends_on_list_on_one_line():
     assert parse_dependency_numbers("Depends on: #13, #14, #9, #12") == [13, 14, 9, 12]
 
 
+def test_parse_depends_on_ignores_fenced_and_inline_code():
+    body = (
+        "## Steps to reproduce\n\n"
+        "```python\n"
+        'body = "The quick brown fox — über.\\n\\nDepends on: #633\\n"\n'
+        "```\n\n"
+        "~~~markdown\n"
+        "Depends on: #11\n"
+        "~~~\n\n"
+        "````markdown\n"
+        "```python\n"
+        "Depends on: #22\n"
+        "```\n"
+        "Depends on: #33\n"
+        "````\n\n"
+        "Mentioned `Depends on: #44` inline.\n"
+    )
+    assert parse_dependency_numbers(body) == []
+
+
+def test_parse_depends_on_keeps_real_lines_outside_code():
+    body = (
+        "```python\n"
+        "Depends on: #10\n"
+        "```\n\n"
+        "Inline `Depends on: #20` example.\n\n"
+        "Depends on: #30, #40 and #50\n"
+    )
+    assert parse_dependency_numbers(body) == [30, 40, 50]
+
+
+def test_parse_depends_on_keeps_line_after_unclosed_fence():
+    body = "```python\nDepends on: #1\n```\n```python\nsample\nDepends on: #99\n"
+    assert parse_dependency_numbers(body) == [99]
+
+
 # --- refresh_review_queue ---
 
 

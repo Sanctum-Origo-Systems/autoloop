@@ -506,6 +506,20 @@ def test_extract_files_none():
     assert extract_files_from_spec("No files mentioned") == []
 
 
+def test_extract_files_ignores_fenced_code_and_keeps_inline_paths():
+    body = (
+        "## Steps to reproduce\n\n"
+        "```python\n"
+        'body = "The quick brown fox — über.\\n\\nDepends on: #633\\n"\n'
+        "```\n\n"
+        "```markdown\n"
+        "**Files:** `config/app.toml`\n"
+        "```\n\n"
+        "**Files:** `src/fox/jump.py`\n"
+    )
+    assert extract_files_from_spec(body) == ["src/fox/jump.py"]
+
+
 # --- Pure function tests: extract_problem_from_spec ---
 
 
