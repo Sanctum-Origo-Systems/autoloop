@@ -6,6 +6,7 @@ After a preview and a confirmation, it publishes the changes as one pull request
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -17,18 +18,27 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from autoloop import __version__
-from autoloop.config import AutoLoopConfig, default_branch_name, default_branch_ref
+from autoloop.config import (
+    AutoLoopConfig,
+    default_branch_name,
+    default_branch_ref,
+    parse_upgrade_skip,
+)
+from autoloop.init import DENY_LIST
 from autoloop.repo_pr import RepoPRError, _find_open_pr, open_repo_pr
 
 CONFIG_PATH = "autoloop.toml"
 SETTINGS_PATH = ".claude/settings.json"
 ALLOW_KEY = "permissions.allow"
+DENY_KEY = "permissions.deny"
+ASK_KEY = "permissions.ask"
 GIT_RM_RULE = "Bash(git rm *)"
 MORE_ACCESS = "GIVES AGENTS MORE ACCESS"
 UPGRADE_BRANCH = "chore/autoloop-upgrade"
 PR_TITLE = f"chore: upgrade autoloop files to v{__version__}"
 # What an allow rule that a step adds lets agents do, for the pull request body.
 RULE_MEANINGS = {GIT_RM_RULE: "delete tracked files with `git rm`"}
+MODEL_KEYS = ("impl_model", "review_model", "triage_model")
 
 
 class UpgradeError(Exception):
@@ -114,8 +124,9 @@ def _origin_default_branch(repo_dir: Path) -> str:
 def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
     """Fetch *branch*, updating only origin/<branch>, and read autoloop.toml from it.
 
-    The returned state's cfg only has the fields that name the repo: repo, project_dir and
-    default_branch. The last is what autoloop.toml sets, or *branch* if it sets none.
+    The returned state's cfg only has the fields that name the repo (repo, project_dir and
+    default_branch), the models and upgrade_skip. default_branch is what autoloop.toml sets, or
+    *branch* if it sets none. The models ignore environment variables.
     """
     # The explicit refspec updates origin/<branch> even in a single-branch clone.
     _git(
@@ -136,9 +147,15 @@ def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
         raise UpgradeError(
             f"{CONFIG_PATH} on {default_branch_ref(cfg)} is not valid TOML: {exc}"
         ) from exc
-    for key in ("repo", "default_branch"):
+    for key in ("repo", "default_branch", *MODEL_KEYS):
         if not isinstance(data.get(key, ""), str):
             raise UpgradeError(f"{key} in {CONFIG_PATH} must be a string")
+    try:
+        cfg.upgrade_skip = parse_upgrade_skip(data)
+    except ValueError as exc:
+        raise UpgradeError(f"{CONFIG_PATH} on {default_branch_ref(cfg)}: {exc}") from exc
+    for key in MODEL_KEYS:
+        setattr(cfg, key, data.get(key, getattr(cfg, key)))
     # The same precedence as load_config().
     cfg.repo = os.environ.get("AUTOLOOP_REPO") or data.get("repo", cfg.repo)
     cfg.default_branch = data.get("default_branch") or branch
@@ -190,17 +207,25 @@ def _permission_rules(state: RepoState) -> tuple[list[str], list[str], list[str]
     return lists[0], lists[1], lists[2]
 
 
-def _rule_matches(rule: str, command: str) -> bool:
-    """Return True if the permission rule *rule* matches the Bash command *command*."""
+def _bash_pattern(rule: str) -> str | None:
+    """Return the command pattern of a Bash permission rule, or None for another tool's rule."""
     if rule == "Bash":
-        return True
+        return "*"
     match = re.fullmatch(r"Bash\((.*)\)", rule, re.DOTALL)
-    if not match:
-        return False
     # `git rm:*` is another way to write `git rm *`.
-    pattern = re.sub(r":\*$", " *", match[1])
+    return re.sub(r":\*$", " *", match[1]) if match else None
+
+
+def _pattern_matches(pattern: str, command: str) -> bool:
+    """Return True if *pattern*, where `*` stands for any text, matches all of *command*."""
     regex = ".*".join(re.escape(part) for part in pattern.split("*"))
     return re.fullmatch(regex, command, re.DOTALL) is not None
+
+
+def _rule_matches(rule: str, command: str) -> bool:
+    """Return True if the permission rule *rule* matches the Bash command *command*."""
+    pattern = _bash_pattern(rule)
+    return pattern is not None and _pattern_matches(pattern, command)
 
 
 # No rule spells out this argument, so only a rule that covers `git rm` on any file matches.
@@ -223,16 +248,95 @@ def git_rm_rule(state: RepoState) -> Change | Message | None:
     return Change(SETTINGS_PATH, ALLOW_KEY, (GIT_RM_RULE,))
 
 
-# Each step reads the state and returns a change, a message for a person, or None if there is
-# nothing to do. Register each on its own line.
-STEPS: dict[str, Callable[[RepoState], Change | Message | None]] = {
+def _resolve_tool_globs(rules: list[str]) -> list[str]:
+    """Replace tool-name globs that match Bash, such as `*`, with `Bash`.
+
+    Claude Code accepts these globs in deny and ask rules, but ignores them in allow rules.
+    """
+    return ["Bash" if fnmatch.fnmatchcase("Bash", rule) else rule for rule in rules]
+
+
+# The next two take an *entry* from DENY_LIST, whose only `*` is at the end.
+
+
+def _deny_covers(rule: str, entry: str) -> bool:
+    """Return True if the deny rule *rule* blocks the command of *entry* with any arguments."""
+    command = _bash_pattern(entry).removesuffix("*").rstrip()
+    # As for `git rm`, no rule spells out this argument.
+    return _rule_matches(rule, f"{command} \0")
+
+
+def _overlaps(rule: str, entry: str) -> bool:
+    """Return True if some Bash command matches both *rule* and *entry*."""
+    pattern = _bash_pattern(rule)
+    if pattern is None:
+        return False
+    prefix = _bash_pattern(entry).removesuffix("*")
+    # `gh *` also matches a bare `gh`.
+    if _pattern_matches(pattern, prefix.rstrip()):
+        return True
+    # Otherwise the start of a command that *rule* matches has to be the entry's fixed text.
+    return any(_pattern_matches(pattern[:end], prefix) for end in range(len(pattern) + 1))
+
+
+def deny_rules(state: RepoState) -> list[Change | Message]:
+    """Add the missing DENY_LIST entries, except those that would block what the user allowed."""
+    try:
+        allow, deny, ask = _permission_rules(state)
+    except _UnrecognisedSettings as exc:
+        text = f"{exc}. Fix that, then add any of these that are missing to {DENY_KEY}:"
+        return [Message(SETTINGS_PATH, text, ",\n".join(json.dumps(e) for e in DENY_LIST))]
+    deny, ask = _resolve_tool_globs(deny), _resolve_tool_globs(ask)
+    to_add: list[str] = []
+    messages: list[Change | Message] = []
+    for entry in DENY_LIST:
+        if any(_deny_covers(rule, entry) for rule in deny):
+            continue
+        # A deny rule beats an allow or ask rule, however specific that one is.
+        chosen = [
+            f"`{rule}` in {key}"
+            for key, rules in ((ALLOW_KEY, allow), (ASK_KEY, ask))
+            for rule in rules
+            if _overlaps(rule, entry)
+        ]
+        if chosen:
+            text = (
+                f"has {', '.join(chosen)}, so `{entry}` is left out: it would block commands "
+                f"you chose to allow or be asked about. To block them anyway, add this to {DENY_KEY}:"
+            )
+            messages.append(Message(SETTINGS_PATH, text, json.dumps(entry)))
+        else:
+            to_add.append(entry)
+    changes = [Change(SETTINGS_PATH, DENY_KEY, tuple(to_add))] if to_add else []
+    return changes + messages
+
+
+# Each step reads the state and returns a change, a message for a person, a list of these, or None
+# if there is nothing to do. Register each on its own line.
+STEPS: dict[str, Callable[[RepoState], Change | Message | list[Change | Message] | None]] = {
     "git-rm-rule": git_rm_rule,
+    "deny-rules": deny_rules,
 }
 
 
 def _run_steps(state: RepoState) -> list[Change | Message | None]:
-    """Return the result of every step for *state*."""
-    return [step(state) for step in STEPS.values()]
+    """Return the results of every step that `[upgrade] skip` doesn't name, in one flat list.
+
+    Raises UpgradeError if it names a step that doesn't exist.
+    """
+    skip = state.cfg.upgrade_skip
+    if unknown := [name for name in skip if name not in STEPS]:
+        raise UpgradeError(
+            f"unknown step in upgrade.skip in {CONFIG_PATH} on {default_branch_ref(state.cfg)}: "
+            f"{', '.join(unknown)}. Valid steps: {', '.join(STEPS)}"
+        )
+    results: list[Change | Message | None] = []
+    for name, step in STEPS.items():
+        if name in skip:
+            continue
+        result = step(state)
+        results += result if isinstance(result, list) else [result]
+    return results
 
 
 def _changes(results: list[Change | Message | None]) -> list[Change]:
@@ -359,6 +463,20 @@ def _add_to_json_list(text: str, key: str, rules: tuple[str, ...]) -> str:
 # --- Preview ---
 
 
+def _custom_models(cfg: AutoLoopConfig) -> list[str]:
+    """Return a line for each model that autoloop.toml sets to something other than the default."""
+    defaults = AutoLoopConfig()
+    lines = []
+    for key in MODEL_KEYS:
+        value = getattr(cfg, key)
+        # review_model is empty by default, which means that it follows impl_model.
+        default = getattr(defaults, key) or defaults.impl_model
+        if value not in (getattr(defaults, key), default):
+            quoted = json.dumps(value, ensure_ascii=False)
+            lines.append(f"{key} = {quoted} (the default is now {default})")
+    return lines
+
+
 def format_preview(cfg: AutoLoopConfig, results: list[Change | Message | None]) -> str:
     """Return the preview text for the step *results*."""
     changes = _changes(results)
@@ -382,6 +500,8 @@ def format_preview(cfg: AutoLoopConfig, results: list[Change | Message | None]) 
             lines.append(f"  {message.path} {message.text}")
             lines += [f"    {line}" for line in message.paste.splitlines()]
         lines.append("")
+    if models := _custom_models(cfg):
+        lines += ["Left alone:", f"  {CONFIG_PATH}", *(f"    {model}" for model in models), ""]
     if not changes and not messages:
         lines.append("Nothing to do.")
     return "\n".join(lines)

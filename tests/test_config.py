@@ -721,6 +721,42 @@ def test_auto_merge_block_labels_rejects_non_list_of_strings(tmp_path, value):
         load_config(toml_path)
 
 
+# --- upgrade.skip ---
+
+
+def test_upgrade_skip_default_empty(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('repo = "acme-corp/widget"\n')
+    assert load_config(toml_path).upgrade_skip == []
+
+
+def test_upgrade_skip_from_toml(tmp_path):
+    """The names aren't checked here, so an unknown one doesn't break other commands."""
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('[upgrade]\nskip = ["git-rm-rule", "other-step"]\n')
+    assert load_config(toml_path).upgrade_skip == ["git-rm-rule", "other-step"]
+
+
+@pytest.mark.parametrize("value", ['"git-rm-rule"', "[1]", "true"])
+def test_upgrade_skip_rejects_non_list_of_strings(tmp_path, value):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(f"[upgrade]\nskip = {value}\n")
+    with pytest.raises(ValueError, match=r"upgrade\.skip must be a list of step names"):
+        load_config(toml_path)
+
+
+def test_upgrade_must_be_a_table(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('upgrade = "git-rm-rule"\n')
+    with pytest.raises(ValueError, match="upgrade must be a table"):
+        load_config(toml_path)
+
+
+def test_readme_documents_upgrade_skip():
+    readme = (Path(__file__).parent.parent / "README.md").read_text()
+    assert "| `upgrade.skip` | `[]` (list of strings) |" in readme
+
+
 # --- auto-merge gate config fields ---
 
 

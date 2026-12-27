@@ -144,6 +144,8 @@ class AutoLoopConfig:
     mutation_timeout: int = 120
     mutation_threshold: int = 0
     mutation_memory_limit: int = 4096
+    # Names of `autoloop upgrade` steps that never run in this repo.
+    upgrade_skip: list[str] = field(default_factory=list)
     project_dir: str = ""
     default_branch: str = ""
     # Cache for default_branch_name(); filled on first detection so git runs once per config.
@@ -183,6 +185,20 @@ def _parse_jev_bands(raw: object) -> dict[str, dict[str, dict[str, float]]]:
                 )
             bands[point][prob] = {edge: float(value) for edge, value in edges.items()}
     return bands
+
+
+def parse_upgrade_skip(data: dict) -> list[str]:
+    """Return `[upgrade] skip` from the parsed autoloop.toml *data*, or [] if it isn't set.
+
+    The step names themselves are checked by `autoloop upgrade`, which knows the steps.
+    """
+    section = data.get("upgrade", {})
+    if not isinstance(section, dict):
+        raise ValueError("upgrade must be a table")
+    skip = section.get("skip", [])
+    if not isinstance(skip, list) or not all(isinstance(name, str) for name in skip):
+        raise ValueError("upgrade.skip must be a list of step names (strings)")
+    return skip
 
 
 _ENV_MAP: dict[str, tuple[str, type]] = {
@@ -356,6 +372,8 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
             "mutation.memory_limit must be 0 (off) or a positive number of MB, "
             f"got {config.mutation_memory_limit}"
         )
+
+    config.upgrade_skip = parse_upgrade_skip(data)
 
     eval_section = data.get("eval", {})
     if "fixup_window_days" in eval_section:
