@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.25.0
+
+Fixes for five problems found while running AutoLoop on another repo, and a new default model. With `auto_merge` on, a PR now merges only if its last review passed, nobody asked for a person, and its head is still the reviewed commit; before, a PR that failed every review could be merged. `max_pr_review_rounds` counts fixes, so 1 allows one fix instead of none. Fenced model replies are parsed without editing their text, so names like `settings.json` survive and a reply with an inner code fence no longer gets a good issue rejected. Sub-issues keep the parent's `Spec:` lines and handling labels. PR descriptions show denied commands in one short line each, without file contents. The default `impl_model` is `claude-opus-5-6`.
+
+### Auto-merge and Review
+- fix: auto-merge needs a passing review and no blocking label, reads labels just before merging, and pins the merge to the reviewed commit; new `auto_merge_block_labels` setting; new decisions `skipped-review` and `skipped-label` (#633) ($3.17)
+- fix: `max_pr_review_rounds` counts fixes, with a closing review after the last one; values below 1 are refused (#636) ($1.87)
+
+### Triage
+- fix: one shared parser reads the JSON in model replies and never edits it, in triage and `create-issue` (#634) ($1.60)
+- fix: sub-issues keep the parent's `Spec:` lines and its labels, except triage-state and priority labels (#635) ($1.28)
+
+### Implement
+- fix: denied commands in PR descriptions and run output are cut to one line, without heredoc contents (#632) ($0.80)
+- chore: default `impl_model` to `claude-opus-5-6` ($0.00)
+
+### CI
+- fix: AutoLoop's own CI runs once per PR update and once per merge queue entry, instead of twice each (#642) ($0.54)
+- chore: AutoLoop builds its own repo with Opus 5.6 (#631) ($0.00)
+
+### Docs
+- docs: README install examples and the `templates/autoloop-cleanup.yml` pin point at v0.25.0. The upgrade note covers the new default model, the round count and the auto-merge conditions.
+
+Total: 6 PRs built by AutoLoop, $9.26
+
 ## v0.24.0
 
 Fixes and features from running AutoLoop on a second repo. AutoLoop no longer assumes the default branch is `main`: a new `default_branch` setting, auto-detected from `origin/HEAD` when unset, is used for worktrees, branches, diffs, PR bases, fix-pr, prune, doctor, eval and the Jev report, and a regression test fails on any new hard-coded `main` in a git or gh command. The auto-fix loop now gives fix-pr the review's findings, so a PR whose checks are green but whose review failed gets a real fix round, and the loop stops early when a round adds no commit. A batch implement run tries each issue at most once, so a failing issue can no longer be picked again until the run times out. Implement agents can delete files with `git rm`. Triage and implement work in a repo without a `CLAUDE.md`, triage sees every tracked file, and the in-build review honours `review_model` and `diff_truncation`.

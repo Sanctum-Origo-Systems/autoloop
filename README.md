@@ -8,16 +8,16 @@ Config-driven AI pipeline that triages GitHub issues, implements them via Claude
 - **uv** (recommended): [install](https://docs.astral.sh/uv/getting-started/installation/) or use pip instead
 - **Node.js 22+**: required by Claude Code CLI
 - **GitHub CLI (`gh`)**: [install](https://cli.github.com/) then run `gh auth login`
-- **Claude Code CLI (`claude`) v2.1.310 or later**: `npm install -g @anthropic-ai/claude-code@latest`, then check with `claude --version` (requires a Claude Max or Pro subscription)
+- **Claude Code CLI (`claude`) v2.1.358 or later**: `npm install -g @anthropic-ai/claude-code@latest`, then check with `claude --version` (requires a Claude Max or Pro subscription)
   - **Which Claude models you can use depends on the installed `claude` CLI version** (and your plan). autoloop passes `triage_model`, `impl_model` and `review_model` straight to `claude --model`, so a model newer than your CLI fails at run time. Upgrade the CLI before switching to a newer model.
-  - The default `impl_model` (and `review_model`) is `claude-opus-5-5`, which needs CLI v2.1.310 or later. Older CLIs such as 2.1.160 can't run it. Upgrade, or set `impl_model` in `autoloop.toml` to a model your CLI supports.
+  - The default `impl_model` (and `review_model`) is `claude-opus-5-6`, which is tested on CLI v2.1.358. Older CLIs such as 2.1.160 can't run it. Upgrade, or set `impl_model` in `autoloop.toml` to a model your CLI supports.
   - Implement runs pass permission rules with `--settings`, so the CLI must support that flag. `autoloop doctor` checks this.
 - A GitHub repo with a test command (`pytest`, `npm test`, `make test`, etc.)
 
 ## TLDR: First PR in 5 Minutes
 
 ```bash
-uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.24.0
+uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.25.0
 cd your-repo
 autoloop init --repo your-org/your-repo --verify-cmd "npm test"
 autoloop doctor                           # verify environment
@@ -97,7 +97,7 @@ Most users start local. Graduate to unattended when you trust it.
 
 ### As a CLI tool (recommended)
 
-Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.24.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
+Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.25.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
 
 ```bash
 uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@<tag>
@@ -136,6 +136,8 @@ Verify: `autoloop version`
 If you use the MCP server, include the `mcp` extra when you upgrade: `uv tool install --force "autoloop[mcp] @ git+https://github.com/Sanctum-Origo-Systems/autoloop@v<new-version>"`. `--force` rebuilds the tool environment with only the extras you name, so leaving it out removes `fastmcp` and `autoloop-mcp` stops starting.
 
 If running on a VPS with systemd timers, reinstall there too and restart any Claude Code sessions in tmux to pick up the new MCP tools.
+
+**Upgrading to v0.25.0 from an earlier release:** three things change without any setting. The default `impl_model` is now `claude-opus-5-6`, and `review_model` follows it; a repo whose `autoloop.toml` or `AUTOLOOP_IMPL_MODEL` names a model keeps that one. Update the `claude` CLI first (tested on v2.1.358). `max_pr_review_rounds` now counts fixes, with a closing review after the last one, so the default of 3 allows 3 fixes and 4 reviews instead of 2 and 3; set it to 2 to keep the old limit. `0` or a negative number is refused. If you use `auto_merge`, a PR now merges only when its last review passed and neither it nor its issue is labelled `needs-human`; list any other blocking labels in `auto_merge_block_labels`.
 
 **Upgrading to v0.24.0 from an earlier release:** add `"Bash(git rm *)"` to `permissions.allow` in each repo's `.claude/settings.json` and merge it to the default branch. Implement agents can now delete files that a change makes empty, and `autoloop init` adds the rule to new repos, but `init` never rewrites an existing settings file. Implement reads that file from `origin/<default branch>`, so a local edit has no effect, and `autoloop doctor` warns until the rule is there. Three behaviour changes: a batch `implement` run now tries each issue at most once and counts failures toward `--max-issues`, and it skips ready issues labelled `needs-human` or `needs-design`. The in-build review now uses `review_model` and `diff_truncation` instead of `impl_model` and a fixed 8,000-character diff, so set `review_model` if you want a cheaper reviewer. Triage now sees every tracked file (`git ls-files`); set `tree_paths` to narrow it. Repos whose default branch is not `main` work without setup when `origin/HEAD` is set; otherwise set `default_branch`. `autoloop doctor` shows which branch it resolved.
 
@@ -212,7 +214,7 @@ Checks that everything is set up correctly before your first run:
 ```
 ✓ autoloop.toml found and valid
 ✓ .claude/settings.json found
-✓ claude CLI installed (v2.1.310)
+✓ claude CLI installed (v2.1.358)
 ✓ claude CLI authenticated
 ✓ gh CLI installed and authenticated
 ✓ No active Claude Code session conflict
@@ -241,7 +243,7 @@ Review `autoloop.toml` and adjust for your project. Key fields:
 repo = "owner/repo"              # Your GitHub repo
 verify_cmd = "pytest"             # Command that validates the implementation
 lint_command = "ruff check && ruff format --check"
-impl_model = "claude-opus-5-5"  # Model for implementation
+impl_model = "claude-opus-5-6"  # Model for implementation
 triage_model = "sonnet"           # Model for triage (lighter, cheaper)
 max_retries = 3                   # Retry attempts per issue
 protected_paths = ["autoloop.toml"]  # Files the bot must never modify
@@ -563,7 +565,7 @@ Example workflow from your phone:
 |-------|---------|-------------|
 | `repo` | (required) | GitHub `owner/repo` (required) |
 | `triage_model` | `sonnet` | Claude model for triage |
-| `impl_model` | `claude-opus-5-5` | Claude model for implementation. Must be supported by the installed `claude` CLI (Opus 5.5 needs v2.1.310+) |
+| `impl_model` | `claude-opus-5-6` | Claude model for implementation. Must be supported by the installed `claude` CLI (Opus 5.6 is tested on v2.1.358) |
 | `review_model` | (defaults to `impl_model`) | Claude model for semantic review, both in `review-pr` and in the review during `implement`. Falls back to `impl_model` when omitted |
 | `impl_timeout` | `900` | Implementation timeout (seconds) |
 | `triage_timeout` | `90` | Triage timeout (seconds) |
