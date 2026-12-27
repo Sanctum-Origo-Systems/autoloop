@@ -392,13 +392,14 @@ def test_declined_upgrade_changes_nothing(repo, commands, monkeypatch, capsys, a
     assert _snapshot(repo) == before
 
 
-def test_end_of_input_means_no(repo, commands, monkeypatch, capsys):
+@pytest.mark.parametrize("stop", [EOFError, KeyboardInterrupt])
+def test_no_answer_means_no(repo, commands, monkeypatch, capsys, stop):
     _publish(repo, _settings())
 
-    def end_of_input(prompt):
-        raise EOFError
+    def no_answer(prompt):
+        raise stop
 
-    monkeypatch.setattr("builtins.input", end_of_input)
+    monkeypatch.setattr("builtins.input", no_answer)
     assert upgrade.run_upgrade(repo) == 0
 
     assert "Nothing was changed." in capsys.readouterr().out

@@ -433,10 +433,10 @@ def _publish(cfg: AutoLoopConfig, changes: list[Change]) -> str | None:
 
 
 def _confirm() -> bool:
-    """Ask whether to open the pull request; anything but yes, or no input at all, means no."""
+    """Ask whether to open the pull request; anything but yes, no input or Ctrl-C means no."""
     try:
         answer = input("Open a pull request with these changes? [y/N] ")
-    except EOFError:
+    except (EOFError, KeyboardInterrupt):
         print()
         return False
     return answer.strip().lower() in ("y", "yes")
