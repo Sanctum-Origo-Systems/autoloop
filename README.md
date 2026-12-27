@@ -150,6 +150,11 @@ If running on a VPS with systemd timers, reinstall there too and restart any Cla
 - Add the `pull_request` types `opened`, `reopened`, `synchronize`, `edited`, `ready_for_review` and `converted_to_draft` next to `closed`, and add `workflow_dispatch`. The existing jobs keep their `merged == true` condition, so the extra types don't change what they do.
 - To refresh when CI finishes, add a `workflow_run` trigger with your CI workflow's name and `types: [completed]`.
 - Keep the job named `review-queue`. `autoloop review-queue` ignores the check run with that name when it computes CI state.
+- If the repo accepts pull requests from forks, the job needs the `if:` condition below. A job copied from an earlier release doesn't have it, and `init` won't add it. GitHub gives fork pull requests a read-only token, so without the condition the job fails on every one of them. Don't switch to `pull_request_target` or widen `permissions:` instead: either could give outside pull requests write access to the repo.
+
+  ```yaml
+  if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+  ```
 
 ### For contributors
 
@@ -360,7 +365,7 @@ Rows are ordered by state (in the order above), then by `p0`–`p2` label (the P
 
 The body is rebuilt:
 - at the end of every `autoloop implement` run, batch or `--issue N`
-- by the `review-queue` job in the cleanup workflow, whenever a PR is opened, updated, edited, marked ready or draft, or closed, and on CI completion if you enable the `workflow_run` trigger
+- by the `review-queue` job in the cleanup workflow, whenever a PR is opened, updated, edited, marked ready or draft, or closed, and on CI completion if you enable the `workflow_run` trigger. Events on pull requests from forks skip the job, so those PRs are picked up by the next refresh
 - on demand with `autoloop review-queue` (no Claude session; needs `gh` access)
 
 Notes:

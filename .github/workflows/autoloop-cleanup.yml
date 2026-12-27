@@ -70,6 +70,8 @@ jobs:
   # Rebuilds the Review Queue issue from live PR state on every PR change and CI run.
   # The other jobs only act on merged PRs, so the extra triggers don't change them.
   review-queue:
+    # Skip pull requests from forks: their token is read-only, so the refresh would fail.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     concurrency:
       group: review-queue
