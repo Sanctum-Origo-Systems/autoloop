@@ -34,9 +34,16 @@ feature branch while incorporating upstream changes from main.
 Conflicting files:
 {files}
 
-After resolving, stage the fixed files with `git add` and do NOT commit —
-the rebase will continue automatically.
+Change only the files listed above, and leave no conflict markers in them.
+After resolving, stage the fixed files with `git add` and do NOT commit or run
+`git rebase` or `git push` — the rebase will continue automatically.
 """
+
+# How many conflicting commits one rebase may have, each costing a Claude call.
+MAX_REBASE_STOPS = 10
+
+# Markers git writes, 7 characters by default. Longer `=` runs are likely heading underlines.
+CONFLICT_MARKER_RE = re.compile(rb"^(?:<{7,}|\|{7,}|>{7,}|={7})(?: .*)?\r?$", re.MULTILINE)
 
 COMMENT_PREFIX = "**AutoLoop Fix-PR:**"
 
@@ -151,19 +158,26 @@ def _parse_conflicting_files(rebase_output: str) -> list[str]:
     return sorted(files)
 
 
+def _git_output(repo_dir: Path, *args: str) -> str:
+    """Run a git command and return its stdout, whether or not it succeeds."""
+    result = subprocess.run(
+        ["git", *args], cwd=repo_dir, capture_output=True, text=True, errors="replace"
+    )
+    return result.stdout
+
+
+def _git_status(repo_dir: Path) -> list[tuple[str, str]]:
+    """Return (path, two-letter state) for each changed or untracked file, paths unquoted."""
+    output = _git_output(
+        repo_dir, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"
+    )
+    return [(entry[3:].strip(), entry[:2]) for entry in output.split("\0") if entry]
+
+
 def _get_unmerged_files(repo_dir: Path) -> list[str]:
     """Get files with unresolved merge conflicts from git status."""
-    result = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-    )
-    files = []
-    for line in result.stdout.splitlines():
-        if line[:2] in ("UU", "AA", "UD", "DU"):
-            files.append(line[3:].strip())
-    return files
+    unmerged = ("UU", "AA", "DD", "UD", "DU", "AU", "UA")
+    return [path for path, state in _git_status(repo_dir) if state in unmerged]
 
 
 def is_behind_main(branch: str, repo_dir: Path, cfg: AutoLoopConfig) -> bool:
@@ -190,10 +204,9 @@ def rebase_on_main(repo_dir: Path, cfg: AutoLoopConfig) -> tuple[bool, list[str]
     if result.returncode == 0:
         return True, []
 
-    combined = result.stdout + result.stderr
-    conflicting = _parse_conflicting_files(combined)
+    conflicting = _get_unmerged_files(repo_dir)
     if not conflicting:
-        conflicting = _get_unmerged_files(repo_dir)
+        conflicting = _parse_conflicting_files(result.stdout + result.stderr)
     return False, conflicting
 
 
@@ -211,11 +224,80 @@ def resolve_conflicts_with_claude(
     return not _get_unmerged_files(repo_dir)
 
 
-def continue_rebase(repo_dir: Path, max_rounds: int = 10) -> bool:
-    """Continue the rebase after conflict resolution.
+def _snapshot(repo_dir: Path) -> set[tuple[str, str]]:
+    """Return (path, state) pairs for the index and worktree, to compare two moments.
 
-    Handles multi-commit rebases where each commit may need a continue.
-    Returns False if unresolved conflicts remain or max_rounds exceeded.
+    The index states are "<mode> <blob> <stage>", so an edit to a file that was already
+    staged shows up too.
+    """
+    entries = set(_git_status(repo_dir))
+    for entry in _git_output(repo_dir, "ls-files", "-s", "-z", "--full-name", ":/").split("\0"):
+        state, tab, path = entry.partition("\t")
+        if tab:
+            entries.add((path.strip(), state))
+    return entries
+
+
+def _marker_lines(repo_dir: Path, path: str, snapshot: set[tuple[str, str]]) -> set[bytes]:
+    """Return the lines that look like conflict markers in every staged version of a file."""
+    lines: set[bytes] = set()
+    for name, state in snapshot:
+        if name != path or len(state) == 2:
+            continue
+        blob = state.split()[1]
+        result = subprocess.run(
+            ["git", "cat-file", "blob", blob], cwd=repo_dir, capture_output=True
+        )
+        lines.update(line.rstrip() for line in CONFLICT_MARKER_RE.findall(result.stdout))
+    return lines
+
+
+def _code_list(items: list[str]) -> str:
+    """Format items as comma-separated Markdown code spans."""
+    return ", ".join("`" + item.replace("`", "'") + "`" for item in items)
+
+
+def _check_resolution(before: set[tuple[str, str]], conflicted: list[str], repo_dir: Path) -> str:
+    """Return why a staged resolution must be refused, or "" if it is acceptable.
+
+    `before` is the snapshot taken at the stop. Marker-like lines that a side already had,
+    such as a heading underline, are not leftovers.
+    """
+    after = _snapshot(repo_dir)
+    unrelated = sorted({path for path, _ in before ^ after} - set(conflicted))
+    if unrelated:
+        return f"the resolution changed files that were not conflicted: {_code_list(unrelated)}"
+    marked = [
+        path
+        for path in conflicted
+        if _marker_lines(repo_dir, path, after) - _marker_lines(repo_dir, path, before)
+    ]
+    if marked:
+        return f"the resolution left conflict markers in {_code_list(marked)}"
+    return ""
+
+
+def _stopped_commit(repo_dir: Path) -> str:
+    """Return the short hash and subject of the commit the rebase stopped at."""
+    commit = _git_output(
+        repo_dir, "log", "-1", "--no-show-signature", "--format=%h %s", "REBASE_HEAD"
+    )
+    return commit.strip() or "unknown"
+
+
+def _rebase_in_progress(repo_dir: Path) -> bool:
+    """Check for git's rebase state, which a worktree keeps outside its own directory."""
+    paths = [
+        _git_output(repo_dir, "rev-parse", "--git-path", name).strip()
+        for name in ("rebase-merge", "rebase-apply")
+    ]
+    return any(path and (repo_dir / path).exists() for path in paths)
+
+
+def continue_rebase(repo_dir: Path, max_rounds: int = 10) -> bool:
+    """Continue the rebase after conflict resolution. Returns True once it has finished.
+
+    Returns False at the next conflict, or if git still refuses to continue after max_rounds.
     """
     for _ in range(max_rounds):
         result = subprocess.run(
@@ -225,13 +307,10 @@ def continue_rebase(repo_dir: Path, max_rounds: int = 10) -> bool:
             text=True,
             env={**os.environ, "GIT_EDITOR": "true"},
         )
-        if result.returncode == 0:
-            return True
+        if not _rebase_in_progress(repo_dir):
+            return result.returncode == 0
         if _get_unmerged_files(repo_dir):
             return False
-        rebase_dir = repo_dir / ".git" / "rebase-merge"
-        if not rebase_dir.exists():
-            return True
     return False
 
 
@@ -364,34 +443,83 @@ def restore_main(repo_dir: Path, cfg: AutoLoopConfig) -> None:
     subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir, capture_output=True)
 
 
-def _handle_rebase(cfg: AutoLoopConfig, repo_dir: Path) -> bool:
-    """Rebase on main, resolving conflicts if needed. Returns True on success."""
-    clean, conflicting_files = rebase_on_main(repo_dir, cfg)
+def _resolve_stop(conflicted: list[str], cfg: AutoLoopConfig, repo_dir: Path) -> str:
+    """Have Claude resolve one conflict stop. Returns why it was refused, or ""."""
+    head = _git_output(repo_dir, "rev-parse", "HEAD")
+    before = _snapshot(repo_dir)
+    if not resolve_conflicts_with_claude(conflicted, cfg, repo_dir):
+        problem = "Claude could not resolve all conflicts"
+    elif _git_output(repo_dir, "rev-parse", "HEAD") != head:
+        problem = "Claude moved the rebase on by itself, so its resolution could not be checked"
+    else:
+        problem = _check_resolution(before, conflicted, repo_dir)
 
+    if problem:
+        # Aborting removes only staged files. A leftover untracked one could be committed by
+        # the next run.
+        created = [path for path, state in _snapshot(repo_dir) - before if state == "??"]
+        if created:
+            _git_output(repo_dir, "add", "--", *(f":(top,literal){path}" for path in created))
+    return problem
+
+
+def _rebase_with_claude(cfg: AutoLoopConfig, repo_dir: Path) -> str:
+    """Rebase on main, resolving each conflict stop. Returns why it failed, or ""."""
+    clean, conflicted = rebase_on_main(repo_dir, cfg)
     if clean:
         print("  Rebased cleanly (no conflicts).")
-        return True
+        return ""
+    if not conflicted:
+        return "Rebase failed but no conflicting files detected."
 
-    if not conflicting_files:
-        print("  Rebase failed but no conflicting files detected. Aborting.")
-        abort_rebase(repo_dir)
-        return False
+    stops = 0
+    while True:
+        stops += 1
+        commit = _stopped_commit(repo_dir)
+        print(f"  Conflicts at {commit} in {len(conflicted)} file(s): {', '.join(conflicted)}")
+        if stops > MAX_REBASE_STOPS:
+            problem = f"more than {MAX_REBASE_STOPS} commits conflict"
+        else:
+            print("  Resolving with Claude...")
+            problem = _resolve_stop(conflicted, cfg, repo_dir)
+        if not problem:
+            if continue_rebase(repo_dir):
+                print("  Conflicts resolved.")
+                return ""
+            if next_conflicted := _get_unmerged_files(repo_dir):
+                conflicted = next_conflicted
+                continue
+            problem = "git refused to continue the rebase"
+        where = f"{_code_list([commit])} (conflicted files: {_code_list(conflicted)})"
+        return f"Stopped at commit {where}: {problem}."
 
-    print(f"  Conflicts in {len(conflicting_files)} file(s): {', '.join(conflicting_files)}")
-    print("  Resolving with Claude...")
 
-    if not resolve_conflicts_with_claude(conflicting_files, cfg, repo_dir):
-        print("  Claude could not resolve all conflicts. Aborting.")
-        abort_rebase(repo_dir)
-        return False
+def _branch_and_commit(repo_dir: Path) -> tuple[str, str]:
+    """Return the checked-out branch and its commit."""
+    branch = _git_output(repo_dir, "branch", "--show-current").strip()
+    return branch, _git_output(repo_dir, "rev-parse", "HEAD").strip()
 
-    if not continue_rebase(repo_dir):
-        print("  Rebase --continue failed. Aborting.")
-        abort_rebase(repo_dir)
-        return False
 
-    print("  Conflicts resolved.")
-    return True
+def _handle_rebase(cfg: AutoLoopConfig, repo_dir: Path, problems: list[str] | None = None) -> bool:
+    """Rebase on main, resolving conflicts if needed. Returns True on success.
+
+    On failure the branch is put back as it was, and the reason is printed and added to
+    `problems` if given.
+    """
+    original = _branch_and_commit(repo_dir)
+    problem = "Rebase interrupted."
+    try:
+        problem = _rebase_with_claude(cfg, repo_dir)
+    finally:
+        if problem:
+            print(f"  {problem} Aborting.")
+            abort_rebase(repo_dir)
+            # Aborting does nothing if Claude finished or quit the rebase itself.
+            if _branch_and_commit(repo_dir) != original:
+                _git_output(repo_dir, "checkout", "--force", "-B", *original)
+    if problem and problems is not None:
+        problems.append(problem)
+    return not problem
 
 
 def _handle_checks(cfg: AutoLoopConfig, repo_dir: Path, findings: str = "") -> bool:
@@ -489,11 +617,12 @@ def fix_pr(
 
         if needs_rebase:
             print(f"  Branch is behind main.{' Has conflicts.' if pr.has_conflicts else ''}")
-            if not _handle_rebase(cfg, repo_dir):
+            problems: list[str] = []
+            if not _handle_rebase(cfg, repo_dir, problems):
                 msg = f"{COMMENT_PREFIX} Failed — could not rebase branch `{pr.branch}` on main."
                 if pr.has_conflicts:
                     msg += " Merge conflicts could not be resolved automatically."
-                post_pr_comment(pr_number, cfg.repo, msg)
+                post_pr_comment(pr_number, cfg.repo, " ".join([msg, *problems]))
                 restore_main(repo_dir, cfg)
                 return False
             actions.append(

@@ -13,7 +13,9 @@ from autoloop.fix_pr import (
     COMMENT_PREFIX,
     PrState,
     _get_unmerged_files,
+    _handle_rebase,
     _parse_conflicting_files,
+    _rebase_in_progress,
     abort_rebase,
     build_fix_checks_prompt,
     checkout_branch,
@@ -328,10 +330,11 @@ def test_parse_conflicting_files_no_conflicts():
 
 def test_get_unmerged_files_finds_uu():
     def fake_run(cmd, **kwargs):
-        return _ok(stdout="UU src/conflict.py\nM  src/clean.py\n")
+        assert "-z" in cmd
+        return _ok(stdout="UU src/conflict.py\0M  src/clean.py\0DU src/deleted.py\0")
 
     with patch("autoloop.fix_pr.subprocess.run", fake_run):
-        assert _get_unmerged_files(_REPO_DIR) == ["src/conflict.py"]
+        assert _get_unmerged_files(_REPO_DIR) == ["src/conflict.py", "src/deleted.py"]
 
 
 def test_get_unmerged_files_finds_aa():
@@ -429,6 +432,269 @@ def test_continue_rebase_respects_max_rounds(tmp_path):
     (tmp_path / ".git" / "rebase-merge").mkdir(parents=True)
     with patch("autoloop.fix_pr.subprocess.run", fake_run):
         assert continue_rebase(tmp_path, max_rounds=3) is False
+
+
+# --- rebasing several conflicting commits, in real repos ---
+
+FEAT = "feat: rename the fox"
+FIX = "fix: address review findings"
+
+
+def _git(repo, *args):
+    result = subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, encoding="utf-8"
+    )
+    return result.stdout.strip()
+
+
+def _commit(repo, message, files):
+    for name, text in files.items():
+        (repo / name).write_text(text + "\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", message)
+
+
+def _build_repo(tmp_path, base, pr_commits, main_files):
+    """Create a repo on main with a bare origin and a `pr` branch that main has moved past."""
+    repo, origin = tmp_path / "repo", tmp_path / "origin.git"
+    _git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    _git(tmp_path, "init", "-b", "main", str(repo))
+    _git(repo, "config", "user.name", "Jordan Example")
+    _git(repo, "config", "user.email", "jordan@example.com")
+    _git(repo, "remote", "add", "origin", str(origin))
+    _commit(repo, "base", base)
+    _git(repo, "checkout", "-b", "pr")
+    for message, files in pr_commits:
+        _commit(repo, message, files)
+    _git(repo, "checkout", "main")
+    _commit(repo, "main moves on", main_files)
+    _git(repo, "push", "origin", "main", "pr")
+    return repo
+
+
+def _two_conflict_repo(tmp_path):
+    """The first PR commit conflicts in fox.txt (cat.txt merges cleanly), the second in dog.txt."""
+    return _build_repo(
+        tmp_path,
+        {"fox.txt": "The quick brown fox", "dog.txt": "The lazy dog", "cat.txt": "The cat"},
+        [
+            (FEAT, {"fox.txt": "The quick fox — Über-fox", "cat.txt": "The calm cat"}),
+            (FIX, {"dog.txt": "The lazy dog, asleep"}),
+        ],
+        {"fox.txt": "The red fox", "dog.txt": "The lively dog"},
+    )
+
+
+def _numbered_repo(tmp_path, count):
+    """Every one of `count` PR commits conflicts, each in its own file."""
+    names = [f"f{i}.txt" for i in range(1, count + 1)]
+    return _build_repo(
+        tmp_path,
+        dict.fromkeys(names, "base"),
+        [(f"feat: change {name}", {name: "pr"}) for name in names],
+        dict.fromkeys(names, "main"),
+    )
+
+
+def _take_pr_side(repo):
+    _git(repo, "checkout", "--theirs", ".")
+    _git(repo, "add", "-A")
+
+
+def _leave_markers(repo):
+    _git(repo, "add", "-A")
+
+
+def _edit_unrelated(repo):
+    _take_pr_side(repo)
+    (repo / "cat.txt").write_text("The loud cat\n")
+
+
+def _stage_unrelated(repo):
+    _edit_unrelated(repo)
+    _git(repo, "add", "-A")
+
+
+def _create_file(repo):
+    _take_pr_side(repo)
+    (repo / "notes — draft.txt").write_text("scratch\n")
+
+
+def _edit_after_staging(repo):
+    name = _get_unmerged_files(repo)[0]
+    _take_pr_side(repo)
+    (repo / name).write_text("one more edit\n")
+
+
+def _continue_by_itself(repo):
+    _take_pr_side(repo)
+    subprocess.run(["git", "-c", "core.editor=true", "rebase", "--continue"], cwd=repo)
+
+
+def _run_fix_pr(repo, resolve, isolation="off"):
+    """Run fix_pr with `resolve(repo_dir, stop)` as Claude. Returns (result, stops, comment)."""
+    stops, comments = [], []
+    ctx = _ctx(repo)
+    ctx.worktree_dir = repo.parent / "worktrees"
+
+    def stand_in(*args, repo_dir, **kwargs):
+        stops.append(_get_unmerged_files(repo_dir))
+        return SimpleNamespace(success=resolve(repo_dir, len(stops)) is not False)
+
+    with (
+        patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info(branch="pr")),
+        patch("autoloop.claude_runner.run_claude", stand_in),
+        patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a[2])),
+    ):
+        result = fix_pr(ctx, 42, _cfg(implement_isolation=isolation))
+    assert len(comments) == 1
+    return result, stops, comments[0]
+
+
+def _pushed(repo, *args):
+    return _git(repo.parent / "origin.git", *args)
+
+
+def _assert_untouched(repo, work_dir, tip):
+    """The rebase is over, the PR branch is where it was, and nothing is left behind."""
+    assert not _rebase_in_progress(work_dir)
+    assert _git(repo, "rev-parse", "pr") == tip
+    assert _pushed(repo, "rev-parse", "pr") == tip
+    assert _git(work_dir, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("isolation", ["off", "worktree"])
+def test_fix_pr_resolves_every_conflicting_commit(isolation, tmp_path):
+    repo = _two_conflict_repo(tmp_path)
+
+    result, stops, comment = _run_fix_pr(repo, lambda r, _: _take_pr_side(r), isolation)
+
+    assert result is True
+    assert stops == [["fox.txt"], ["dog.txt"]]
+    assert _pushed(repo, "log", "--reverse", "--format=%s", "main..pr").splitlines() == [FEAT, FIX]
+    assert _pushed(repo, "merge-base", "main", "pr") == _pushed(repo, "rev-parse", "main")
+    assert _pushed(repo, "show", "pr:fox.txt") == "The quick fox — Über-fox"
+    assert _pushed(repo, "show", "pr:dog.txt") == "The lazy dog, asleep"
+    assert "Successfully" in comment
+
+
+@pytest.mark.parametrize("isolation", ["off", "worktree"])
+@pytest.mark.parametrize("bad_stop", [1, 2])
+@pytest.mark.parametrize(
+    ("bad_resolve", "reason"),
+    [
+        (_leave_markers, "left conflict markers"),
+        (_edit_unrelated, "not conflicted: `cat.txt`"),
+        (_stage_unrelated, "not conflicted: `cat.txt`"),
+        (_create_file, "not conflicted: `notes — draft.txt`"),
+        (_edit_after_staging, "git refused to continue the rebase"),
+        (_continue_by_itself, "Claude"),
+        (lambda repo: False, "Claude could not resolve all conflicts"),
+    ],
+)
+def test_fix_pr_refuses_bad_resolution(bad_resolve, reason, bad_stop, isolation, tmp_path, capfd):
+    repo = _two_conflict_repo(tmp_path)
+    tip = _git(repo, "rev-parse", "pr")
+    message, name = [(FEAT, "fox.txt"), (FIX, "dog.txt")][bad_stop - 1]
+    commit = _git(repo, "log", "-1", "--format=%h %s", "pr~1" if bad_stop == 1 else "pr")
+
+    result, stops, comment = _run_fix_pr(
+        repo, lambda r, stop: (bad_resolve if stop == bad_stop else _take_pr_side)(r), isolation
+    )
+
+    assert result is False
+    assert len(stops) == bad_stop
+    assert message in commit
+    out = capfd.readouterr().out
+    for text in (out, comment):
+        assert f"`{commit}` (conflicted files: `{name}`)" in text
+        assert reason in text
+    work_dir = repo if isolation == "off" else tmp_path / "worktrees" / "pr"
+    _assert_untouched(repo, work_dir, tip)
+
+
+def test_fix_pr_allows_ten_conflict_stops(tmp_path):
+    repo = _numbered_repo(tmp_path, 10)
+
+    result, stops, _ = _run_fix_pr(repo, lambda r, _: _take_pr_side(r))
+
+    assert result is True
+    assert len(stops) == 10
+    assert _pushed(repo, "rev-list", "--count", "main..pr") == "10"
+
+
+def test_fix_pr_gives_up_past_ten_conflict_stops(tmp_path, capsys):
+    repo = _numbered_repo(tmp_path, 11)
+    tip = _git(repo, "rev-parse", "pr")
+
+    result, stops, comment = _run_fix_pr(repo, lambda r, _: _take_pr_side(r))
+
+    assert result is False
+    assert len(stops) == 10
+    for text in (capsys.readouterr().out, comment):
+        assert "feat: change f11.txt` (conflicted files: `f11.txt`)" in text
+        assert "more than 10 commits conflict" in text
+    _assert_untouched(repo, repo, tip)
+
+
+@pytest.mark.parametrize("empty_stop", [1, 2])
+def test_fix_pr_skips_commit_that_becomes_empty(empty_stop, tmp_path):
+    repo = _numbered_repo(tmp_path, 2)
+
+    def resolve(repo_dir, stop):
+        _git(repo_dir, "checkout", "--ours" if stop == empty_stop else "--theirs", ".")
+        _git(repo_dir, "add", "-A")
+
+    result, stops, _ = _run_fix_pr(repo, resolve)
+
+    assert result is True
+    assert len(stops) == 2
+    kept = 3 - empty_stop
+    assert _pushed(repo, "log", "--format=%s", "main..pr") == f"feat: change f{kept}.txt"
+
+
+def test_fix_pr_accepts_marker_like_lines_a_side_already_had(tmp_path):
+    """A 7-character heading underline looks like a marker. The file name isn't ASCII either."""
+    name = "Über — foxes.txt"
+    heading = "Changes\n=======\n\n"
+    repo = _build_repo(
+        tmp_path,
+        {name: heading + "base"},
+        [(FEAT, {name: heading + "pr"})],
+        {name: heading + "main"},
+    )
+
+    result, stops, _ = _run_fix_pr(repo, lambda r, _: _take_pr_side(r))
+
+    assert result is True
+    assert stops == [[name]]
+
+
+def test_handle_rebase_restores_branch_when_claude_call_raises(tmp_path):
+    repo = _two_conflict_repo(tmp_path)
+    tip = _git(repo, "rev-parse", "pr")
+    _git(repo, "checkout", "pr")
+
+    with (
+        patch("autoloop.claude_runner.run_claude", side_effect=FileNotFoundError("claude")),
+        pytest.raises(FileNotFoundError),
+    ):
+        _handle_rebase(_cfg(), repo)
+
+    assert _git(repo, "branch", "--show-current") == "pr"
+    _assert_untouched(repo, repo, tip)
+
+
+def test_continue_rebase_in_worktree_reports_refusal(tmp_path):
+    repo = _two_conflict_repo(tmp_path)
+    worktree = tmp_path / "wt"
+    _git(repo, "worktree", "add", str(worktree), "pr")
+    assert _rebase_in_progress(worktree) is False
+    assert rebase_on_main(worktree, _cfg()) == (False, ["fox.txt"])
+    _edit_after_staging(worktree)
+
+    assert continue_rebase(worktree) is False
+    assert _rebase_in_progress(worktree) is True
 
 
 # --- run_lint_fix ---
