@@ -687,7 +687,9 @@ def find_all(text, needle):
 
 # Hard cap that needs no rlimit (macOS doesn't enforce one on memory): the text refuses more
 # than MAX_FINDS searches. A hit costs about 40 bytes, so without a working limit the endless
-# loop still ends with an error near 400 MB. Records its own PID and that of a helper process.
+# loop still ends with an error near 400 MB. The match is at 5000 because Python shares one copy
+# of small integers (up to 1024 since 3.15): a hit at 1000 costs only 8 bytes there, and the loop
+# ended before it reached the test's limit. Records its own PID and that of a helper process.
 FIND_ALL_CHECK = r"""
 import os, subprocess, sys
 from finder import find_all
@@ -707,8 +709,8 @@ helper = subprocess.Popen(["sleep", "30"])
 try:
     with open(sys.argv[1], "a") as f:
         f.write(f"{os.getpid()} {helper.pid} ")
-    text = BoundedText("." * 1000 + "\u00fc..\u00fc")
-    assert find_all(text, "\u00fc") == [1000, 1003]
+    text = BoundedText("." * 5000 + "\u00fc..\u00fc")
+    assert find_all(text, "\u00fc") == [5000, 5003]
 finally:
     helper.kill()
 """
