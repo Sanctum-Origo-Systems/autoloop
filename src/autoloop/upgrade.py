@@ -25,8 +25,9 @@ from autoloop.config import (
     default_branch_ref,
     parse_upgrade_skip,
 )
-from autoloop.init import DENY_LIST
-from autoloop.repo_pr import RepoPRError, _find_open_pr, open_repo_pr
+from autoloop.init import DENY_LIST, LABELS
+from autoloop.repo_pr import RepoPRError, _find_open_pr, _run, open_repo_pr
+from autoloop.upgrade_toml import add_to_toml_list
 
 CONFIG_PATH = "autoloop.toml"
 SETTINGS_PATH = ".claude/settings.json"
@@ -39,6 +40,8 @@ UPGRADE_BRANCH = "chore/autoloop-upgrade"
 PR_TITLE = f"chore: upgrade autoloop files to v{__version__}"
 # What an allow rule that a step adds lets agents do, for the pull request body.
 RULE_MEANINGS = {GIT_RM_RULE: "delete tracked files with `git rm`"}
+EXTERNAL_LABEL = "external"
+LABELS_KEY = "triage_labels"
 MODEL_KEYS = ("impl_model", "review_model", "triage_model")
 
 
@@ -89,6 +92,45 @@ class Change:
 
 
 @dataclass(frozen=True)
+class TomlListEntry:
+    """A string to add to the top-level list at *key* in autoloop.toml."""
+
+    key: str
+    entry: str
+    path: str = CONFIG_PATH
+
+    @property
+    def summary(self) -> tuple[str, ...]:
+        return (f'add "{self.entry}" to {self.key}',)
+
+    def apply(self, root: Path) -> None:
+        """Add the entry, keeping the comments and the layout of the file under *root*."""
+        file = root / self.path
+        text = file.read_bytes().decode()
+        file.write_bytes(add_to_toml_list(text, self.key, self.entry).encode())
+
+
+@dataclass(frozen=True)
+class NewLabel:
+    """A label to create on GitHub. This isn't part of the pull request."""
+
+    name: str
+    color: str
+    description: str
+    path: str = "GitHub"
+
+    @property
+    def summary(self) -> tuple[str, ...]:
+        return (f'create the label "{self.name}"',)
+
+    def create(self, cfg: AutoLoopConfig) -> None:
+        """Create the label. Without --force, gh refuses to change one that exists."""
+        cmd = ["gh", "label", "create", self.name, "--repo", cfg.repo]
+        cmd += ["--color", self.color, "--description", self.description]
+        _run(cmd, Path(cfg.project_dir))
+
+
+@dataclass(frozen=True)
 class Message:
     """Something a person has to do in the file *path*: *text* says what, *paste* is exact."""
 
@@ -97,7 +139,7 @@ class Message:
     paste: str
 
 
-Result = FileChange | Message | None
+Result = FileChange | NewLabel | Message | None
 
 
 @dataclass(frozen=True)
@@ -338,11 +380,41 @@ def deny_rules(state: RepoState) -> list[Result]:
     return changes + messages
 
 
+def _label_exists(cfg: AutoLoopConfig, name: str) -> bool:
+    """Return True if the repo has the label *name*. GitHub ignores case in label names."""
+    # gh lists only 30 labels by default.
+    cmd = ["gh", "label", "list", "--repo", cfg.repo, "--limit", "1000", "--json", "name"]
+    output = _run(cmd, Path(cfg.project_dir)).stdout
+    try:
+        return any(label["name"].casefold() == name.casefold() for label in json.loads(output))
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise UpgradeError(f"could not read gh label list output: {exc}") from exc
+
+
+def external_label(state: RepoState) -> list[Result]:
+    """Make triage skip issues that someone outside the project is working on."""
+    results: list[Result] = []
+    text = state.read(CONFIG_PATH).decode()
+    # Without the list, the default applies, and that includes the label.
+    labels = tomllib.loads(text).get(LABELS_KEY)
+    if labels is not None and not (isinstance(labels, list) and EXTERNAL_LABEL in labels):
+        try:
+            add_to_toml_list(text, LABELS_KEY, EXTERNAL_LABEL)
+            results.append(TomlListEntry(LABELS_KEY, EXTERNAL_LABEL))
+        except ValueError as exc:
+            message = f"can't be edited automatically: {exc}. Add this to {LABELS_KEY}:"
+            results.append(Message(CONFIG_PATH, message, json.dumps(EXTERNAL_LABEL)))
+    if not _label_exists(state.cfg, EXTERNAL_LABEL):
+        results.append(next(NewLabel(*label) for label in LABELS if label[0] == EXTERNAL_LABEL))
+    return results
+
+
 # Each step reads the state and returns a change, a message for a person, a list of these, or None
 # if there is nothing to do. Register each on its own line.
 STEPS: dict[str, Callable[[RepoState], Result | list[Result]]] = {
     "git-rm-rule": git_rm_rule,
     "deny-rules": deny_rules,
+    "external-label": external_label,
 }
 
 
@@ -366,15 +438,28 @@ def _run_steps(state: RepoState) -> list[Result]:
     return results
 
 
-def _new_allow_rules(change: FileChange) -> tuple[str, ...]:
+def _new_allow_rules(change: FileChange | NewLabel) -> tuple[str, ...]:
     """Return the rules in *change* that give agents more access."""
     return change.rules if isinstance(change, Change) and change.key == ALLOW_KEY else ()
 
 
-def _changes(results: list[Result]) -> list[FileChange]:
-    """Return the changes in *results*: new allow rules first, then other permission changes."""
+def _changes(results: list[Result]) -> list[FileChange | NewLabel]:
+    """Return the changes in *results*, with the most important ones first.
+
+    New allow rules come first, then other permission changes, other files and GitHub.
+    """
+
+    def order(change: FileChange | NewLabel) -> tuple[bool, ...]:
+        is_label = isinstance(change, NewLabel)
+        return not _new_allow_rules(change), change.path != SETTINGS_PATH, is_label
+
     changes = [r for r in results if r is not None and not isinstance(r, Message)]
-    return sorted(changes, key=lambda c: (not _new_allow_rules(c), c.path != SETTINGS_PATH))
+    return sorted(changes, key=order)
+
+
+def _file_changes(results: list[Result]) -> list[FileChange]:
+    """Return the changes in *results* that go into the pull request."""
+    return [change for change in _changes(results) if not isinstance(change, NewLabel)]
 
 
 # --- Editing JSON text ---
@@ -509,7 +594,7 @@ def _custom_models(cfg: AutoLoopConfig) -> list[str]:
     return lines
 
 
-def _by_path(changes: list[FileChange]) -> list[tuple[str, list[str]]]:
+def _by_path(changes: list[FileChange | NewLabel]) -> list[tuple[str, list[str]]]:
     """Return each path with the summary lines of all its changes, in order of appearance."""
     lines: dict[str, list[str]] = {}
     for change in changes:
@@ -578,7 +663,7 @@ def _publish(cfg: AutoLoopConfig, changes: list[FileChange]) -> str | None:
     def apply_changes(worktree: Path) -> None:
         # The default branch may have moved on since the preview. Only publish what it showed.
         state = RepoState(replace(cfg, project_dir=str(worktree)), ref="HEAD")
-        if _changes(_run_steps(state)) != changes:
+        if _file_changes(_run_steps(state)) != changes:
             raise UpgradeError(
                 f"{default_branch_ref(cfg)} changed since the preview. Run `autoloop upgrade` again."
             )
@@ -592,10 +677,20 @@ def _publish(cfg: AutoLoopConfig, changes: list[FileChange]) -> str | None:
     return open_repo_pr(cfg, UPGRADE_BRANCH, PR_TITLE, PR_TITLE, body, apply_changes)
 
 
-def _confirm() -> bool:
-    """Ask whether to open the pull request; anything but yes, no input or Ctrl-C means no."""
+def _question(files: list[FileChange], labels: list[NewLabel]) -> str:
+    """Return the question to ask before making the changes, naming what happens right away."""
+    names = " and ".join(f'the label "{label.name}"' for label in labels)
+    if not labels:
+        return "Open a pull request with these changes? [y/N] "
+    if not files:
+        return f"Create {names} on GitHub? [y/N] "
+    return f"Create {names} on GitHub now, and open a pull request with the rest? [y/N] "
+
+
+def _confirm(question: str) -> bool:
+    """Ask *question*; anything but yes, no input or Ctrl-C means no."""
     try:
-        answer = input("Open a pull request with these changes? [y/N] ")
+        answer = input(question)
     except (EOFError, KeyboardInterrupt):
         print()
         return False
@@ -605,7 +700,7 @@ def _confirm() -> bool:
 def run_upgrade(repo_dir: Path, *, dry_run: bool = False, yes: bool = False) -> int:
     """Preview the upgrade of the repo at *repo_dir* and, once confirmed, open a pull request.
 
-    *yes* skips the question. *dry_run* stops after the preview, even with *yes*. Returns the
+    A missing label is created before that, so that a failure leaves nothing to undo. *yes* skips the question. *dry_run* stops after the preview, even with *yes*. Returns the
     exit code.
     """
     try:
@@ -616,16 +711,22 @@ def run_upgrade(repo_dir: Path, *, dry_run: bool = False, yes: bool = False) -> 
             if any(results):
                 print("This is a preview. Nothing was changed.")
             return 0
-        changes = _changes(results)
-        if not changes:
+        files = _file_changes(results)
+        labels = [r for r in results if isinstance(r, NewLabel)]
+        if not files and not labels:
             return 0
-        if url := _find_open_pr(state.cfg, UPGRADE_BRANCH, repo_dir):
+        if files and (url := _find_open_pr(state.cfg, UPGRADE_BRANCH, repo_dir)):
             print(f"An upgrade pull request is already open: {url}")
             return 0
-        if not yes and not _confirm():
+        if not yes and not _confirm(_question(files, labels)):
             print("Nothing was changed.")
             return 0
-        url = _publish(state.cfg, changes)
+        for label in labels:
+            label.create(state.cfg)
+            print(f'Created the label "{label.name}".')
+        if not files:
+            return 0
+        url = _publish(state.cfg, files)
     except (UpgradeError, RepoPRError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

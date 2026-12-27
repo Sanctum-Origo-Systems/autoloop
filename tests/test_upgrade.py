@@ -14,7 +14,7 @@ import pytest
 from autoloop import __version__, upgrade
 from autoloop.cli import main
 from autoloop.config import AutoLoopConfig
-from autoloop.init import DENY_LIST, build_settings_allowlist
+from autoloop.init import DENY_LIST, LABELS, TOML_TEMPLATE, build_settings_allowlist
 from autoloop.upgrade import (
     ALLOW_KEY,
     DENY_KEY,
@@ -63,17 +63,27 @@ def _settings(allow=("Read",), deny=DENY_LIST) -> str:
 class Commands:
     """Stand-in for subprocess.run: records calls, stubs gh, and passes git through.
 
-    Set `failures["git fetch"]` and the like to make a git command fail with that stderr, and
-    `open_prs` to what `gh pr list` returns.
+    Set `failures["git fetch"]` and the like to make a command fail with that stderr, `open_prs`
+    to what `gh pr list` returns, and `labels` to the names of the repo's labels.
     """
 
     def __init__(self):
         self.calls: list[list[str]] = []
         self.failures: dict[str, str] = {}
         self.open_prs: list[dict] = []
+        self.labels: list[str] = ["ready", "external"]
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
+        if cmd[0] == "gh" and (stderr := self.failures.get(" ".join(cmd[:3]))):
+            return subprocess.CompletedProcess(cmd, 1, "", stderr)
+        if cmd[:3] == ["gh", "label", "list"]:
+            limit = int(cmd[cmd.index("--limit") + 1]) if "--limit" in cmd else 30
+            names = [{"name": name} for name in self.labels[:limit]]
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(names), "")
+        if cmd[:3] == ["gh", "label", "create"]:
+            self.labels.append(cmd[3])
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         if cmd[:3] == ["gh", "pr", "list"]:
             return subprocess.CompletedProcess(cmd, 0, json.dumps(self.open_prs), "")
         if cmd[:3] == ["gh", "pr", "create"]:
@@ -99,7 +109,11 @@ class Commands:
             "git commit",
             "git push",
         }
-        assert not [cmd for cmd in self.calls if cmd[:3] == ["gh", "pr", "create"]]
+        assert not [cmd for cmd in self.calls if cmd[0] == "gh" and cmd[2] != "list"]
+
+    def label_writes(self) -> list[list[str]]:
+        """Return the gh calls that would change a label."""
+        return [cmd for cmd in self.calls if cmd[:2] == ["gh", "label"] and cmd[2] != "list"]
 
 
 @pytest.fixture()
@@ -110,7 +124,7 @@ def commands(monkeypatch) -> Commands:
 
 
 @pytest.fixture()
-def repo(tmp_path, monkeypatch) -> Path:
+def repo(tmp_path, monkeypatch, commands) -> Path:
     """A clone with only a README; use _publish() to put autoloop's files on origin."""
     for role in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{role}_NAME", "Test Bot")
@@ -217,7 +231,8 @@ def test_preview_changes_nothing(repo, commands, monkeypatch, capsys, isolated_h
     assert "Will change:" in capsys.readouterr().out
     assert _snapshot(repo) == before
     assert not (isolated_home / ".autoloop").exists()
-    assert {cmd[1] for cmd in commands.calls} == {"ls-remote", "fetch", "ls-tree", "show"}
+    names = {" ".join(cmd[:3]) if cmd[0] == "gh" else cmd[1] for cmd in commands.calls}
+    assert names == {"ls-remote", "fetch", "ls-tree", "show", "gh label list"}
 
 
 def test_no_flags_prints_same_preview(repo, commands, monkeypatch, capsys):
@@ -528,7 +543,7 @@ def test_default_branch_changed_since_the_preview(repo, commands, monkeypatch, c
     _publish(repo, _settings(deny=["Bash(gh *)"]))
     _add_step(monkeypatch, "Bash(gh *)")
 
-    def publish_then_confirm():
+    def publish_then_confirm(question):
         _publish(repo, _settings())
         return True
 
@@ -1202,3 +1217,169 @@ def test_pattern_matches(pattern, command, expected):
 def test_resolve_tool_globs():
     rules = ["*", "B*", "mcp__*", "Bash(gh *)", "Read"]
     assert _resolve_tool_globs(rules) == ["Bash", "Bash", "mcp__*", "Bash(gh *)", "Read"]
+
+
+# --- external-label ---
+
+UP_TO_DATE = _settings([GIT_RM_RULE])
+LISTED = (
+    TOML + 'triage_labels = [\n    "ready",  # first\n    # Résumé — nicht ändern\n    "mine",\n]\n'
+)
+LISTED_AFTER = LISTED.replace('    "mine",\n', '    "mine",\n    "external",\n')
+CREATE_LINE = '    create the label "external"\n'
+ENTRY_LINE = '    add "external" to triage_labels\n'
+SKIP_LABEL = '[upgrade]\nskip = ["external-label"]\n'
+
+
+def test_label_and_list_entry_are_added(repo, commands, monkeypatch, capsys):
+    commands.labels = ["ready"]
+    _publish(repo, UP_TO_DATE, LISTED)
+    before = _dirty_checkout(repo)
+
+    assert _run_cli(monkeypatch, answer="y") == 0
+
+    out = capsys.readouterr().out
+    assert f"  autoloop.toml\n{ENTRY_LINE}  GitHub\n{CREATE_LINE}" in out
+    assert 'Create the label "external" on GitHub now, and open a pull request' in out
+    color, description = next(label[1:] for label in LABELS if label[0] == "external")
+    assert commands.label_writes() == [
+        ["gh", "label", "create", "external", "--repo", "acme-corp/widget"]
+        + ["--color", color, "--description", description]
+    ]
+    assert _committed(repo, "autoloop.toml") == LISTED_AFTER
+    assert _changed_files(repo) == ["autoloop.toml"]
+    body = commands.created_pr()["--body"]
+    assert '  - `add "external" to triage_labels`' in body
+    assert "create the label" not in body
+    _assert_checkout_unchanged(repo, before)
+
+
+@pytest.mark.parametrize(("flags", "answer"), [(["--dry-run", "--yes"], None), ([], "n")])
+def test_label_is_not_created_without_a_yes(repo, commands, monkeypatch, capsys, flags, answer):
+    commands.labels = []
+    _publish(repo, UP_TO_DATE, LISTED)
+
+    assert _run_cli(monkeypatch, *flags, answer=answer) == 0
+
+    out = capsys.readouterr().out
+    assert CREATE_LINE in out and ENTRY_LINE in out
+    commands.assert_nothing_published()
+
+
+def test_only_a_missing_label_opens_no_pull_request(repo, commands, monkeypatch, capsys):
+    commands.labels = []
+    # An open pull request doesn't matter when there is nothing to put into one.
+    commands.open_prs = [{"url": PR_URL, "isCrossRepository": False}]
+    _publish(repo, UP_TO_DATE, TOML)
+
+    assert _run_cli(monkeypatch, answer="y") == 0
+
+    out = capsys.readouterr().out
+    assert 'Create the label "external" on GitHub? [y/N]' in out
+    assert out.endswith('Created the label "external".\n')
+    assert "autoloop.toml" not in out
+    assert len(commands.label_writes()) == 1
+    assert not [cmd for cmd in commands.calls if cmd[:2] in (["gh", "pr"], ["git", "push"])]
+
+
+def test_yes_creates_the_label_without_asking(repo, commands, monkeypatch):
+    commands.labels = []
+    _publish(repo, UP_TO_DATE, TOML)
+    assert _run_cli(monkeypatch, "--yes") == 0
+    assert len(commands.label_writes()) == 1
+
+
+@pytest.mark.parametrize("name", ["external", "External"])
+def test_existing_label_is_found_and_left_alone(repo, commands, monkeypatch, capsys, name):
+    commands.labels = [*(f"label-{n}" for n in range(40)), name]
+    _publish(repo, UP_TO_DATE, TOML)
+    assert _run_cli(monkeypatch, "--yes") == 0
+    assert "Nothing to do." in capsys.readouterr().out
+    assert commands.label_writes() == []
+
+
+def test_failed_label_lookup_is_an_error(repo, commands, monkeypatch, capsys):
+    commands.failures["gh label list"] = "HTTP 502"
+    _publish(repo, _settings(), LISTED)
+    assert _run_cli(monkeypatch, "--yes") == 1
+    captured = capsys.readouterr()
+    assert "gh label list failed (exit 1): HTTP 502" in captured.err
+    assert "Will change" not in captured.out
+    commands.assert_nothing_published()
+
+
+@pytest.mark.parametrize("output", ["not json", "[1]", '[{"id": 1}]'])
+def test_unreadable_label_list_is_an_error(monkeypatch, output):
+    done = subprocess.CompletedProcess([], 0, output, "")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: done)
+    with pytest.raises(UpgradeError, match="could not read gh label list output"):
+        upgrade._label_exists(AutoLoopConfig(), "external")
+
+
+def test_failed_label_creation_opens_no_pull_request(repo, commands, monkeypatch, capsys):
+    commands.labels = []
+    commands.failures["gh label create"] = "HTTP 403"
+    _publish(repo, _settings(), LISTED)
+    before = _dirty_checkout(repo)
+    assert _run_cli(monkeypatch, "--yes") == 1
+    assert "HTTP 403" in capsys.readouterr().err
+    assert not [cmd for cmd in commands.calls if cmd[:2] == ["git", "push"]]
+    _assert_checkout_unchanged(repo, before)
+
+
+@pytest.mark.parametrize("labels", ["", 'triage_labels = ["ready", "external"]\n'])
+def test_toml_is_left_alone_when_nothing_is_missing(repo, commands, monkeypatch, labels):
+    toml = TOML + labels
+    _publish(repo, _settings(), toml)
+    assert _run_cli(monkeypatch, "--yes") == 0
+    assert _committed(repo, "autoloop.toml") == toml
+
+
+@pytest.mark.parametrize("value", ["[1]", '"ready"', '["""ready"""]'])
+def test_label_list_in_another_shape_gives_text_to_paste(
+    repo, commands, monkeypatch, capsys, value
+):
+    commands.labels = []
+    _publish(repo, UP_TO_DATE, f"{TOML}triage_labels = {value}\n")
+
+    assert _run_cli(monkeypatch, "--yes") == 0
+
+    out = capsys.readouterr().out
+    assert '\n    "external"\n' in out.partition("Needs a person:")[2]
+    assert ENTRY_LINE not in out
+    # The label doesn't depend on the list.
+    assert len(commands.label_writes()) == 1
+    assert not [cmd for cmd in commands.calls if cmd[:2] == ["git", "push"]]
+
+
+def test_external_label_can_be_skipped(repo, commands, monkeypatch, capsys):
+    commands.labels = []
+    _publish(repo, UP_TO_DATE, LISTED + SKIP_LABEL)
+    assert _run_cli(monkeypatch, "--yes") == 0
+    assert "Nothing to do." in capsys.readouterr().out
+    assert not [cmd for cmd in commands.calls if cmd[0] == "gh"]
+
+
+def test_config_from_init_needs_no_label_change(repo, commands, monkeypatch, capsys):
+    _publish(
+        repo, UP_TO_DATE, TOML + TOML_TEMPLATE.partition("protected_paths")[2].partition("\n")[2]
+    )
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+    assert "Nothing to do." in capsys.readouterr().out
+
+
+def test_second_run_after_the_merge_finds_nothing(repo, commands, monkeypatch, capsys):
+    commands.labels = []
+    _publish(repo, _settings(), LISTED)
+    assert _run_cli(monkeypatch, "--yes") == 0
+    pr = commands.created_pr()
+    assert "Permission changes" in pr["--body"]
+    assert _changed_files(repo) == [SETTINGS_PATH, "autoloop.toml"]
+
+    _git(repo.parent / "origin.git", "update-ref", "refs/heads/main", BRANCH)
+    commands.calls.clear()
+    capsys.readouterr()
+
+    assert _run_cli(monkeypatch, "--yes") == 0
+    assert "Nothing to do." in capsys.readouterr().out
+    commands.assert_nothing_published()
