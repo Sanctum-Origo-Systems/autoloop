@@ -8,6 +8,7 @@ AutoLoop stays out of the way of other people's work, and two bugs that could wa
 - fix: skip an issue that someone else's open pull request already closes, or when GitHub can't say; `implement --issue N` stops unless `--ignore-open-prs` is given; batch runs also skip issues labelled `external`, and `init` creates the label (#653) ($2.53)
 - feat: `run_shell()` can limit the combined memory of a command's process group (#661) ($1.19)
 - fix: each mutant's test run has a memory limit, `mutation.memory_limit` (default 4096 MB); a mutant over it is stopped, counts as killed and is named in the output (#662) ($1.87)
+- fix: the memory limit keeps working when `ps` is slow; a reading that takes up to 10 seconds is waited for, never past the command's own timeout (#674) (written by hand)
 
 ### Fix-pr
 - fix: resolve each conflicting commit in a rebase, up to 10; refuse a resolution that leaves conflict markers or changes other files, put the branch back, and name the commit in the PR comment (#659) ($2.36)
@@ -20,13 +21,14 @@ AutoLoop stays out of the way of other people's work, and two bugs that could wa
 - fix: the `review-queue` job skips pull requests from forks, whose read-only token made it fail (#654) ($0.75)
 - ci: AutoLoop's own macOS tests run on release pull requests and by hand, not on every pull request (#664) (written by hand)
 - chore: AutoLoop's own repo allows `git rm` for its agents (#646) and skips `external` issues in triage (#653) (written by hand)
+- chore: AutoLoop's own repo raises `spec_truncation` to 10,000, so long issue bodies aren't cut off (#673) (written by hand)
 
 ### Docs
 - docs: add `CONTRIBUTING.md` and welcome outside contributions (#651), and explain the `external` label (#660) (written by hand)
 - docs: explain the `macos-check` label (#665) ($0.47)
 - docs: README install examples and the `templates/autoloop-cleanup.yml` pin point at v0.26.0. The upgrade note covers the `external` label, the fork condition, the open pull request check and the memory limit.
 
-Total: 13 PRs, $9.17 (6 built by AutoLoop, 6 written by hand, 1 external contribution)
+Total: 15 PRs, $9.17 (6 built by AutoLoop, 8 written by hand, 1 external contribution)
 
 ## v0.25.0
 
