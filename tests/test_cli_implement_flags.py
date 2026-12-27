@@ -66,6 +66,30 @@ def test_implement_existing_flags_unchanged():
     assert args.max_issues == 3
     assert args.auto_fix is True
     assert args.require_design is False
+    assert args.ignore_open_prs is False
+
+
+@pytest.mark.parametrize(("flags", "expected"), [([], False), (["--ignore-open-prs"], True)])
+def test_implement_ignore_open_prs_is_passed_to_main(monkeypatch, flags, expected):
+    monkeypatch.setattr("sys.argv", ["autoloop", "implement", "--issue", "42", *flags])
+    monkeypatch.setattr("autoloop.implement_issue.cfg", None)  # main() sets it; restore after
+    with (
+        patch("autoloop.config.load_config", return_value=_fix_pr_cfg()),
+        patch("autoloop.implement_issue.main") as mock_impl,
+    ):
+        main()
+    assert mock_impl.call_args.kwargs["issue"] == 42
+    assert mock_impl.call_args.kwargs["ignore_open_prs"] is expected
+
+
+def test_implement_ignore_open_prs_needs_issue(monkeypatch, capsys):
+    monkeypatch.setattr("sys.argv", ["autoloop", "implement", "--ignore-open-prs"])
+    with patch("autoloop.implement_issue.main") as mock_impl:
+        with pytest.raises(SystemExit) as exc_info:
+            main()
+    assert exc_info.value.code == 2
+    assert "--ignore-open-prs requires --issue" in capsys.readouterr().err
+    mock_impl.assert_not_called()
 
 
 # --- fix-pr --findings-file ---
