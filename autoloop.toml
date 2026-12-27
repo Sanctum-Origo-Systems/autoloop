@@ -43,6 +43,7 @@ triage_labels = [
     "in-review",
     "needs-human",
     "review-queue",
+    "external",
 ]
 
 # Worktree isolation — run implement/review-pr/fix-pr in a persistent worktree

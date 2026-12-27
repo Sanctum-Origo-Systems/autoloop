@@ -1120,7 +1120,8 @@ def test_triage_labels_from_repo_autoloop_toml(monkeypatch):
     assert "rejected" in config.triage_labels
     assert "needs-human" in config.triage_labels
     assert "review-queue" in config.triage_labels
-    assert len(config.triage_labels) == 7
+    assert "external" in config.triage_labels
+    assert len(config.triage_labels) == 8
 
 
 # --- RepoContext ---
