@@ -1764,6 +1764,19 @@ def _get_pr_head_sha(pr_number: int, repo: str) -> str | None:
     return sha or None
 
 
+def _get_commit_sha(ref: str, repo_dir: Path | None = None) -> str | None:
+    """Return the commit SHA *ref* points to in the local repo, or None if it can't be resolved."""
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        cwd=repo_dir,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
 def _run_fix_pr(pr_number: int, findings: str, repo_dir: Path | None) -> None:
     """Run `autoloop fix-pr`, passing findings via a temp file that is always removed."""
     cmd = ["autoloop", "fix-pr", str(pr_number)]
@@ -1783,19 +1796,24 @@ def _run_fix_pr(pr_number: int, findings: str, repo_dir: Path | None) -> None:
 
 def run_auto_fix_loop(
     pr_number: int, issue: dict, cfg: AutoLoopConfig, repo_dir: Path | None = None
-) -> None:
+) -> tuple[bool, str | None]:
     """Bounded review→fix loop on a PR. Labels needs-human on exhaustion.
 
     Each round's review-pr findings are handed to fix-pr. The loop stops early when a
     fix round leaves the PR head commit unchanged.
+
+    Returns (passed, reviewed_sha): whether the last review passed, and the PR head commit
+    it covered. reviewed_sha is None when the review didn't pass or the head is unknown.
     """
     labels = {lbl["name"] for lbl in issue.get("labels", [])}
     if "needs-human" in labels:
-        return
+        return False, None
 
     findings = ""
     no_change_round = None
     for round_num in range(1, cfg.max_pr_review_rounds + 1):
+        # Read before the review: a commit pushed while it runs must not count as reviewed.
+        reviewed_sha = _get_pr_head_sha(pr_number, cfg.repo)
         review = subprocess.run(
             ["autoloop", "review-pr", str(pr_number), "--json"],
             capture_output=True,
@@ -1808,7 +1826,7 @@ def run_auto_fix_loop(
         )
 
         if review.returncode == 0:
-            return
+            return True, reviewed_sha
 
         findings = format_findings(parse_review_pr_findings(review.stdout))
 
@@ -1871,9 +1889,13 @@ def run_auto_fix_loop(
             comment,
         ],
     )
+    return False, None
 
 
 # --- Auto-merge ---
+
+# Always blocks auto-merge, whatever cfg.auto_merge_block_labels says.
+ALWAYS_BLOCKING_LABEL = "needs-human"
 
 
 def wait_for_ci(pr_number: int, timeout: int = 600, poll_interval: int = 30) -> bool:
@@ -1912,13 +1934,50 @@ def wait_for_ci(pr_number: int, timeout: int = 600, poll_interval: int = 30) -> 
     return False
 
 
+def _get_labels(kind: str, number: int) -> set[str] | None:
+    """Return the label names on an issue or PR (*kind* is "issue" or "pr"), None if unreadable."""
+    result = subprocess.run(
+        ["gh", kind, "view", str(number), "--repo", cfg.repo, "--json", "labels"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        return {lbl["name"] for lbl in json.loads(result.stdout)["labels"]}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def find_label_block(issue_number: int, pr_number: int) -> str | None:
+    """Return why the issue's or PR's current labels block auto-merge, or None if they don't.
+
+    Labels that can't be read block too. Names compare case-insensitively, as on GitHub.
+    """
+    blocking = {name.casefold() for name in (ALWAYS_BLOCKING_LABEL, *cfg.auto_merge_block_labels)}
+    for kind, number in (("issue", issue_number), ("pr", pr_number)):
+        labels = _get_labels(kind, number)
+        if labels is None:
+            return f"could not read labels of {kind} #{number}"
+        found = sorted(name for name in labels if name.casefold() in blocking)
+        if found:
+            return f"{kind} #{number} is labelled {', '.join(found)}"
+    return None
+
+
 def try_auto_merge(
     branch: str,
     pr_number: int | None,
     repo_dir: Path | None = None,
     ctx: RepoContext | None = None,
+    *,
+    issue_number: int,
+    reviewed_sha: str | None,
 ) -> tuple[str, dict]:
     """Attempt auto-merge after review passes. Returns (decision, gate_metrics).
+
+    Only *reviewed_sha*, the commit the passing review covered, can be merged; when it is
+    unknown nothing is. Labels are read after CI, since they can change while it runs.
 
     Gate metrics come from the run history in ``ctx.data_dir``. When *ctx* is None it is
     resolved from *repo_dir* (or the cwd), the same way ``main`` builds it.
@@ -1928,6 +1987,10 @@ def try_auto_merge(
 
     if pr_number is None:
         return "skipped-disabled", {}
+
+    if not reviewed_sha:
+        print("  Auto-merge: the reviewed commit is unknown, not merging.")
+        return "skipped-review", {}
 
     from autoloop.eval import (
         compute_snapshot,
@@ -1982,6 +2045,11 @@ def try_auto_merge(
     if not wait_for_ci(pr_number):
         return "skipped-ci-failed", gates
 
+    label_block = find_label_block(issue_number, pr_number)
+    if label_block:
+        print(f"  Auto-merge: {label_block}, not merging.")
+        return "skipped-label", gates
+
     result = subprocess.run(
         [
             "gh",
@@ -1991,6 +2059,8 @@ def try_auto_merge(
             "--repo",
             cfg.repo,
             "--squash",
+            "--match-head-commit",
+            reviewed_sha,
         ],
         capture_output=True,
         text=True,
@@ -2091,6 +2161,7 @@ def implement_single_issue(
         empty_branch_failure = False
         timeout_failure = False
         approved = False
+        reviewed_sha = None
         mutation_report = None
         denials: list[str] = []
         for attempt in range(1, cfg.max_retries + 1):
@@ -2143,6 +2214,7 @@ def implement_single_issue(
                 continue
 
             print("  Verification passed. Reviewing implementation...")
+            reviewed_sha = _get_commit_sha(branch, work_dir)
             approved, feedback, review_result = review_implementation(
                 issue, branch, repo_dir=work_dir, ctx=ctx
             )
@@ -2323,7 +2395,7 @@ def implement_single_issue(
             )
 
         if auto_fix and pr_number is not None and not approved:
-            run_auto_fix_loop(pr_number, issue, cfg, repo_dir)
+            approved, reviewed_sha = run_auto_fix_loop(pr_number, issue, cfg, repo_dir)
         elif review_passed_comment:
             comment = (
                 "**Review passed:** mutation gate and semantic review both passed."
@@ -2350,9 +2422,16 @@ def implement_single_issue(
             auto_merge_decision, auto_merge_gates = "skipped-integrity", {}
         elif protected_changes:
             auto_merge_decision, auto_merge_gates = "skipped-protected", {}
+        elif not approved:
+            auto_merge_decision, auto_merge_gates = "skipped-review", {}
         else:
             auto_merge_decision, auto_merge_gates = try_auto_merge(
-                branch, pr_number, work_dir, ctx=ctx
+                branch,
+                pr_number,
+                work_dir,
+                ctx=ctx,
+                issue_number=issue["number"],
+                reviewed_sha=reviewed_sha,
             )
         if cfg.auto_merge:
             print(f"  Auto-merge: {auto_merge_decision}")

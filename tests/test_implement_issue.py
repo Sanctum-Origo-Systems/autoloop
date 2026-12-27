@@ -6757,6 +6757,8 @@ def test_wait_for_ci_no_checks(monkeypatch):
 
 # --- try_auto_merge tests ---
 
+_SHA = "a1" * 20
+
 
 def test_try_auto_merge_disabled(monkeypatch):
     """When cfg.auto_merge is False, is_auto_merge_ready is not called."""
@@ -6768,7 +6770,7 @@ def test_try_auto_merge_disabled(monkeypatch):
         lambda *a, **kw: is_ready_called.append(True) or "Yes",
     )
 
-    decision, gates = try_auto_merge("branch", 99)
+    decision, gates = try_auto_merge("branch", 99, issue_number=42, reviewed_sha=_SHA)
     assert decision == "skipped-disabled"
     assert gates == {}
     assert len(is_ready_called) == 0
@@ -6801,7 +6803,13 @@ def test_try_auto_merge_unqualified(monkeypatch, tmp_path):
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
 
-    decision, gates = try_auto_merge("branch", 99, ctx=RepoContext.for_data_dir(tmp_path))
+    decision, gates = try_auto_merge(
+        "branch",
+        99,
+        ctx=RepoContext.for_data_dir(tmp_path),
+        issue_number=42,
+        reviewed_sha=_SHA,
+    )
     assert decision == "skipped-unqualified"
     assert gates["success_rate"] == 0.5
     assert len(merge_calls) == 0
@@ -6844,7 +6852,13 @@ def test_try_auto_merge_protected(monkeypatch, tmp_path):
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
 
-    decision, gates = try_auto_merge("branch", 99, ctx=RepoContext.for_data_dir(tmp_path))
+    decision, gates = try_auto_merge(
+        "branch",
+        99,
+        ctx=RepoContext.for_data_dir(tmp_path),
+        issue_number=42,
+        reviewed_sha=_SHA,
+    )
     assert decision == "skipped-protected"
     assert len(merge_calls) == 0
 
@@ -6883,6 +6897,8 @@ def test_try_auto_merge_merged(monkeypatch, tmp_path):
                 (),
                 {"returncode": 0, "stdout": "src/app.py\ntests/test_app.py\n", "stderr": ""},
             )()
+        if cmd[:3] in (["gh", "issue", "view"], ["gh", "pr", "view"]):
+            return type("R", (), {"returncode": 0, "stdout": '{"labels": []}', "stderr": ""})()
         if isinstance(cmd, list) and cmd[:3] == ["gh", "pr", "checks"]:
             return type(
                 "R",
@@ -6897,7 +6913,13 @@ def test_try_auto_merge_merged(monkeypatch, tmp_path):
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
 
-    decision, gates = try_auto_merge("branch", 99, ctx=RepoContext.for_data_dir(tmp_path))
+    decision, gates = try_auto_merge(
+        "branch",
+        99,
+        ctx=RepoContext.for_data_dir(tmp_path),
+        issue_number=42,
+        reviewed_sha=_SHA,
+    )
     assert decision == "merged"
     assert gates["success_rate"] == 0.95
     assert len(merge_calls) == 1
@@ -6909,7 +6931,7 @@ def test_try_auto_merge_no_pr_number(monkeypatch):
     """When pr_number is None, returns skipped-disabled."""
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(auto_merge=True))
 
-    decision, gates = try_auto_merge("branch", None)
+    decision, gates = try_auto_merge("branch", None, issue_number=42, reviewed_sha=_SHA)
     assert decision == "skipped-disabled"
     assert gates == {}
 
@@ -6957,7 +6979,13 @@ def test_try_auto_merge_ci_failed(monkeypatch, tmp_path):
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
 
-    decision, gates = try_auto_merge("branch", 99, ctx=RepoContext.for_data_dir(tmp_path))
+    decision, gates = try_auto_merge(
+        "branch",
+        99,
+        ctx=RepoContext.for_data_dir(tmp_path),
+        issue_number=42,
+        reviewed_sha=_SHA,
+    )
     assert decision == "skipped-ci-failed"
     assert gates["success_rate"] == 0.95
     assert len(merge_calls) == 0
@@ -6988,6 +7016,8 @@ def test_try_auto_merge_merge_failed(monkeypatch, tmp_path):
     def fake_run(cmd, **kwargs):
         if isinstance(cmd, list) and len(cmd) >= 3 and cmd[:3] == ["gh", "pr", "merge"]:
             return type("R", (), {"returncode": 1, "stdout": "", "stderr": "error"})()
+        if cmd[:3] in (["gh", "issue", "view"], ["gh", "pr", "view"]):
+            return type("R", (), {"returncode": 0, "stdout": '{"labels": []}', "stderr": ""})()
         if isinstance(cmd, list) and cmd[:3] == ["git", "diff", "--name-only"]:
             return type("R", (), {"returncode": 0, "stdout": "src/app.py\n", "stderr": ""})()
         if isinstance(cmd, list) and cmd[:3] == ["gh", "pr", "checks"]:
@@ -7004,7 +7034,13 @@ def test_try_auto_merge_merge_failed(monkeypatch, tmp_path):
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
 
-    decision, gates = try_auto_merge("branch", 99, ctx=RepoContext.for_data_dir(tmp_path))
+    decision, gates = try_auto_merge(
+        "branch",
+        99,
+        ctx=RepoContext.for_data_dir(tmp_path),
+        issue_number=42,
+        reviewed_sha=_SHA,
+    )
     assert decision == "skipped-merge-failed"
     assert gates["success_rate"] == 0.95
 
@@ -7042,7 +7078,7 @@ def test_try_auto_merge_gates_from_ctx_history_implementations_only(monkeypatch,
         lambda *a, **kw: ready_args.append(a) or "No",
     )
 
-    decision, gates = try_auto_merge("branch", 99, ctx=ctx)
+    decision, gates = try_auto_merge("branch", 99, ctx=ctx, issue_number=42, reviewed_sha=_SHA)
 
     assert decision == "skipped-unqualified"
     # 1 of 2 implementations succeeded first try; counting the triage rows would inflate it.
@@ -7069,7 +7105,13 @@ def test_try_auto_merge_passes_module_prefixes(monkeypatch, tmp_path, configured
     )
     monkeypatch.setattr("autoloop.eval.is_auto_merge_ready", lambda *a, **kw: "No")
 
-    try_auto_merge("branch", 99, ctx=RepoContext.for_data_dir(tmp_path))
+    try_auto_merge(
+        "branch",
+        99,
+        ctx=RepoContext.for_data_dir(tmp_path),
+        issue_number=42,
+        reviewed_sha=_SHA,
+    )
 
     assert seen == [expected]
 
@@ -7084,7 +7126,7 @@ def test_try_auto_merge_resolves_ctx_from_repo_dir(monkeypatch, tmp_path):
     monkeypatch.setattr("autoloop.eval.fetch_pr_data", lambda repo: [])
     monkeypatch.setattr("autoloop.eval.is_auto_merge_ready", lambda *a, **kw: "No")
 
-    decision, gates = try_auto_merge("branch", 99, tmp_path)
+    decision, gates = try_auto_merge("branch", 99, tmp_path, issue_number=42, reviewed_sha=_SHA)
 
     assert decision == "skipped-unqualified"
     assert gates["success_rate"] == 1.0
@@ -7152,7 +7194,10 @@ def _auto_merge_integration_setup(monkeypatch, tmp_path, auto_merge_decision, au
     monkeypatch.setattr(
         implement_issue,
         "try_auto_merge",
-        lambda branch, pr_number, repo_dir=None, ctx=None: (auto_merge_decision, auto_merge_gates),
+        lambda branch, pr_number, repo_dir=None, ctx=None, **kw: (
+            auto_merge_decision,
+            auto_merge_gates,
+        ),
     )
 
 
@@ -7210,7 +7255,7 @@ def test_implement_single_issue_passes_ctx_to_try_auto_merge(monkeypatch, tmp_pa
     monkeypatch.setattr(
         implement_issue,
         "try_auto_merge",
-        lambda branch, pr_number, repo_dir=None, ctx=None: (
+        lambda branch, pr_number, repo_dir=None, ctx=None, **kw: (
             seen_ctx.append(ctx) or ("skipped-unqualified", {})
         ),
     )
@@ -7288,6 +7333,238 @@ def test_implement_single_issue_auto_merge_skipped_integrity(monkeypatch, tmp_pa
     log_path = _history_path(tmp_path)
     entry = json.loads(log_path.read_text().strip())
     assert entry["auto_merge"]["decision"] == "skipped-integrity"
+
+
+# --- auto-merge needs a passing review and no blocking label (#633) ---
+
+
+class _FakeMergeRepo:
+    """subprocess.run stand-in with label, PR head and review state for auto-merge runs.
+
+    reviews: exit codes of successive `autoloop review-pr` calls. Like the real command, a
+    failing review labels the PR needs-human and a passing one removes that label.
+    """
+
+    def __init__(self, reviews=(), issue_labels=(), pr_labels=()):
+        self.reviews = list(reviews)
+        self.labels = {"issue": set(issue_labels), "pr": set(pr_labels)}
+        self.head = _SHA
+        self.calls = []
+        self.on_ci = lambda: None
+        self.on_review = lambda: None
+        self.label_reply = None  # (returncode, stdout) override for label reads
+
+    def run(self, cmd, **kwargs):
+        self.calls.append(cmd)
+        code, out = self._reply(cmd)
+        return type("R", (), {"returncode": code, "stdout": out, "stderr": ""})()
+
+    def _reply(self, cmd):
+        if cmd[:2] == ["autoloop", "review-pr"]:
+            code = self.reviews.pop(0)
+            if code:
+                self.labels["pr"].add("needs-human")
+            else:
+                self.labels["pr"].discard("needs-human")
+            self.on_review()
+            return code, ""
+        if cmd[:2] == ["autoloop", "fix-pr"]:
+            self.head = f"{int(self.head, 16) + 1:040x}"
+        elif cmd[:2] == ["git", "rev-parse"]:
+            return 0, f"{self.head}\n"
+        elif cmd[:3] == ["git", "diff", "--name-only"]:
+            return 0, "src/fox/jump.py\n"
+        elif cmd[:3] == ["gh", "pr", "checks"]:
+            self.on_ci()
+            return 0, json.dumps([{"bucket": "pass"}])
+        elif cmd[0] == "gh" and cmd[2] == "edit" and "--add-label" in cmd:
+            self.labels[cmd[1]].add(cmd[cmd.index("--add-label") + 1])
+        elif cmd[0] == "gh" and cmd[2] == "view" and "headRefOid" in cmd:
+            return 0, json.dumps({"headRefOid": self.head})
+        elif cmd[0] == "gh" and cmd[2] == "view" and "labels" in cmd:
+            if self.label_reply is not None:
+                return self.label_reply
+            return 0, json.dumps({"labels": [{"name": n} for n in sorted(self.labels[cmd[1]])]})
+        return 0, ""
+
+    @property
+    def merges(self):
+        return [c for c in self.calls if c[:3] == ["gh", "pr", "merge"]]
+
+
+def _run_with_auto_merge(monkeypatch, tmp_path, repo, *, approved, **cfg_overrides):
+    """Run implement_single_issue with the real try_auto_merge and qualifying metrics.
+
+    Returns the auto-merge decision recorded in the run log.
+    """
+    overrides = {"auto_merge": True, "max_retries": 1, "max_pr_review_rounds": 2}
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(**(overrides | cfg_overrides)))
+    monkeypatch.chdir(tmp_path)
+    _patch_single_issue(monkeypatch, lambda *a, **kw: None, [], approved=approved)
+    monkeypatch.setattr(implement_issue.subprocess, "run", repo.run)
+    monkeypatch.setattr(implement_issue, "try_auto_merge", try_auto_merge)
+    monkeypatch.setattr("autoloop.eval.fetch_pr_data", lambda repo: [])
+    monkeypatch.setattr(
+        "autoloop.eval.compute_snapshot",
+        lambda r, pd, **kw: {
+            "first_attempt_rate": 0.95,
+            "human_edit_rate": 0.0,
+            "merged_pr_count": 15,
+        },
+    )
+    ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path)
+
+    assert implement_single_issue(_FAKE_ISSUE, auto_fix=True, ctx=ctx) is True
+
+    return json.loads((ctx.data_dir / "run_history.jsonl").read_text())["auto_merge"]["decision"]
+
+
+def test_auto_merge_skipped_when_review_never_passes(monkeypatch, tmp_path):
+    """Regression (#633): a PR that failed every review is not merged."""
+    repo = _FakeMergeRepo(reviews=[1, 1])
+
+    decision = _run_with_auto_merge(monkeypatch, tmp_path, repo, approved=False)
+
+    assert decision == "skipped-review"
+    assert repo.merges == []
+    assert repo.reviews == []
+    assert "needs-human" in repo.labels["pr"]
+
+
+@pytest.mark.parametrize("where", ["issue", "pr"])
+@pytest.mark.parametrize(
+    ("label", "block_labels"),
+    [
+        ("needs-human", []),
+        ("needs-human", ["needs-owner-review"]),
+        ("needs-owner-review", ["needs-owner-review"]),
+        ("Needs-Owner-Review", ["needs-owner-review"]),
+    ],
+)
+def test_auto_merge_skipped_on_blocking_label(monkeypatch, tmp_path, where, label, block_labels):
+    """Regression (#633): a blocking label on the issue or the PR stops the merge."""
+    repo = _FakeMergeRepo(**{f"{where}_labels": ["in-review", label]})
+
+    decision = _run_with_auto_merge(
+        monkeypatch, tmp_path, repo, approved=True, auto_merge_block_labels=block_labels
+    )
+
+    assert decision == "skipped-label"
+    assert repo.merges == []
+
+
+def test_auto_merge_ignores_labels_that_do_not_block(monkeypatch, tmp_path):
+    repo = _FakeMergeRepo(issue_labels=["in-review"], pr_labels=["needs-owner-review"])
+
+    assert _run_with_auto_merge(monkeypatch, tmp_path, repo, approved=True) == "merged"
+    assert len(repo.merges) == 1
+
+
+def test_auto_merge_after_review_passes_on_second_round(monkeypatch, tmp_path):
+    """A review that fails and then passes after a fix merges the fixed commit."""
+    repo = _FakeMergeRepo(reviews=[1, 0])
+
+    decision = _run_with_auto_merge(monkeypatch, tmp_path, repo, approved=False)
+
+    assert decision == "merged"
+    assert repo.head != _SHA
+    (merge,) = repo.merges
+    assert merge[merge.index("--match-head-commit") + 1] == repo.head
+
+
+@pytest.mark.parametrize("where", ["issue", "pr"])
+def test_auto_merge_label_added_during_ci_blocks(monkeypatch, tmp_path, where):
+    """Labels are read after wait_for_ci, so one added while it waits still counts."""
+    repo = _FakeMergeRepo()
+    repo.on_ci = lambda: repo.labels[where].add("needs-human")
+
+    decision = _run_with_auto_merge(monkeypatch, tmp_path, repo, approved=True)
+
+    assert decision == "skipped-label"
+    assert repo.merges == []
+
+
+@pytest.mark.parametrize(
+    "reply", [(1, ""), (1, '{"labels": []}'), (0, ""), (0, "not json"), (0, "{}"), (0, "[]")]
+)
+def test_auto_merge_skipped_when_labels_unreadable(monkeypatch, tmp_path, reply):
+    repo = _FakeMergeRepo()
+    repo.label_reply = reply
+
+    decision = _run_with_auto_merge(monkeypatch, tmp_path, repo, approved=True)
+
+    assert decision == "skipped-label"
+    assert repo.merges == []
+
+
+def test_auto_merge_pins_commit_reviewed_in_build(monkeypatch, tmp_path):
+    """A commit that lands after the in-build review is not the one passed to gh pr merge."""
+    repo = _FakeMergeRepo()
+    repo.on_ci = lambda: setattr(repo, "head", "b2" * 20)
+
+    _run_with_auto_merge(monkeypatch, tmp_path, repo, approved=True)
+
+    (merge,) = repo.merges
+    assert merge[merge.index("--match-head-commit") + 1] == _SHA
+
+
+def test_auto_merge_pins_head_from_before_review_pr(monkeypatch, tmp_path):
+    """A commit pushed while review-pr runs does not count as reviewed."""
+    repo = _FakeMergeRepo(reviews=[0])
+    repo.on_review = lambda: setattr(repo, "head", "b2" * 20)
+
+    _run_with_auto_merge(monkeypatch, tmp_path, repo, approved=False)
+
+    (merge,) = repo.merges
+    assert merge[merge.index("--match-head-commit") + 1] == _SHA
+
+
+def test_try_auto_merge_unknown_reviewed_commit(monkeypatch):
+    """Without a reviewed commit there is nothing to pin the merge to, so it is skipped."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(auto_merge=True))
+    repo = _FakeMergeRepo()
+    monkeypatch.setattr(implement_issue.subprocess, "run", repo.run)
+
+    decision, gates = try_auto_merge("branch", 99, issue_number=42, reviewed_sha=None)
+
+    assert (decision, gates) == ("skipped-review", {})
+    assert repo.calls == []
+
+
+@pytest.mark.parametrize(
+    ("reviews", "labels", "expected"),
+    [
+        ([0], [], (True, _SHA)),
+        ([1, 1], [], (False, None)),
+        ([], ["needs-human"], (False, None)),
+    ],
+)
+def test_auto_fix_loop_returns_last_review_result(monkeypatch, reviews, labels, expected):
+    monkeypatch.setattr(implement_issue.subprocess, "run", _FakeMergeRepo(reviews=reviews).run)
+    issue = {"number": 42, "labels": [{"name": n} for n in labels]}
+
+    assert run_auto_fix_loop(99, issue, _test_cfg(max_pr_review_rounds=2)) == expected
+
+
+def test_auto_fix_loop_no_change_returns_not_passed(monkeypatch):
+    fake_run, _ = _auto_fix_fake_run([(1, _review_json([_FOX]))], fix_commits=False)
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+
+    result = run_auto_fix_loop(99, {"number": 42, "labels": []}, _test_cfg())
+
+    assert result == (False, None)
+
+
+def test_get_commit_sha(tmp_path):
+    def git(*args):
+        cmd = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args]
+        return subprocess.run(cmd, cwd=tmp_path, check=True, capture_output=True, text=True).stdout
+
+    git("init", "-b", "main")
+    git("commit", "--allow-empty", "-m", "first")
+
+    assert implement_issue._get_commit_sha("main", tmp_path) == git("rev-parse", "HEAD").strip()
+    assert implement_issue._get_commit_sha("no-such-branch", tmp_path) is None
 
 
 # --- log_run auto_merge field ---
@@ -8361,7 +8638,7 @@ def _patch_auto_merge_cleanup(monkeypatch, tmp_path, decision, *, isolation="wor
     monkeypatch.setattr(
         implement_issue,
         "try_auto_merge",
-        lambda branch, pr_number, repo_dir=None, ctx=None: (decision, {}),
+        lambda branch, pr_number, repo_dir=None, ctx=None, **kw: (decision, {}),
     )
     monkeypatch.setattr(implement_issue, "log_run", lambda *a, **kw: events.append("log_run"))
     return ctx, wt_path, events

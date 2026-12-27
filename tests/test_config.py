@@ -660,6 +660,27 @@ def test_auto_merge_true_from_toml(tmp_path, monkeypatch):
     assert config.auto_merge is True
 
 
+def test_auto_merge_block_labels_default_empty(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('repo = "acme-corp/widget"\n')
+    assert load_config(toml_path).auto_merge_block_labels == []
+
+
+def test_auto_merge_block_labels_from_toml(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('auto_merge_block_labels = ["needs-owner-review", "on-hold"]\n')
+    assert load_config(toml_path).auto_merge_block_labels == ["needs-owner-review", "on-hold"]
+
+
+@pytest.mark.parametrize("value", ['"needs-owner-review"', "[1]", "true"])
+def test_auto_merge_block_labels_rejects_non_list_of_strings(tmp_path, value):
+    """A bare string must not turn into single letters that block nothing."""
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(f"auto_merge_block_labels = {value}\n")
+    with pytest.raises(ValueError, match="auto_merge_block_labels must be a list"):
+        load_config(toml_path)
+
+
 # --- auto-merge gate config fields ---
 
 
