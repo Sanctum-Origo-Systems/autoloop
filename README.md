@@ -390,7 +390,7 @@ autoloop fix-pr 42
 
 Detects and fixes:
 - **Stale base**: rebases on main
-- **Merge conflicts**: rebases, Claude resolves conflicts
+- **Merge conflicts**: rebases, Claude resolves each conflicting commit in turn (at most 10). If a resolution leaves conflict markers or changes a file that wasn't conflicted, the rebase is aborted and the PR comment names the commit and its files
 - **Lint failures**: runs ruff fix/format, falls back to Claude
 - **Test failures**: Claude fixes the code, re-verifies
 
