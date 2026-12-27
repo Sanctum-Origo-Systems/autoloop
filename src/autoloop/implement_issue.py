@@ -262,8 +262,48 @@ def build_pr_body(
     return body
 
 
+# <<EOF, <<'EOF', <<"EOF" and <<-EOF, but not a here-string (<<<) or a shift such as 1<<2.
+_HEREDOC_RE = re.compile(
+    r"""(?<!<)<<(-?)[ \t]*(?:'([^']*)'|"([^"]*)"|\\?([^\s\d=;&|<>()'"`\\][^\s;&|<>()'"`\\]*))"""
+)
+
+_MAX_DENIAL_DETAIL_CHARS = 200
+
+
+def _omit_heredoc_bodies(command: str) -> list[str]:
+    """Return the lines of *command* with each heredoc body replaced by a count.
+
+    A heredoc with no closing line runs to the end of the command.
+    """
+    kept = []
+    lines = iter(command.splitlines())
+    for line in lines:
+        heredocs = _HEREDOC_RE.findall(line)
+        omitted = 0
+        for dash, single_quoted, double_quoted, bare in heredocs:
+            delimiter = single_quoted or double_quoted or bare
+            for body_line in lines:
+                if (body_line.lstrip("\t") if dash else body_line) == delimiter:
+                    break
+                omitted += 1
+        kept.append(f"{line} [{omitted} lines omitted]" if heredocs else line)
+    return kept
+
+
+def _shorten_denied_input(text: str) -> str:
+    """Shorten a denied command or path to one line, without heredoc bodies."""
+    detail = "; ".join(line for line in _omit_heredoc_bodies(text) if line.strip())
+    if len(detail) > _MAX_DENIAL_DETAIL_CHARS:
+        detail = detail[:_MAX_DENIAL_DETAIL_CHARS] + " …"
+    return detail
+
+
 def format_permission_denials(denials: list[dict]) -> list[str]:
-    """Render ClaudeResult.permission_denials as one-line `Tool: input` strings."""
+    """Render ClaudeResult.permission_denials as unique one-line `Tool: input` strings.
+
+    The entries are published in the PR description, so file contents passed in heredocs are
+    left out, and backticks are replaced to keep each entry inside its code span.
+    """
     lines = []
     for d in denials:
         if not isinstance(d, dict):
@@ -273,8 +313,10 @@ def format_permission_denials(denials: list[dict]) -> list[str]:
         detail = ""
         if isinstance(tool_input, dict):
             detail = tool_input.get("command") or tool_input.get("file_path") or ""
-        lines.append(f"{tool}: {detail}" if detail else tool)
-    return lines
+            detail = _shorten_denied_input(str(detail))
+        entry = f"{tool}: {detail}" if detail else tool
+        lines.append(entry.replace("`", "'"))
+    return list(dict.fromkeys(lines))
 
 
 def collect_verification_errors(
