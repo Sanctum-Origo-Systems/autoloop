@@ -83,6 +83,61 @@ def fetch_ci_status(pr_number: int, cfg: AutoLoopConfig) -> str:
     return "pass"
 
 
+# An opening code fence, optionally on a list item's first line. The info string of a
+# backtick fence can't contain a backtick: "```x``` text" is inline code.
+_FENCE_OPEN_RE = re.compile(r"([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)*)(`{3,}(?=[^`]*$)|~{3,})")
+_FENCE_CLOSE_RE = re.compile(r"([ \t]*)(`{3,}|~{3,})\s*$")
+
+# Inline code within one line: a run of backticks up to the next run of the same length.
+_INLINE_CODE_RE = re.compile(r"(?<![`\\])(`+)(?!`).+?(?<!`)\1(?!`)")
+
+
+def _mask(text: str) -> str:
+    """Replace every character of *text* except line breaks with a backtick."""
+    return re.sub(r"[^\r\n]", "`", text)
+
+
+def _find_fence_end(lines: list[str], start: int, opening: re.Match) -> int | None:
+    """Return the index of the line closing the fence opened on line *start*, or ``None``."""
+    # A fence indented further than this is part of the sample, not its end.
+    max_indent = len(opening[1].expandtabs(4)) + 3
+    for i in range(start + 1, len(lines)):
+        closing = _FENCE_CLOSE_RE.match(lines[i])
+        if (
+            closing
+            and closing[2].startswith(opening[2])
+            and len(closing[1].expandtabs(4)) <= max_indent
+        ):
+            return i
+    return None
+
+
+def mask_code(body: str, *, inline: bool = True) -> str:
+    """Return *body* with fenced code blocks, and inline code if *inline*, blanked out.
+
+    Masked characters become backticks and line breaks are kept, so offsets in the result
+    match *body* and a pattern can't match across removed code. A fence closes only on the
+    same character with at least the same length. If one is never closed, it and all text
+    after it are left alone, so that a real ``Depends on:`` line is never dropped.
+    """
+    lines = body.split("\n")
+    masked: list[str] = []
+    while len(masked) < len(lines):
+        i = len(masked)
+        opening = _FENCE_OPEN_RE.match(lines[i])
+        if opening:
+            end = _find_fence_end(lines, i, opening)
+            if end is None:
+                masked += lines[i:]
+            else:
+                masked += [_mask(line) for line in lines[i : end + 1]]
+        elif inline:
+            masked.append(_INLINE_CODE_RE.sub(lambda m: _mask(m[0]), lines[i]))
+        else:
+            masked.append(lines[i])
+    return "\n".join(masked)
+
+
 # "Depends on:" followed by a run of #N refs separated by commas, spaces, or "and".
 # Separators use [ \t] so a list never spills onto the next line.
 _DEPENDS_ON_RE = re.compile(
@@ -94,10 +149,11 @@ _DEPENDS_ON_RE = re.compile(
 def parse_dependency_numbers(body: str) -> list[int]:
     """Extract every issue number from all ``Depends on: #A, #B and #C`` lists in *body*.
 
-    Numbers are returned in order of appearance with duplicates removed.
+    Lists in fenced or inline code are ignored. Numbers are returned in order of
+    appearance with duplicates removed.
     """
     numbers: list[int] = []
-    for match in _DEPENDS_ON_RE.finditer(body):
+    for match in _DEPENDS_ON_RE.finditer(mask_code(body)):
         for n in re.findall(r"#(\d+)", match.group(1)):
             if int(n) not in numbers:
                 numbers.append(int(n))

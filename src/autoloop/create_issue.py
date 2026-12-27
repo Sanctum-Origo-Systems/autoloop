@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from autoloop.claude_runner import extract_json_object
+from autoloop.review_queue import mask_code
 
 if TYPE_CHECKING:
     from autoloop.config import AutoLoopConfig, RepoContext
@@ -285,9 +286,13 @@ def spec_to_issue_fields(enhancement: dict, cfg: AutoLoopConfig) -> dict | None:
 
 
 def extract_files_from_spec(body: str) -> list[str]:
-    """Extract file paths mentioned in **File:** or **Files:** lines."""
+    """Extract file paths mentioned in **File:** or **Files:** lines.
+
+    Lines in fenced code blocks are ignored. Inline code is kept, because paths are
+    normally written in backticks.
+    """
     files = []
-    for match in re.finditer(r"\*\*Files?:\*\*\s*(.+)", body):
+    for match in re.finditer(r"\*\*Files?:\*\*\s*(.+)", mask_code(body, inline=False)):
         line = match.group(1)
         for part in re.findall(r"`([^`]+)`", line):
             part = part.strip()

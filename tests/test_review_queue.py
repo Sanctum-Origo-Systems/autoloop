@@ -15,6 +15,7 @@ from autoloop.review_queue import (
     find_review_queue_issue,
     format_done_table,
     format_open_table,
+    mask_code,
     parse_closes_number,
     parse_dependency_numbers,
     priority_rank,
@@ -201,6 +202,83 @@ def test_parse_depends_on_none():
 
 def test_parse_depends_on_list_on_one_line():
     assert parse_dependency_numbers("Depends on: #13, #14, #9, #12") == [13, 14, 9, 12]
+
+
+# --- code samples in issue bodies (#645) ---
+
+
+def test_issue_645_reproduction():
+    from autoloop.create_issue import extract_files_from_spec
+
+    body = """## Steps to reproduce
+
+```python
+body = "The quick brown fox — über.\\n\\nDepends on: #633\\n"
+```
+
+```markdown
+**Files:** `config/app.toml`
+```
+
+**Files:** `src/fox/jump.py`
+"""
+    assert parse_dependency_numbers(body) == []
+    assert extract_files_from_spec(body) == ["src/fox/jump.py"]
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [
+        "```\nDepends on: #5\n```",
+        "~~~\nDepends on: #5\n~~~",
+        "```\r\nDepends on: #5\r\n```\r",
+        "````markdown\n```python\nx = 1\n```\nDepends on: #5\n````",
+        "~~~\n```\nDepends on: #5\n~~~",
+        "```\n~~~\nDepends on: #5\n```",
+        "```\n```python\nDepends on: #5\n```",
+        "```python\nbody = '''\n    ```\nDepends on: #5\n'''\n```",
+        "```\nDepends on: #5\n`````",
+        "- ```\n  Depends on: #5\n  ```",
+        "1. Run:\n\n     ```\n     Depends on: #5\n     ```",
+        "Add a `Depends on: #5` line",
+        "Add a ``Depends on: #5 ` `` line",
+    ],
+)
+def test_parse_depends_on_ignores_code_but_reads_lines_around_it(sample):
+    assert parse_dependency_numbers(sample) == []
+    body = f"Depends on: #1, #2 and #3\n\n{sample}\n\nDepends on: #4"
+    assert parse_dependency_numbers(body) == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "```python\nx = 1\n\nDepends on: #5",
+        "````\nx = 1\n```\n\nDepends on: #5",
+        "```\nx = 1\n~~~\n\nDepends on: #5",
+        "A stray ` here\nDepends on: #5\nand ` there",
+        "```x``` is inline\nDepends on: #5\n```\ny\n```",
+        r"\`Depends on: #5\`",
+    ],
+)
+def test_parse_depends_on_reads_line_after_unclosed_code(body):
+    assert parse_dependency_numbers(body) == [5]
+
+
+def test_parse_depends_on_does_not_match_across_code():
+    assert parse_dependency_numbers("Depends on:\n```\nx\n```\n#5 is related") == []
+    assert parse_dependency_numbers("Depends on: `x`\n#5 is related") == []
+
+
+def test_mask_code_keeps_offsets_and_text_outside_code():
+    body = "é `a`\r\n```\r\nüb\r\n```\r\nend"
+    assert mask_code(body) == "é ```\r\n```\r\n``\r\n```\r\nend"
+    assert mask_code(body, inline=False) == "é `a`\r\n```\r\n``\r\n```\r\nend"
+
+
+def test_mask_code_leaves_everything_after_unclosed_fence():
+    body = "```\na\n```\n~~~\nb `c`\n```\nd\n```"
+    assert mask_code(body) == "```\n`\n```\n~~~\nb `c`\n```\nd\n```"
 
 
 # --- refresh_review_queue ---

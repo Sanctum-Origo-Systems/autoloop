@@ -37,7 +37,7 @@ from autoloop.mutation import (
     run_mutants,
 )
 from autoloop.prune import delete_branch, format_report, prune, remove_worktree
-from autoloop.review_queue import parse_dependency_numbers, refresh_review_queue
+from autoloop.review_queue import mask_code, parse_dependency_numbers, refresh_review_queue
 from autoloop.shell import run_shell
 
 cfg = None
@@ -147,8 +147,13 @@ _SPEC_REF_RE = re.compile(r"^\s*(?:[-*]\s+)?\**Spec:\**\s*`?([^`\s]+#[^`\n]+?)`?
 
 
 def parse_spec_references(body: str) -> list[str]:
-    """Return unique `path#section` references from `Spec:` lines in an issue body, in order."""
-    return list(dict.fromkeys(m.group(1).strip() for m in _SPEC_REF_RE.finditer(body)))
+    """Return unique `path#section` references from `Spec:` lines in an issue body, in order.
+
+    Lines in fenced code blocks are ignored. Inline code is kept, because a reference may
+    be written in backticks.
+    """
+    text = mask_code(body, inline=False)
+    return list(dict.fromkeys(m.group(1).strip() for m in _SPEC_REF_RE.finditer(text)))
 
 
 def build_context_block(body: str, repo_dir: Path) -> str:

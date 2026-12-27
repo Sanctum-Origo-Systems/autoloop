@@ -506,6 +506,22 @@ def test_extract_files_none():
     assert extract_files_from_spec("No files mentioned") == []
 
 
+@pytest.mark.parametrize("fence", ["```", "~~~", "````"])
+def test_extract_files_ignores_fenced_sample(fence):
+    """A **Files:** line shown as an example is not a declared file (#645)."""
+    body = (
+        f"{fence}markdown\n**Files:** `config/app.toml`\n{fence}\n\n"
+        "**Files:** `src/fox/jump.py` and `src/fox/über.py`\n"
+    )
+    assert extract_files_from_spec(body) == ["src/fox/jump.py", "src/fox/über.py"]
+
+
+def test_extract_files_does_not_read_past_a_fence():
+    """Text after a fenced block isn't taken as the value of a bare **Files:** line."""
+    body = "**Files:**\n```\nsrc/a.py\n```\n\nLeave `config/app.toml` alone."
+    assert extract_files_from_spec(body) == []
+
+
 # --- Pure function tests: extract_problem_from_spec ---
 
 

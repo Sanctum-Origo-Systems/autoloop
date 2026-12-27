@@ -20,7 +20,7 @@ from autoloop.claude_runner import ClaudeResult, extract_json_object, run_claude
 from autoloop.config import REVIEW_QUEUE_LABEL
 from autoloop.create_issue import build_issue_body
 from autoloop.implement_issue import detect_issue_type, parse_spec_references, read_conventions
-from autoloop.review_queue import _DEPENDS_ON_RE, parse_dependency_numbers
+from autoloop.review_queue import _DEPENDS_ON_RE, mask_code, parse_dependency_numbers
 
 PRIORITY_LABELS = ("p0", "p1", "p2", "p3")
 
@@ -213,10 +213,12 @@ def _extract_dependency_notes(body: str) -> str:
 def _extract_parent_dependency_numbers(body: str) -> list[int]:
     """Collect dependency numbers from bare ``Depends on:`` lines and a '## Dependencies' section.
 
-    Numbers are returned in order of appearance with duplicates removed.
+    Fenced code blocks are ignored. Numbers are returned in order of appearance with
+    duplicates removed.
     """
     numbers = parse_dependency_numbers(body)
-    for n in re.findall(r"#(\d+)", _extract_dependency_notes(body)):
+    notes = _extract_dependency_notes(mask_code(body, inline=False))
+    for n in re.findall(r"#(\d+)", notes):
         if int(n) not in numbers:
             numbers.append(int(n))
     return numbers
@@ -258,7 +260,10 @@ def last_sub_issues(decomposition: list[dict], step_to_issue: dict[int, int]) ->
 
 
 def replace_dependency(body: str, old: int, new: list[int]) -> str:
-    """Replace ``#old`` in every ``Depends on:`` list in *body* with the ``new`` numbers."""
+    """Replace ``#old`` in every ``Depends on:`` list in *body* with the ``new`` numbers.
+
+    Lists in fenced or inline code are left unchanged.
+    """
 
     def _rewrite(match: re.Match) -> str:
         nums = [int(n) for n in re.findall(r"#(\d+)", match.group(1))]
@@ -272,7 +277,13 @@ def replace_dependency(body: str, old: int, new: list[int]) -> str:
         prefix = match.group(0)[: match.start(1) - match.start(0)]
         return prefix + ", ".join(f"#{n}" for n in refs)
 
-    return _DEPENDS_ON_RE.sub(_rewrite, body)
+    # Offsets in the masked text match *body*, so everything between matches is copied as is.
+    parts: list[str] = []
+    pos = 0
+    for match in _DEPENDS_ON_RE.finditer(mask_code(body)):
+        parts += [body[pos : match.start()], _rewrite(match)]
+        pos = match.end()
+    return "".join(parts) + body[pos:]
 
 
 def build_dependency_rewrite_comment(parent: int, new: list[int]) -> str:
