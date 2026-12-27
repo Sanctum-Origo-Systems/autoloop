@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -845,6 +846,17 @@ class TestWriteWorkflow:
         assert "${{ github.event.pull_request.number }}" in content
 
 
+REPO_WORKFLOW = (
+    Path(__file__).resolve().parent.parent / ".github" / "workflows" / "autoloop-cleanup.yml"
+)
+
+# Fork pull requests get a read-only token, so the review-queue job can't edit the issue (#654).
+SKIP_FORKS_CONDITION = (
+    "github.event_name != 'pull_request'"
+    " || github.event.pull_request.head.repo.full_name == github.repository"
+)
+
+
 def _load_workflow(tmp_path):
     import yaml
 
@@ -892,9 +904,23 @@ class TestReviewQueueJob:
         assert jobs["cleanup"]["if"] == "github.event.pull_request.merged == true"
         assert jobs["auto-close-parent"]["if"] == "github.event.pull_request.merged == true"
 
-    def test_review_queue_job_has_no_merged_condition(self, tmp_path):
-        job = _load_workflow(tmp_path)["jobs"]["review-queue"]
-        assert "if" not in job
+    def test_review_queue_job_skips_fork_pull_requests(self, tmp_path):
+        condition = _load_workflow(tmp_path)["jobs"]["review-queue"]["if"]
+        assert condition == SKIP_FORKS_CONDITION
+        assert "merged" not in condition
+        assert "pull_request_target" not in WORKFLOW_TEMPLATE
+
+    def test_repo_workflow_skips_fork_pull_requests(self):
+        import yaml
+
+        content = REPO_WORKFLOW.read_text()
+        jobs = yaml.safe_load(content)["jobs"]
+        condition = jobs["review-queue"]["if"]
+        assert condition == SKIP_FORKS_CONDITION
+        assert "merged" not in condition
+        assert jobs["cleanup"]["if"] == "github.event.pull_request.merged == true"
+        assert jobs["auto-close-parent"]["if"] == "github.event.pull_request.merged == true"
+        assert "pull_request_target" not in content
 
     def test_concurrency_does_not_cancel_in_progress(self, tmp_path):
         job = _load_workflow(tmp_path)["jobs"]["review-queue"]

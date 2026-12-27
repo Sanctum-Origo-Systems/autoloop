@@ -160,6 +160,8 @@ jobs:
         run: autoloop auto-close-parent "${{ github.event.pull_request.number }}"
 
   review-queue:
+    # Skip pull requests from forks: their token is read-only, so the refresh would fail.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     concurrency:
       group: review-queue
