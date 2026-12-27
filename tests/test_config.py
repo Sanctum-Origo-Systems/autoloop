@@ -393,6 +393,7 @@ MUTATION_FIELDS = (
     "mutation_max_mutants",
     "mutation_timeout",
     "mutation_threshold",
+    "mutation_memory_limit",
 )
 
 
@@ -407,6 +408,7 @@ def test_mutation_defaults_without_mutation_table(tmp_path, monkeypatch):
     assert config.mutation_threshold == 0
     assert config.mutation_max_mutants == 20
     assert config.mutation_timeout == 120
+    assert config.mutation_memory_limit == 4096
 
 
 def test_mutation_all_keys_from_toml(tmp_path, monkeypatch):
@@ -441,6 +443,7 @@ def test_mutation_partial_table_keeps_other_defaults(tmp_path, monkeypatch):
     assert config.mutation_max_mutants == defaults.mutation_max_mutants
     assert config.mutation_timeout == defaults.mutation_timeout
     assert config.mutation_threshold == defaults.mutation_threshold
+    assert config.mutation_memory_limit == defaults.mutation_memory_limit
 
 
 def test_mutation_dataclass_defaults_match_loader(tmp_path, monkeypatch):
@@ -461,6 +464,28 @@ def test_mutation_invalid_mode_raises(tmp_path, monkeypatch):
     toml_path.write_text('[mutation]\nmode = "all-lines"\n')
     with pytest.raises(ValueError, match="must be empty or 'changed-lines'"):
         load_config(toml_path)
+
+
+@pytest.mark.parametrize("limit", [0, 1, 512, 8192])
+def test_mutation_memory_limit_loads_unchanged(tmp_path, limit):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(f"[mutation]\nmemory_limit = {limit}\n")
+    assert load_config(toml_path).mutation_memory_limit == limit
+
+
+def test_mutation_negative_memory_limit_raises(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text("[mutation]\nmemory_limit = -1\n")
+    with pytest.raises(ValueError, match=r"mutation\.memory_limit"):
+        load_config(toml_path)
+
+
+def test_readme_describes_mutation_memory_limit():
+    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+    rows = [line for line in readme.splitlines() if line.startswith("| `mutation.memory_limit` |")]
+    assert len(rows) == 1
+    for text in ("| `4096` |", "MB", "`0` turns the limit off", "between polls", "own session"):
+        assert text in rows[0], text
 
 
 def test_readme_documents_mutation_keys():

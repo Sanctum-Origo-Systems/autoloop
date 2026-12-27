@@ -615,6 +615,7 @@ Example workflow from your phone:
 | `mutation.test_cmd` | `""` | Test command run against each mutant. Empty falls back to `verify_cmd` |
 | `mutation.max_mutants` | `20` | Maximum number of mutants generated per run |
 | `mutation.timeout` | `120` | Timeout (seconds) for each mutant's test run |
+| `mutation.memory_limit` | `4096` | Memory limit (MB) for each mutant's test run, applied to the combined memory of its process group. A mutant over the limit is stopped, counts as killed, and is named in the output. `0` turns the limit off; negative values are refused. Memory is polled about every 0.1 seconds, so it can overshoot the limit between polls. A process that starts its own session is not counted |
 | `mutation.threshold` | `0` | Minimum mutation score (percent of mutants killed) required to pass. `0` is report-only: the score is reported but never fails the run |
 | `triage_labels` | `["ready", "rejected", ...]` | Labels that indicate an issue has been triaged |
 

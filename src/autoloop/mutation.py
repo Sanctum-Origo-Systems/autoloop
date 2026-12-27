@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autoloop.config import AutoLoopConfig, default_branch_ref
-from autoloop.shell import run_shell
+from autoloop.shell import MemoryLimitExceeded, run_shell
 
 MODULE_PLACEHOLDER = "<module>"
 
@@ -304,8 +304,11 @@ def _mutant_target(repo_dir: Path, path: str) -> Path | None:
     return target
 
 
-def _test_run_failed(command: str, repo_dir: Path, timeout: int) -> bool:
-    """Run `command` with a fresh bytecode cache. Return True on non-zero exit or timeout."""
+def _test_run_failed(command: str, repo_dir: Path, timeout: int, memory_limit: int = 0) -> bool:
+    """Run `command` with a fresh bytecode cache. Return True on non-zero exit or timeout.
+
+    Raises MemoryLimitExceeded if the run used more than `memory_limit` MB (0 = no limit).
+    """
     with tempfile.TemporaryDirectory(prefix="autoloop-pycache-") as pycache:
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": pycache}
         try:
@@ -316,16 +319,20 @@ def _test_run_failed(command: str, repo_dir: Path, timeout: int) -> bool:
                 cwd=repo_dir,
                 env=env,
                 timeout=timeout,
+                memory_limit=memory_limit,
             )
         except subprocess.TimeoutExpired:
             return True
     return result.returncode != 0
 
 
-def _run_mutant(mutant: Mutant, repo_dir: Path, command: str, timeout: int) -> bool | None:
+def _run_mutant(
+    mutant: Mutant, repo_dir: Path, command: str, timeout: int, memory_limit: int
+) -> bool | None:
     """Apply one mutant, run the tests, and restore the file.
 
     Returns True if killed, False if survived, None if the mutant could not be applied.
+    Raises MemoryLimitExceeded, after restoring the file, if the run went over `memory_limit`.
     """
     target = _mutant_target(repo_dir, mutant.file)
     if target is None:
@@ -339,7 +346,7 @@ def _run_mutant(mutant: Mutant, repo_dir: Path, command: str, timeout: int) -> b
             target.write_text(mutant.source, encoding="utf-8")
         except OSError:
             return None
-        return _test_run_failed(command, repo_dir, timeout)
+        return _test_run_failed(command, repo_dir, timeout, memory_limit)
     finally:
         target.write_bytes(original)
 
@@ -347,18 +354,27 @@ def _run_mutant(mutant: Mutant, repo_dir: Path, command: str, timeout: int) -> b
 def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -> MutationResult:
     """Run `mutation.test_cmd` (or `verify_cmd`) against each mutant and score the results.
 
-    A non-zero exit or a run longer than `mutation.timeout` seconds kills the mutant.
+    A non-zero exit, a run longer than `mutation.timeout` seconds or one using more than
+    `mutation.memory_limit` MB kills the mutant. Mutants stopped for memory are printed.
     Only the first `mutation.max_mutants` mutants run; the rest are reported as skipped.
     `passed` is False only when `mutation.threshold` > 0 and the kill rate, as a percent,
     is below it.
     """
     command = config.mutation_test_cmd or config.verify_cmd
+    memory_limit = config.mutation_memory_limit
     budget = max(config.mutation_max_mutants, 0)
     killed = 0
     survivors: list[Survivor] = []
     errored: list[Mutant] = []
     for mutant in mutants[:budget]:
-        outcome = _run_mutant(mutant, repo_dir, command, config.mutation_timeout)
+        try:
+            outcome = _run_mutant(mutant, repo_dir, command, config.mutation_timeout, memory_limit)
+        except MemoryLimitExceeded:
+            outcome = True
+            print(
+                f"Mutant stopped for memory (over {memory_limit} MB): "
+                f"{mutant.file}:{mutant.line} in {mutant.function}: {mutant.description}"
+            )
         if outcome is None:
             errored.append(mutant)
         elif outcome:
