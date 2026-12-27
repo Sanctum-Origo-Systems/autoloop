@@ -5565,11 +5565,12 @@ def test_blocked_is_still_added_after_creation(monkeypatch):
 
 def test_sub_issue_resolves_same_context_block_as_parent(monkeypatch, tmp_path):
     from autoloop import implement_issue
+    from autoloop.config import AutoLoopConfig
 
     (tmp_path / "SPEC.md").write_text(
         "# Fox\n\n## Jumping\nThe fox jumps.\n\n## Landing\nThe fox lands.\n"
     )
-    monkeypatch.setattr(implement_issue.cfg, "context_paths", ["SPEC.md"])
+    monkeypatch.setattr(implement_issue, "cfg", AutoLoopConfig(context_paths=["SPEC.md"]))
     body = _created_body(_split_issue(monkeypatch, _SPEC_PARENT_BODY, None)[0])
 
     block = implement_issue.build_context_block(body, tmp_path)
