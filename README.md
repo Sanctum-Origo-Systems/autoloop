@@ -758,18 +758,18 @@ auto_merge_promotion_level = "repo"
 
 With `test_integrity_guard = true`, `implement` checks that a pull request doesn't make the tests weaker to get them to pass. It looks at every changed file that matches `test_pattern`, and always at `conftest.py`. Functions in changed Python test files are compared between the merge base and the branch using `ast`; nothing is run.
 
-**Violations** weaken a test, or may do so. The issue and the PR get `needs-human`, and auto-merge is skipped (`skipped-integrity` in the run log). **Changes** keep every check and block nothing. A PR comment lists both, with the test and the reason.
+**Violations** weaken a test, or may do so. The issue and the PR get `needs-human`, and auto-merge is skipped (`skipped-integrity` in the run log). **Changes** keep every check and block nothing. A PR comment lists up to 40 of each, with the test and the reason; the console log has all of them.
 
 | Edit | Result |
 |---|---|
 | Test deleted, or no longer collected because of its name, class or file | violation |
 | Assertion, `raises` block or `assert_…()` call removed, changed, or moved under a condition, loop, `try` or early `return` | violation |
 | Expected value replaced by a name or any other expression (`== 0` becomes `== want.code`), because the guard can't tell whether it holds the right value | violation |
-| `parametrize` case removed or changed | violation |
+| `parametrize` case or fixture `params` value removed or changed | violation |
 | Test skipped, marked `xfail`, or given a decorator the guard doesn't know | violation |
-| The checked function patched, or a name used in a check set differently | violation |
+| The checked function patched, a name used in a check set differently, or `a.b = …` outside a test | violation |
 | Test renamed, with every check kept | change |
-| Parameters, decorators or setup changed, with every check kept | change |
+| Parameters, decorators or setup changed, with every check kept. This includes removing a whole `parametrize` mark whose values no check uses | change |
 | Expected dict that gained keys, with every old value kept | change |
 
 - **Same name:** every old assertion must still be there, in the same order and under the same conditions.

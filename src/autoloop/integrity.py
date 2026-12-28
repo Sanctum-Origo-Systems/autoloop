@@ -342,6 +342,18 @@ def _targets(target: ast.AST, value: ast.AST | None, kind: str = "value"):
         yield from _targets(target.value, value, f"{kind} rest")
 
 
+def _sets_part_of_an_object(stmt: ast.stmt) -> bool:
+    """Return True for ``a.b = ...``, ``a[b] = ...`` and ``del a.b``."""
+    if not isinstance(stmt, (ast.Assign, ast.AugAssign, ast.AnnAssign, ast.Delete)):
+        return False
+    targets = getattr(stmt, "targets", None) or [stmt.target]
+    return any(
+        isinstance(node, (ast.Attribute, ast.Subscript)) and not isinstance(node.ctx, ast.Load)
+        for target in targets
+        for node in ast.walk(target)
+    )
+
+
 def _bindings_of(stmt: ast.AST) -> Iterator[tuple[str, str, ast.AST | None]]:
     """Yield ``(name, kind, value)`` for each name that *stmt* itself sets or deletes."""
     if isinstance(stmt, ast.Assign):
@@ -590,12 +602,21 @@ def _only_expected(tree: ast.AST, name: str) -> bool:
 
 # --- parametrize ---
 
+_FIXTURE_PARAM = "request.param"
+
 
 def _parametrize(decorator: ast.AST) -> tuple[list[str], ast.AST, str] | None:
-    """Return the argument names, the values and any other options of a parametrize mark."""
-    if not isinstance(decorator, ast.Call) or not _dotted(decorator).endswith("parametrize"):
+    """Return the argument names, the values and any other options of a parametrize mark.
+
+    A fixture with ``params`` counts too: its tests run once for each of them.
+    """
+    if not isinstance(decorator, ast.Call):
         return None
     options = {k.arg: k.value for k in decorator.keywords}
+    if _dotted(decorator).endswith("fixture") and "params" in options:
+        return [_FIXTURE_PARAM], options["params"], ""
+    if not _dotted(decorator).endswith("parametrize"):
+        return None
     args = list(decorator.args)
     names = args[0] if args else options.get("argnames")
     values = args[1] if len(args) > 1 else options.get("argvalues")
@@ -756,6 +777,8 @@ class _Comparison:
                     self.change("", "mark for several tests changed", _code(stmt))
             elif isinstance(stmt, ast.Raise):
                 self.violation("", "can stop the file from loading", _code(stmt))
+            elif _sets_part_of_an_object(stmt):
+                self.violation("", "changes an object outside a test, effect unknown", _code(stmt))
             elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
                 self.violation("", "new call outside a test, effect unknown", _code(stmt))
         self._compare_definitions()
@@ -1070,7 +1093,10 @@ class _Comparison:
         for names, values, options in marks(before):
             match = next((p for p in new if set(p[0]) & set(names)), None)
             if match is None:
-                continue  # the whole mark went; the checks that used its names are compared
+                # If the whole mark went, the checks that used its names are compared instead.
+                if names == [_FIXTURE_PARAM]:
+                    self.violation(name, "fixture no longer runs for each of its params")
+                continue
             kept = [n for n in names if n in match[0]]
             cases, now = _cases(values, self.old), _cases(match[1], self.new)
             if cases is None or now is None:

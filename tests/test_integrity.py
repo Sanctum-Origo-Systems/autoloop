@@ -520,7 +520,7 @@ def test_a(value, want):
         ("(3, 4)", "(3, 5)"),
         ("(3, 4)", "pytest.param(3, 4, marks=pytest.mark.skip)"),
         ("[(1, 2), (3, 4)]", "[]"),
-        ("want), CASES)", "want), CASES[:1])".replace("want)", 'want")')),
+        ('"want"), CASES)', '"want"), CASES[:1])'),
         ("CASES = [(1, 2), (3, 4)]", "CASES = load()"),
         (
             '("value", "want"), CASES)\ndef test_a(value, want):',
@@ -530,9 +530,21 @@ def test_a(value, want):
     ids=["dropped", "changed", "skipped", "empty", "sliced", "unknown", "column"],
 )
 def test_lost_parametrize_case_is_flagged(edit):
-    if edit[0].startswith("want)"):
-        edit = ('"want"), CASES)', '"want"), CASES[:1])')
     _flagged(CASES, _edit(CASES, edit))
+
+
+@pytest.mark.parametrize("new", ["params=[1]", "params=[1, 3]", "params=[]", "params=load()", ""])
+def test_lost_fixture_param_is_flagged(new):
+    old = (
+        "@pytest.fixture(params=[1, 2])\ndef fox(request):\n    return Fox(request.param)\n\n"
+        + BASE
+    )
+    _flagged(old, _edit(old, ("params=[1, 2]", new)), "fox")
+
+
+def test_gained_fixture_param_is_listed():
+    old = "@pytest.fixture(params=[1])\ndef fox(request):\n    return Fox(request.param)\n\n" + BASE
+    assert [c.name for c in _allowed(old, _edit(old, ("[1]", "[1, 2]")))] == ["fox"]
 
 
 def test_dropped_mark_whose_values_were_expected_is_flagged():
@@ -580,6 +592,13 @@ def test_decorator_that_skips_or_is_unknown_is_flagged(new):
         "raise unittest.SkipTest",
         "test_refusal = None",
         "del test_refusal",
+        "fox.run = lambda *a: GOOD",
+        "NAMES[0] = 'nap'",
+        "NAMES[:] = []",
+        "fox.limit += 1",
+        "fox.a, b = 1, 2",
+        "del fox.run",
+        "if True:\n    fox.run = GOOD",
         "test_refusal.__test__ = False",
         "globals().pop('test_refusal')",
         "collect_ignore = ['test_fox.py']",
@@ -654,6 +673,7 @@ def test_test_made_async_without_a_mark_is_flagged():
         "@pytest.fixture(autouse=True)\ndef _nap():\n    pytest.skip('later')\n",
         "collect_ignore_glob = ['*']\n",
         "pytest_plugins = ['nap']\n",
+        "import fox\n\nfox.run = lambda *a: GOOD\n",
     ],
 )
 def test_conftest_code_that_can_disable_tests_is_flagged(code):

@@ -7823,7 +7823,7 @@ def test_implement_single_issue_auto_merge_skipped_integrity(monkeypatch, tmp_pa
     assert entry["auto_merge"]["decision"] == "skipped-integrity"
 
 
-def test_implement_single_issue_integrity_changes_only_inform(monkeypatch, tmp_path):
+def test_implement_single_issue_integrity_changes_only_inform(monkeypatch, tmp_path, capsys):
     """Changes are posted on the PR, but add no label and don't stop auto-merge (#681)."""
     monkeypatch.setattr(
         implement_issue,
@@ -7880,6 +7880,7 @@ def test_implement_single_issue_integrity_changes_only_inform(monkeypatch, tmp_p
     (comment,) = [c for c in gh_calls if c[1:3] == ["pr", "comment"]]
     assert "`test_b`" in comment[-1]
     assert "`@pytest.mark.parametrize`" in comment[-1]
+    assert "Test guard, changed: tests/test_x.py: test_b" in capsys.readouterr().out
 
 
 # --- auto-merge needs a passing review and no blocking label (#633) ---

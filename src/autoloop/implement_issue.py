@@ -2591,6 +2591,8 @@ def implement_single_issue(
                     build_integrity_comment(integrity),
                 ],
             )
+        for change in integrity.changes:
+            print(f"  Test guard, changed: {change}")
         if integrity.violations:
             logging.warning(
                 "Test-integrity guard found %d violation(s) in #%s:\n%s",
