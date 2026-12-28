@@ -1,0 +1,37 @@
+# Commands
+
+Every command explains itself with `--help`, for example `autoloop implement --help`.
+
+| Command | Description |
+|---------|-------------|
+| `autoloop setup` | Add autoloop to this repo: detect the test command and the rest, ask, and open a pull request |
+| `autoloop init` | Write autoloop's files into this folder, without opening a pull request |
+| `autoloop doctor` | Check your tools, logins and settings (`--live` adds a paid permission probe) |
+| `autoloop plan` | Create issues from a spec file |
+| `autoloop triage` | Read new issues, label them and split the ones that are too big |
+| `autoloop implement` | Build the top ready issue and open a PR, unless an open PR already closes it (`--issue N --ignore-open-prs` skips that check) |
+| `autoloop fix-pr` | Fix a PR (rebase, resolve conflicts, fix checks). `--findings-file PATH` also has Claude address review findings, even when checks pass |
+| `autoloop review-pr` | Review a PR (mutation gate + semantic review, no merge) |
+| `autoloop status` | Show last run, ready issues, timers |
+| `autoloop auto-close-parent` | Close a parent issue when all its sub-issues are done. The cleanup workflow runs it |
+| `autoloop review-queue` | Rebuild the Review Queue issue from live PR state. Needs only `gh` access, no Claude session. The cleanup workflow runs it when a PR or its CI changes |
+| `autoloop prune` | Remove worktrees and local `autoloop/*` branches whose PRs are merged or closed; keeps dirty worktrees, open PRs, and unmerged commits (listed for human review). `autoloop implement` runs prune at the start of each run, and autoloop removes a worktree right after it auto-merges that PR. `--dry-run` reports what would be removed without removing anything |
+| `autoloop upgrade` | Preview the changes this repo's files need for the installed autoloop version, then ask whether to open a pull request with them from `chore/autoloop-upgrade`. `--yes` doesn't ask; `--dry-run` only previews. See [Upgrading](upgrading.md) |
+| `autoloop eval` | Performance tracking: snapshots, trends, per-module breakdown (zero LLM cost) |
+| `autoloop jev-report` | Print the JEV report from the Jev shadow log: agreement, action zones, calibration, baseline (`--output PATH` writes it to a file; `--publish [--pr]` writes `JEV.md` and commits it or opens a PR) |
+| `autoloop version` | Print installed version |
+| `autoloop preflight` | Run your test and lint commands on the current branch, and list ready issues that are too long to be read in full |
+
+## Track your results
+
+```bash
+autoloop eval                     # numbers from this repo's history
+autoloop eval --compare           # compared with the last saved snapshot
+autoloop eval --trend             # over all saved snapshots
+autoloop eval --output json       # as JSON
+autoloop eval --publish --pr      # write EVAL.md and open a PR with it
+```
+
+Daily eval snapshots are stored in `~/.autoloop/<id>/eval_snapshots/`. Only published snapshots are committed to `autoloop/eval_snapshots/` together with `EVAL.md` (via PRs with `--publish --pr`). `eval --publish` compares against the last published snapshot and publishes only on a material change, so a no-change run leaves the working tree clean. Add `--force` to publish anyway, e.g. to roll out a fix to how metrics are calculated or formatted. If `chore/eval-<date>` already has an open PR, `--pr` adds the new commit to that PR. A stale local branch (merged, or with a merged or closed PR) is replaced. Any other existing branch gets a suffix (`-2`, `-3`, …). If publishing fails, `EVAL.md` and the snapshot are restored on `main`.
+
+autoloop's own report, [EVAL.md](../EVAL.md), is updated daily. It shows the first-attempt success rate, the cost over time and each module's numbers. Its Definitions section says how each one is counted. It also gives the number of open PRs still to be counted, and says so when the data is more than 48 hours old.

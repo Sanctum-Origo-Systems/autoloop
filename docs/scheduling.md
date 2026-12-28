@@ -1,0 +1,76 @@
+# Running on a schedule
+
+Once you trust the pipeline, automate it with timers on a Linux VPS. autoloop then triages and builds while you sleep, and you review the PRs in the morning. It still never merges.
+
+Before you start, run `autoloop setup` and `autoloop doctor` in the repo on that server, and sign in to `claude` and `gh` there.
+
+## With systemd timers (Linux VPS)
+
+Create a service and timer for both triage and implement. Adjust `OnCalendar` to set the frequency:
+
+```ini
+# ~/.config/systemd/user/myapp-triage.service
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/my-project
+ExecStart=/home/user/.local/bin/autoloop triage
+
+# ~/.config/systemd/user/myapp-triage.timer
+[Timer]
+OnCalendar=*-*-* 00:00:00 UTC    # once daily at midnight
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```ini
+# ~/.config/systemd/user/myapp-implement.service
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/my-project
+ExecStart=/home/user/.local/bin/autoloop implement --max-issues 5
+# Must outlast the whole run: up to impl_timeout per attempt, plus tests and review, for each issue
+TimeoutStartSec=14400
+
+# ~/.config/systemd/user/myapp-implement.timer
+[Timer]
+OnCalendar=*-*-* 02:00:00 UTC    # once daily at 2am
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Common frequencies:
+- Daily: `OnCalendar=*-*-* 00:00:00 UTC`
+- Every 6 hours: `OnCalendar=*-*-* 00/6:00:00 UTC`
+- Every 2 hours: `OnCalendar=*-*-* 00/2:00:00 UTC`
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now myapp-triage.timer
+systemctl --user enable --now myapp-implement.timer
+
+# Enable lingering so timers run when you're not logged in
+loginctl enable-linger $USER
+
+# Verify timers are active
+systemctl --user list-timers | grep myapp
+```
+
+The `timer_prefix` in `autoloop.toml` controls which timers `autoloop status` looks for. Name your timers with your app's prefix. It doesn't have to be "autoloop":
+
+```toml
+# If your timers are named myapp-triage.timer / myapp-implement.timer:
+timer_prefix = "myapp"
+
+# Default matches autoloop-triage.timer / autoloop-implement.timer:
+# timer_prefix = "autoloop"
+```
+
+This supports multiple repos on the same VPS. Each repo has its own `autoloop.toml` with a distinct prefix.
+
+## From your phone
+
+You can also start runs by hand from anywhere: see [Using autoloop from Claude](mcp.md).

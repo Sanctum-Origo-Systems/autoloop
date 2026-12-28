@@ -524,30 +524,33 @@ def test_mutation_one_worker_loads_without_a_memory_limit(tmp_path):
     assert config.mutation_memory_limit == 0
 
 
-def test_readme_describes_mutation_workers():
-    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
-    rows = [line for line in readme.splitlines() if line.startswith("| `mutation.workers` |")]
+def test_docs_describes_mutation_workers():
+    settings = (Path(__file__).parent.parent / "docs" / "settings.md").read_text(encoding="utf-8")
+    rows = [line for line in settings.splitlines() if line.startswith("| `mutation.workers` |")]
     assert len(rows) == 1
     for text in ("| `1` |", "integer of 1 or more", "`mutation.memory_limit`"):
         assert text in rows[0], text
     assert "no effect yet" not in rows[0]
-    section = readme.split("**Choosing `mutation.workers`.**")[1].split("\n## ")[0]
+    page = (Path(__file__).parent.parent / "docs" / "mutation-tests.md").read_text(encoding="utf-8")
+    section = page.split("## Choosing `mutation.workers`")[1].split("\n## ")[0]
     for text in ("75% of the available memory", "50% of the physical memory", "only now and then"):
         assert text in section, text
 
 
-def test_readme_describes_mutation_memory_limit():
-    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
-    rows = [line for line in readme.splitlines() if line.startswith("| `mutation.memory_limit` |")]
+def test_docs_describes_mutation_memory_limit():
+    settings = (Path(__file__).parent.parent / "docs" / "settings.md").read_text(encoding="utf-8")
+    rows = [
+        line for line in settings.splitlines() if line.startswith("| `mutation.memory_limit` |")
+    ]
     assert len(rows) == 1
     for text in ("| `4096` |", "MB", "`0` turns the limit off", "between polls", "own session"):
         assert text in rows[0], text
 
 
-def test_readme_documents_mutation_keys():
-    readme = (Path(__file__).parent.parent / "README.md").read_text()
+def test_docs_documents_mutation_keys():
+    settings = (Path(__file__).parent.parent / "docs" / "settings.md").read_text()
     for key in ("mode", "test_cmd", "max_mutants", "timeout", "threshold"):
-        assert f"`mutation.{key}`" in readme, key
+        assert f"`mutation.{key}`" in settings, key
 
 
 # --- context_paths / context_truncation config fields ---
@@ -598,15 +601,15 @@ def test_tree_paths_default_not_shared():
     assert AutoLoopConfig().tree_paths == []
 
 
-def test_readme_documents_tree_paths():
-    readme = (Path(__file__).parent.parent / "README.md").read_text()
-    assert "| `tree_paths` | `[]`" in readme
+def test_docs_documents_tree_paths():
+    settings = (Path(__file__).parent.parent / "docs" / "settings.md").read_text()
+    assert "| `tree_paths` | `[]`" in settings
 
 
-def test_readme_documents_context_keys():
-    readme = (Path(__file__).parent.parent / "README.md").read_text()
-    assert "| `context_paths` | `[]`" in readme
-    assert "| `context_truncation` | `4000`" in readme
+def test_docs_documents_context_keys():
+    settings = (Path(__file__).parent.parent / "docs" / "settings.md").read_text()
+    assert "| `context_paths` | `[]`" in settings
+    assert "| `context_truncation` | `4000`" in settings
 
 
 def test_protected_paths_default():
@@ -808,9 +811,9 @@ def test_upgrade_must_be_a_table(tmp_path):
         load_config(toml_path)
 
 
-def test_readme_documents_upgrade_skip():
-    readme = (Path(__file__).parent.parent / "README.md").read_text()
-    assert "| `upgrade.skip` | `[]` (list of strings) |" in readme
+def test_docs_documents_upgrade_skip():
+    settings = (Path(__file__).parent.parent / "docs" / "settings.md").read_text()
+    assert "| `upgrade.skip` | `[]` (list of strings) |" in settings
 
 
 # --- auto-merge gate config fields ---
@@ -1559,6 +1562,6 @@ def test_default_branch_cache_not_shared_between_configs(tmp_path):
         assert default_branch_name(AutoLoopConfig(project_dir=str(tmp_path))) == "dev"
 
 
-def test_readme_documents_default_branch():
-    readme = (Path(__file__).parent.parent / "README.md").read_text()
-    assert '| `default_branch` | `""` (auto-detect) |' in readme
+def test_docs_documents_default_branch():
+    settings = (Path(__file__).parent.parent / "docs" / "settings.md").read_text()
+    assert '| `default_branch` | `""` (auto-detect) |' in settings

@@ -1438,9 +1438,9 @@ def test_second_run_after_the_merge_finds_nothing(repo, commands, monkeypatch, c
     commands.assert_nothing_published()
 
 
-def test_readme_lists_every_step():
-    readme = (Path(__file__).parent.parent / "README.md").read_text()
-    documented = [name for name in upgrade.STEPS if f"| `{name}` | " in readme]
+def test_docs_list_every_step():
+    page = (Path(__file__).parent.parent / "docs" / "upgrading.md").read_text()
+    documented = [name for name in upgrade.STEPS if f"| `{name}` | " in page]
     assert documented == list(upgrade.STEPS)
 
 

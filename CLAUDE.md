@@ -20,6 +20,7 @@ Config-driven AI pipeline for triaging and implementing GitHub issues.
   - `mcp_server.py` — MCP server for remote control
 - `tests/` — pytest test suite
 - `templates/` — CI workflow template
+- `README.md` — one page for someone new to autoloop; `docs/` — one page per task, with all the details
 
 ## Commands
 
@@ -35,12 +36,13 @@ uv run ruff format .       # auto-format
 - Python 3.13+, stdlib only (no external dependencies for core)
 - `ruff` for linting and formatting, line length 100
 - Every new function gets a test. Every fix gets a regression test.
-- Config fields are added to `AutoLoopConfig` dataclass, TOML loader, and config reference in README
+- Config fields are added to `AutoLoopConfig` dataclass, TOML loader, and the settings reference in `docs/settings.md`
 - Module-level `REPO_DIR = Path.cwd()` — never use script-relative paths
 - Functions that call `gh` or `git` take `cfg` as a parameter or use the module-level `cfg`
 - MCP tools use `_spawn()` to fully detach subprocesses
 - `subprocess.run` calls to system tools (`systemctl`, `pgrep`) must catch `FileNotFoundError`
 - No real person or company names in test data
+- Keep `README.md` short: it is only what a new user needs to get a first PR. Put everything else in the `docs/` page it belongs to, once. `tests/test_docs.py` checks the links, the settings and the commands
 - Commit messages follow conventional commits: `feat:`, `fix:`, `chore:`, `docs:`
 - Always create a feature branch from main before implementing. Never commit directly to main.
 - CI runs on Ubuntu only, except for releases. Title a release PR `chore: release vX.Y.Z` to add the macOS run. It isn't a required check: don't tag until macOS has passed on the commit being released. To test any commit on both, run `gh workflow run ci.yml -f ref=<commit>`. The `macos-check` label starts nothing by itself: it reminds maintainers to run that command on the merge commit of a PR that could behave differently on a Mac (see `CONTRIBUTING.md`).
