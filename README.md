@@ -17,7 +17,7 @@ Config-driven AI pipeline that triages GitHub issues, implements them via Claude
 ## TLDR: First PR in 5 Minutes
 
 ```bash
-uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.26.0
+uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.27.0
 cd your-repo
 autoloop init --repo your-org/your-repo --verify-cmd "npm test"
 autoloop doctor                           # verify environment
@@ -98,7 +98,7 @@ Most users start local. Graduate to unattended when you trust it.
 
 ### As a CLI tool (recommended)
 
-Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.26.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
+Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.27.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
 
 ```bash
 uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@<tag>
@@ -190,6 +190,8 @@ skip = ["git-rm-rule"]
 The command exits 0 whether or not there is anything to do. It exits non-zero if GitHub can't be reached, `autoloop.toml` is missing or invalid, or a change fails. If GitHub refuses the push because your token can't change workflow files, run `gh auth refresh -s workflow` and try again.
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
+
+**Upgrading to v0.27.0 from an earlier release:** install it, then run `autoloop upgrade` in each repo. This is the first release with that command, and v0.27.0 needs no other change by hand. It also does the manual steps of v0.21.0 to v0.26.0 below, so you can skip releases. Read the behaviour changes of each release you skip, because the command doesn't change settings for you, such as models or limits. It raises version pins only once the installed version is released, and it can't add a missing `review-queue` job: it prints the text to paste.
 
 **Upgrading to v0.26.0 from an earlier release:** `autoloop upgrade` does these two steps for you. By hand, in each repo set up earlier:
 
