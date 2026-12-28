@@ -78,7 +78,7 @@ class AutoLoopConfig:
     impl_timeout: int = 1800
     triage_timeout: int = 90
     test_timeout: int = 120
-    pr_reviewer: str = "andywidjaja"
+    pr_reviewer: str = ""
     max_retries: int = 3
     max_story_points: int = 5
     tree_truncation: int = 3000
