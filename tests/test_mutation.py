@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -589,10 +590,11 @@ class TestStaleBytecode:
 
         assert result.killed == 2
         assert result.survivors == []
-        assert len(envs) == 2
+        # The unmutated run and each mutant get a cache of their own.
+        assert len(envs) == 3
         assert all(e["PYTHONDONTWRITEBYTECODE"] == "1" for e in envs)
         prefixes = [e["PYTHONPYCACHEPREFIX"] for e in envs]
-        assert len(set(prefixes)) == 2
+        assert len(set(prefixes)) == 3
         assert not any(Path(p).is_relative_to(repo) for p in prefixes)
         assert not any(Path(p).exists() for p in prefixes)
 
@@ -622,44 +624,192 @@ class TestMaxMutantsBudget:
         mutants = _fake_mutants(5)
         with patch("autoloop.mutation.run_shell", side_effect=_ok) as run:
             result = run_mutants(mutants, repo, AutoLoopConfig(mutation_max_mutants=2))
-        assert run.call_count == 2
+        assert run.call_count == 3  # the unmutated run and 2 mutants
         assert result.survived == 2
         assert [s.mutation for s in result.survivors] == ["mutation 0", "mutation 1"]
         assert result.skipped == mutants[2:]
         assert result.errored == []
 
 
+# What run_shell returns or raises for each kind of test run.
+PASS = subprocess.CompletedProcess("tests", 0)
+FAIL = subprocess.CompletedProcess("tests", 1)
+TIMEOUT = subprocess.TimeoutExpired("tests", 1)
+OVER_MEMORY = MemoryLimitExceeded("over")
+
+
+def _run_scripted(repo: Path, outcomes: list, **config) -> mutation.MutationResult:
+    """Run one mutant per item of `outcomes` after an unmutated run that passes."""
+    with patch("autoloop.mutation.run_shell", side_effect=[PASS, *outcomes]):
+        return run_mutants(_fake_mutants(len(outcomes)), repo, AutoLoopConfig(**config))
+
+
 class TestTimeout:
-    def test_timeout_counts_as_killed_and_next_mutant_runs(self, repo):
+    def test_endless_loop_is_timed_out_and_next_mutant_runs(self, repo):
+        """Regression (#709): a mutant whose tests time out counted as killed."""
         _write(repo, "mod.py", "VALUE = 1\n")
         _write(repo, "check.py", "import mod\n")
         _commit(repo)
         before = _snapshot(repo)
         mutants = [
-            Mutant("mod.py", MODULE_PLACEHOLDER, 1, "hang", "import time\ntime.sleep(30)\n"),
+            Mutant("mod.py", MODULE_PLACEHOLDER, 1, "hang", "while True:\n    pass\n"),
             Mutant("mod.py", MODULE_PLACEHOLDER, 1, "constant 1 -> 2", "VALUE = 2\n"),
         ]
-        cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"), mutation_timeout=1)
+        cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"), mutation_timeout=2)
         result = run_mutants(mutants, repo, cfg)
-        assert result.killed == 1
+        assert result.killed == 0
+        assert result.timed_out == mutants[:1]
         assert result.survivors == [Survivor("mod.py", MODULE_PLACEHOLDER, "constant 1 -> 2")]
+        assert result.not_scored == ""
         assert _snapshot(repo) == before
+
+    def test_kill_rate_ignores_timed_out_mutants(self, repo):
+        outcomes = [FAIL, TIMEOUT, PASS, FAIL, FAIL]
+        result = _run_scripted(repo, outcomes, mutation_threshold=75)
+        assert (result.killed, result.survived, len(result.timed_out)) == (3, 1, 1)
+        assert result.kill_rate == 0.75
+        assert result.passed is True
+
+    @pytest.mark.parametrize(
+        ("timed_out", "ran", "scored"),
+        [(1, 1, True), (1, 2, True), (2, 8, True), (2, 7, False), (2, 2, False)],
+    )
+    def test_too_many_timeouts_are_not_scored(self, repo, timed_out, ran, scored):
+        outcomes = [TIMEOUT] * timed_out + [FAIL] * (ran - timed_out)
+        result = _run_scripted(repo, outcomes, mutation_threshold=80)
+        assert len(result.timed_out) == timed_out
+        assert result.killed == ran - timed_out
+        assert result.passed is scored
+        if scored:
+            assert result.not_scored == ""
+        else:
+            assert f"{timed_out} of {ran} mutants timed out" in result.not_scored
+            assert result.kill_rate is None
+
+    def test_only_mutant_timed_out_has_no_kill_rate(self, repo):
+        assert _run_scripted(repo, [TIMEOUT]).kill_rate is None
+
+    def test_mutants_that_did_not_run_are_not_in_the_quarter(self, repo):
+        """2 of the 7 that ran timed out; an unappliable mutant must not make it 2 of 8."""
+        missing = Mutant("missing.py", "f", 1, "return value -> None", "x = 1\n")
+        outcomes = [PASS, TIMEOUT, TIMEOUT, *[FAIL] * 5]
+        with patch("autoloop.mutation.run_shell", side_effect=outcomes):
+            result = run_mutants([missing, *_fake_mutants(7)], repo, AutoLoopConfig())
+        assert result.errored == [missing]
+        assert "2 of 7 mutants timed out" in result.not_scored
+
+    def test_not_scored_passes_with_zero_threshold(self, repo):
+        result = _run_scripted(repo, [TIMEOUT, TIMEOUT], mutation_threshold=0)
+        assert result.not_scored
+        assert result.passed is True
 
     @pytest.mark.parametrize(
         "flags", [(), ("grandchild", "nosigterm")], ids=["child", "grandchild-ignores-sigterm"]
     )
     def test_timed_out_run_leaves_no_process(self, orphan_probe, tmp_path, flags):
-        assert mutation._test_run_failed(orphan_probe.command(*flags), tmp_path, 2) is True
+        with pytest.raises(subprocess.TimeoutExpired):
+            mutation._test_run_failed(orphan_probe.command(*flags), tmp_path, 2)
         assert orphan_probe.alive() == []
 
     def test_mutant_timeout_kills_test_process_and_restores_file(self, repo, orphan_probe):
         _commit(repo)
         before = _snapshot(repo)
-        cfg = AutoLoopConfig(mutation_test_cmd=orphan_probe.command(), mutation_timeout=2)
-        result = run_mutants(_add_mutants(), repo, cfg)
-        assert result.killed == 1
+        # Hangs only on the mutant, so the unmutated run passes.
+        command = f"if grep -q 'return None' calc.py; then {orphan_probe.command()}; fi"
+        cfg = AutoLoopConfig(mutation_test_cmd=command, mutation_timeout=2)
+        mutants = _add_mutants()
+        result = run_mutants(mutants, repo, cfg)
+        assert result.killed == 0
+        assert result.timed_out == mutants
         assert orphan_probe.alive() == []
         assert _snapshot(repo) == before
+
+
+# Needs 3 seconds, so it never finishes within a 1-second timeout.
+CHECK_FOX = 'import time\ntime.sleep(3)\nprint("The quick brown fox — über")\n'
+
+
+class TestUnmutatedRun:
+    @pytest.mark.parametrize(("threshold", "passed"), [(80, False), (0, True)])
+    def test_slow_tests_score_nothing(self, repo, threshold, passed):
+        """Regression (#709): with a timeout that is too short, every mutant was "killed"."""
+        (repo / "check_fox.py").write_text(CHECK_FOX, encoding="utf-8")
+        _commit(repo)
+        before = _snapshot(repo)
+        cfg = AutoLoopConfig(
+            mutation_test_cmd=_python("check_fox.py"),
+            mutation_timeout=1,
+            mutation_threshold=threshold,
+        )
+        result = run_mutants(_fake_mutants(4), repo, cfg)
+        assert "the unmutated tests don't finish within 1 second " in result.not_scored
+        assert (result.killed, result.survived, result.timed_out) == (0, 0, [])
+        assert result.kill_rate is None
+        assert result.passed is passed
+        assert _snapshot(repo) == before
+
+    @pytest.mark.parametrize(
+        ("outcome", "message"),
+        [
+            (FAIL, "the unmutated tests fail"),
+            (TIMEOUT, "the unmutated tests don't finish within 7 seconds (`mutation.timeout`)"),
+            (OVER_MEMORY, "the unmutated tests use more than 512 MB (`mutation.memory_limit`)"),
+        ],
+        ids=["fails", "times-out", "over-memory"],
+    )
+    def test_no_mutant_runs_unless_unmutated_tests_pass(self, repo, capsys, outcome, message):
+        cfg = AutoLoopConfig(mutation_timeout=7, mutation_memory_limit=512, mutation_threshold=80)
+        with patch("autoloop.mutation.run_shell", side_effect=[outcome]) as run:
+            result = run_mutants(_fake_mutants(2), repo, cfg)
+        assert run.call_count == 1
+        assert result.not_scored == message
+        assert (result.killed, result.survived, result.timed_out) == (0, 0, [])
+        assert result.kill_rate is None
+        assert result.passed is False
+        assert "Mutant stopped for memory" not in capsys.readouterr().out
+
+    def test_same_limits_as_a_mutant(self, repo):
+        cfg = AutoLoopConfig(mutation_timeout=7, mutation_memory_limit=512)
+        with patch("autoloop.mutation.run_shell", side_effect=_ok) as run:
+            run_mutants(_fake_mutants(1), repo, cfg)
+        unmutated, mutant = (
+            (c.args, {k: v for k, v in c.kwargs.items() if k != "env"}) for c in run.call_args_list
+        )
+        assert unmutated == mutant
+        assert (mutant[1]["timeout"], mutant[1]["memory_limit"]) == (7, 512)
+
+    def test_skipped_when_budget_leaves_no_mutants(self, repo):
+        with patch("autoloop.mutation.run_shell") as run:
+            result = run_mutants(_fake_mutants(2), repo, AutoLoopConfig(mutation_max_mutants=0))
+        run.assert_not_called()
+        assert result.not_scored == ""
+        assert len(result.skipped) == 2
+
+    @pytest.mark.parametrize(
+        ("elapsed", "suggested"),
+        [(3.0, None), (60.0, None), (60.1, 190), (70.0, 210), (71.5, 220)],
+    )
+    def test_warns_when_over_half_the_timeout(self, repo, capsys, elapsed, suggested):
+        clock = SimpleNamespace(now=100.0)
+
+        def run(*args, **kwargs):
+            clock.now += elapsed
+            return PASS
+
+        fake_time = SimpleNamespace(monotonic=lambda: clock.now)
+        with (
+            patch("autoloop.mutation.time", fake_time),
+            patch("autoloop.mutation.run_shell", side_effect=run),
+        ):
+            result = run_mutants(_fake_mutants(1), repo, AutoLoopConfig(mutation_timeout=120))
+        out = capsys.readouterr().out
+        if suggested is None:
+            assert (result.warning, out) == ("", "")
+        else:
+            assert f"took {elapsed:.1f} seconds" in result.warning
+            assert f"Set `mutation.timeout` to {suggested}." in result.warning
+            assert out == f"Warning: {result.warning}\n"
+        assert result.survived == 1
 
 
 class TestTestRunFailed:
@@ -761,7 +911,7 @@ class TestMemoryLimit:
             "drop statement `Assign`\n"
         )
         assert target.read_bytes() == original
-        assert len(orphan_probe.pids()) == 2
+        assert len(orphan_probe.pids()) == 4  # 2 from the unmutated run, 2 from the mutant
         assert orphan_probe.alive() == []
 
     def test_next_mutants_run_and_are_scored(self, repo, capsys):
@@ -784,17 +934,9 @@ class TestMemoryLimit:
         assert _snapshot(repo) == before
 
     def test_output_names_only_mutants_stopped_for_memory(self, repo, capsys):
-        outcomes = [
-            MemoryLimitExceeded("over"),
-            subprocess.CompletedProcess("tests", 1),
-            subprocess.TimeoutExpired("tests", 1),
-            subprocess.CompletedProcess("tests", 0),
-            MemoryLimitExceeded("over"),
-        ]
-        cfg = AutoLoopConfig(mutation_memory_limit=512)
-        with patch("autoloop.mutation.run_shell", side_effect=outcomes):
-            result = run_mutants(_fake_mutants(5), repo, cfg)
-        assert (result.killed, result.survived) == (4, 1)
+        outcomes = [OVER_MEMORY, FAIL, TIMEOUT, PASS, OVER_MEMORY]
+        result = _run_scripted(repo, outcomes, mutation_memory_limit=512)
+        assert (result.killed, result.survived, len(result.timed_out)) == (3, 1, 1)
         assert capsys.readouterr().out.splitlines() == [
             "Mutant stopped for memory (over 512 MB): calc.py:2 in add: mutation 0",
             "Mutant stopped for memory (over 512 MB): calc.py:2 in add: mutation 4",
@@ -806,10 +948,10 @@ class TestMemoryLimit:
             run_mutants(_fake_mutants(1), repo, AutoLoopConfig(mutation_memory_limit=limit))
         assert run.call_args.kwargs["memory_limit"] == limit
 
-    @pytest.mark.parametrize(("expected", "killed"), [(3, 1), (None, 0)])
+    @pytest.mark.parametrize(("expected", "killed"), [((3,), 1), ((3, None), 0)])
     def test_result_under_limit_matches_unlimited_run(self, repo, capsys, expected, killed):
         """Memory is read only when a limit is set, and the score is the same either way."""
-        check = f"import time, calc\ntime.sleep(0.5)\nassert calc.add(1, 2) == {expected}\n"
+        check = f"import time, calc\ntime.sleep(0.5)\nassert calc.add(1, 2) in {expected}\n"
         _write(repo, "check.py", check)
         results = {}
         for limit in (1000, 0):
@@ -818,21 +960,14 @@ class TestMemoryLimit:
                 results[limit] = run_mutants(_add_mutants(), repo, cfg)
             assert read_memory.called is (limit > 0)
         assert results[1000] == results[0]
-        assert results[0].killed == killed
+        assert (results[0].killed, results[0].survived) == (killed, 1 - killed)
         assert capsys.readouterr().out == ""
 
 
 class TestKillRate:
     @pytest.mark.parametrize(("threshold", "passed"), [(80, False), (50, True), (0, True)])
     def test_threshold(self, repo, threshold, passed):
-        codes = iter([1, 0])
-
-        def run(*args, **kwargs):
-            return subprocess.CompletedProcess(args, next(codes))
-
-        cfg = AutoLoopConfig(mutation_threshold=threshold)
-        with patch("autoloop.mutation.run_shell", side_effect=run):
-            result = run_mutants(_fake_mutants(2), repo, cfg)
+        result = _run_scripted(repo, [FAIL, PASS], mutation_threshold=threshold)
         assert result.killed == 1
         assert result.survived == 1
         assert result.kill_rate == 0.5
@@ -858,7 +993,7 @@ class TestWorktreeRestored:
     def test_unchanged_when_test_run_raises(self, repo):
         _commit(repo)
         before = _snapshot(repo)
-        with patch("autoloop.mutation.run_shell", side_effect=RuntimeError("boom")):
+        with patch("autoloop.mutation.run_shell", side_effect=[PASS, RuntimeError("boom")]):
             with pytest.raises(RuntimeError, match="boom"):
                 run_mutants(_add_mutants(), repo, AutoLoopConfig())
         assert _snapshot(repo) == before
@@ -866,10 +1001,10 @@ class TestWorktreeRestored:
     def test_unchanged_when_test_run_times_out(self, repo):
         _commit(repo)
         before = _snapshot(repo)
-        timeout = subprocess.TimeoutExpired("tests", 1)
-        with patch("autoloop.mutation.run_shell", side_effect=timeout):
-            result = run_mutants(_add_mutants(), repo, AutoLoopConfig())
-        assert result.killed == 1
+        mutants = _add_mutants()
+        with patch("autoloop.mutation.run_shell", side_effect=[PASS, TIMEOUT]):
+            result = run_mutants(mutants, repo, AutoLoopConfig())
+        assert result.timed_out == mutants
         assert _snapshot(repo) == before
 
     def test_mutated_source_visible_during_run(self, repo):
@@ -883,7 +1018,7 @@ class TestWorktreeRestored:
         mutants = _add_mutants()
         with patch("autoloop.mutation.run_shell", side_effect=run):
             run_mutants(mutants, repo, AutoLoopConfig())
-        assert seen == [mutants[0].source]
+        assert seen == [ADD_SRC, mutants[0].source]
         assert (repo / "calc.py").read_text() == ADD_SRC
 
 
@@ -897,7 +1032,7 @@ class TestUnappliableMutant:
         good = _fake_mutants(1)[0]
         with patch("autoloop.mutation.run_shell", side_effect=_ok) as run:
             result = run_mutants([missing, outside, good], repo, AutoLoopConfig())
-        assert run.call_count == 1
+        assert run.call_count == 2  # the unmutated run and `good`
         assert result.errored == [missing, outside]
         assert result.killed == 0
         assert result.survived == 1

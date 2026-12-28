@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import math
 import os
 import re
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -283,16 +285,24 @@ class MutationResult:
     """Outcome of running the test command against a list of mutants.
 
     `skipped` holds mutants left untested because of `mutation.max_mutants`; `errored`
-    holds mutants that could not be applied. Neither counts toward the kill rate.
+    holds mutants that could not be applied; `timed_out` holds mutants whose tests did not
+    finish. None of them counts toward the kill rate.
+
+    `not_scored` says why the result can't be trusted, or is "" when it can. `kill_rate` is
+    None for such a result, and when the only mutants that ran timed out. `warning` says that
+    the unmutated tests come close to the timeout.
     """
 
     killed: int
     survived: int
-    kill_rate: float
+    kill_rate: float | None
     passed: bool
     survivors: list[Survivor] = field(default_factory=list)
     skipped: list[Mutant] = field(default_factory=list)
     errored: list[Mutant] = field(default_factory=list)
+    timed_out: list[Mutant] = field(default_factory=list)
+    not_scored: str = ""
+    warning: str = ""
 
 
 def _mutant_target(repo_dir: Path, path: str) -> Path | None:
@@ -305,24 +315,22 @@ def _mutant_target(repo_dir: Path, path: str) -> Path | None:
 
 
 def _test_run_failed(command: str, repo_dir: Path, timeout: int, memory_limit: int = 0) -> bool:
-    """Run `command` with a fresh bytecode cache. Return True on non-zero exit or timeout.
+    """Run `command` with a fresh bytecode cache. Return True on non-zero exit.
 
-    Raises MemoryLimitExceeded if the run used more than `memory_limit` MB (0 = no limit).
+    Raises subprocess.TimeoutExpired if the run took longer than `timeout` seconds, and
+    MemoryLimitExceeded if it used more than `memory_limit` MB (0 = no limit).
     """
     with tempfile.TemporaryDirectory(prefix="autoloop-pycache-") as pycache:
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": pycache}
-        try:
-            result = run_shell(
-                command,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                cwd=repo_dir,
-                env=env,
-                timeout=timeout,
-                memory_limit=memory_limit,
-            )
-        except subprocess.TimeoutExpired:
-            return True
+        result = run_shell(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            cwd=repo_dir,
+            env=env,
+            timeout=timeout,
+            memory_limit=memory_limit,
+        )
     return result.returncode != 0
 
 
@@ -332,7 +340,8 @@ def _run_mutant(
     """Apply one mutant, run the tests, and restore the file.
 
     Returns True if killed, False if survived, None if the mutant could not be applied.
-    Raises MemoryLimitExceeded, after restoring the file, if the run went over `memory_limit`.
+    Raises subprocess.TimeoutExpired or MemoryLimitExceeded, after restoring the file, if the
+    run went over `timeout` or `memory_limit`.
     """
     target = _mutant_target(repo_dir, mutant.file)
     if target is None:
@@ -351,24 +360,70 @@ def _run_mutant(
         target.write_bytes(original)
 
 
+def _check_unmutated_run(
+    command: str, repo_dir: Path, timeout: int, memory_limit: int
+) -> tuple[str, str]:
+    """Run the tests once on the unmutated code, under the same limits as a mutant.
+
+    Returns (reason, warning). `reason` says why no mutant can be scored, or is "" if the
+    tests passed. `warning` is set if they passed but took more than half of `timeout`.
+    """
+    started = time.monotonic()
+    try:
+        failed = _test_run_failed(command, repo_dir, timeout, memory_limit)
+    except subprocess.TimeoutExpired:
+        unit = "second" if timeout == 1 else "seconds"
+        return f"the unmutated tests don't finish within {timeout} {unit} (`mutation.timeout`)", ""
+    except MemoryLimitExceeded:
+        return f"the unmutated tests use more than {memory_limit} MB (`mutation.memory_limit`)", ""
+    elapsed = time.monotonic() - started
+    if failed:
+        return "the unmutated tests fail", ""
+    if elapsed <= timeout / 2:
+        return "", ""
+    suggested = math.ceil(elapsed * 3 / 10) * 10
+    return "", (
+        f"the unmutated tests took {elapsed:.1f} seconds, more than half of `mutation.timeout` "
+        f"({timeout}). Set `mutation.timeout` to {suggested}."
+    )
+
+
 def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -> MutationResult:
     """Run `mutation.test_cmd` (or `verify_cmd`) against each mutant and score the results.
 
-    A non-zero exit, a run longer than `mutation.timeout` seconds or one using more than
-    `mutation.memory_limit` MB kills the mutant. Mutants stopped for memory are printed.
+    The command first runs once on the unmutated code; unless it passes, no mutant runs.
+    A non-zero exit or a run using more than `mutation.memory_limit` MB kills the mutant.
+    Mutants stopped for memory are printed. A run longer than `mutation.timeout` seconds
+    puts the mutant in `timed_out`: it is neither killed nor survived.
     Only the first `mutation.max_mutants` mutants run; the rest are reported as skipped.
-    `passed` is False only when `mutation.threshold` > 0 and the kill rate, as a percent,
-    is below it.
+
+    The result is not scored if the unmutated run did not pass, or if at least 2 mutants
+    and more than a quarter of those that ran timed out. `passed` is False only when
+    `mutation.threshold` > 0 and the result is not scored or its kill rate, as a percent,
+    is below the threshold.
     """
     command = config.mutation_test_cmd or config.verify_cmd
+    timeout = config.mutation_timeout
     memory_limit = config.mutation_memory_limit
     budget = max(config.mutation_max_mutants, 0)
+    to_run = mutants[:budget]
+    not_scored = warning = ""
+    if to_run:
+        not_scored, warning = _check_unmutated_run(command, repo_dir, timeout, memory_limit)
+    if not_scored:
+        to_run = []
+    if warning:
+        print(f"Warning: {warning}")
     killed = 0
     survivors: list[Survivor] = []
     errored: list[Mutant] = []
-    for mutant in mutants[:budget]:
+    timed_out: list[Mutant] = []
+    for mutant in to_run:
         try:
-            outcome = _run_mutant(mutant, repo_dir, command, config.mutation_timeout, memory_limit)
+            outcome = _run_mutant(mutant, repo_dir, command, timeout, memory_limit)
+        except subprocess.TimeoutExpired:
+            timed_out.append(mutant)
+            continue
         except MemoryLimitExceeded:
             outcome = True
             print(
@@ -382,14 +437,27 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
         else:
             survivors.append(Survivor(mutant.file, mutant.function, mutant.description))
     tested = killed + len(survivors)
+    ran = tested + len(timed_out)
+    if len(timed_out) >= 2 and len(timed_out) * 4 > ran:
+        not_scored = (
+            f"{len(timed_out)} of {ran} mutants timed out, which is more than a quarter. "
+            "If the tests are slow, raise `mutation.timeout`"
+        )
+    if not_scored or (timed_out and not tested):
+        kill_rate = None
+    else:
+        kill_rate = killed / tested if tested else 1.0
     threshold = config.mutation_threshold
-    passed = threshold <= 0 or tested == 0 or killed * 100 >= threshold * tested
+    passed = threshold <= 0 or (not not_scored and killed * 100 >= threshold * tested)
     return MutationResult(
         killed=killed,
         survived=len(survivors),
-        kill_rate=killed / tested if tested else 1.0,
+        kill_rate=kill_rate,
         passed=passed,
         survivors=survivors,
         skipped=list(mutants[budget:]),
         errored=errored,
+        timed_out=timed_out,
+        not_scored=not_scored,
+        warning=warning,
     )

@@ -5233,19 +5233,35 @@ def _mutation_cfg(**overrides):
     return _test_cfg(**defaults)
 
 
-def _report(survivors=None, skipped_files=None, killed=1):
+def _report(
+    survivors=None, skipped_files=None, killed=1, timed_out=None, not_scored="", warning=""
+):
     from autoloop.mutation import MutationResult
 
     survivors = list(survivors or [])
+    timed_out = list(timed_out or [])
     tested = killed + len(survivors)
+    if not_scored or (timed_out and not tested):
+        kill_rate = None
+    else:
+        kill_rate = killed / tested if tested else 1.0
     result = MutationResult(
         killed=killed,
         survived=len(survivors),
-        kill_rate=killed / tested if tested else 1.0,
+        kill_rate=kill_rate,
         passed=True,
         survivors=survivors,
+        timed_out=timed_out,
+        not_scored=not_scored,
+        warning=warning,
     )
     return implement_issue.MutationReport(result, list(skipped_files or []))
+
+
+def _mutant(line=2, description="drop statement `Assign`"):
+    from autoloop.mutation import Mutant
+
+    return Mutant("src/calc.py", "add", line, description, "")
 
 
 def _survivor(file="src/calc.py", function="add", mutation="return value -> None"):
@@ -5375,7 +5391,62 @@ def test_mutation_gate_js_only_diff_skipped_and_passes(monkeypatch, tmp_path):
     assert report.skipped_files == ["src/app.js"]
     assert report.result.survivors == []
     assert report.result.passed is True
-    assert "`src/app.js`" in implement_issue.build_mutation_review_section(report)
+    section = implement_issue.build_mutation_review_section(report)
+    assert "`src/app.js`" in section
+    assert "no mutant was scored" in section
+    assert "%" not in section
+
+
+def _slow_fox_cfg(repo, **overrides):
+    """Config whose mutation tests need 3 seconds but get 1. Writes the script into `repo`."""
+    script = 'import time\ntime.sleep(3)\nprint("The quick brown fox — über")\n'
+    (repo / "check_fox.py").write_text(script, encoding="utf-8")
+    return _mutation_cfg(
+        mutation_test_cmd=_python_cmd("check_fox.py"), mutation_timeout=1, **overrides
+    )
+
+
+def test_mutation_gate_fails_when_unmutated_tests_are_too_slow(monkeypatch, tmp_path):
+    """Regression (#709): a timeout that is too short counted every mutant as killed."""
+    repo = _calc_repo(tmp_path, monkeypatch, STRONG_CHECK)
+    monkeypatch.setattr(implement_issue, "cfg", _slow_fox_cfg(repo, mutation_threshold=80))
+
+    with pytest.raises(implement_issue.MutationGateError) as excinfo:
+        mutation_gate("feature", "feature", repo)
+
+    assert "the unmutated tests don't finish within 1 second " in str(excinfo.value)
+    assert "kill rate" not in str(excinfo.value)
+    assert excinfo.value.report.result.killed == 0
+
+
+def test_mutation_gate_zero_threshold_reports_why_not_scored(monkeypatch, tmp_path, capsys):
+    """With threshold 0 the build continues; the console and PR comment say why."""
+    repo = _calc_repo(tmp_path, monkeypatch, STRONG_CHECK)
+    monkeypatch.setattr(implement_issue, "cfg", _slow_fox_cfg(repo))
+
+    report = mutation_gate("feature", "feature", repo)
+
+    section = implement_issue.build_mutation_review_section(report)
+    for text in (section, capsys.readouterr().out):
+        assert "not scored" in text
+        assert "the unmutated tests don't finish within 1 second " in text
+        assert "%" not in text
+
+
+def test_run_changed_lines_stage_prints_counts_and_timed_out_mutants(monkeypatch, capsys):
+    report = _report(survivors=[_survivor()], killed=3, timed_out=[_mutant()])
+    monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg())
+    monkeypatch.setattr(implement_issue, "collect_diff", lambda *a: "")
+    monkeypatch.setattr(implement_issue, "generate_mutants", lambda *a: ([], ["web/app.js"]))
+    monkeypatch.setattr(implement_issue, "run_mutants", lambda *a: report.result)
+
+    stage_report = implement_issue.run_changed_lines_stage("feature")
+
+    assert stage_report.result is report.result
+    assert stage_report.skipped_files == ["web/app.js"]
+    out = capsys.readouterr().out
+    assert "3/4 mutants killed (75%), 1 survived, 1 timed out" in out
+    assert "Mutant timed out: `src/calc.py:2` in `add`: drop statement `Assign`" in out
 
 
 # --- stale local main (#585) ---
@@ -5496,6 +5567,47 @@ def test_build_mutation_review_section_empty_when_nothing_to_report():
     assert implement_issue.build_mutation_review_section(_report()) == ""
 
 
+def test_summarize_mutation_result():
+    """The counts are always given, the kill rate only for a scored result."""
+    summarize = implement_issue.summarize_mutation_result
+    mutants = [_mutant(), _mutant(3)]
+
+    scored = _report(survivors=[_survivor()], killed=3, timed_out=mutants[:1]).result
+    assert summarize(scored) == "3/4 mutants killed (75%), 1 survived, 1 timed out"
+    only_one = _report(killed=0, timed_out=mutants[:1]).result
+    assert summarize(only_one) == "no mutant was scored (0 killed, 0 survived, 1 timed out)"
+    not_scored = _report(killed=1, timed_out=mutants, not_scored="too many").result
+    assert summarize(not_scored) == "not scored (1 killed, 0 survived, 2 timed out): too many"
+
+
+def test_build_mutation_review_section_names_timed_out_mutants():
+    section = implement_issue.build_mutation_review_section(_report(timed_out=[_mutant()]))
+
+    assert "1/1 mutants killed (100%), 0 survived, 1 timed out" in section
+    assert "- `src/calc.py:2` in `add`: drop statement `Assign`" in section
+
+
+def test_build_mutation_review_section_shows_warning():
+    section = implement_issue.build_mutation_review_section(_report(warning="slow tests"))
+
+    assert "Warning: slow tests" in section
+
+
+def test_not_scored_gate_error_keeps_reason_in_a_cut_comment(monkeypatch):
+    """The issue comment keeps the last 2000 characters, which must include the reason."""
+    calls = []
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    monkeypatch.setattr(implement_issue.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    report = _report(timed_out=[_mutant(n) for n in range(100)], not_scored="too many timeouts")
+    error = implement_issue.MutationGateError(report, 80)
+
+    implement_issue.post_attempt_failure(42, 1, str(error))
+
+    assert len(str(error)) > 2000
+    assert "too many timeouts" in calls[0][-1]
+    assert "timed out: `src/calc.py:99` in `add`" in calls[0][-1]
+
+
 def test_build_mutation_fix_section():
     """Each survivor becomes an add-a-test instruction only when auto-fix is on."""
     report = _report(survivors=[_survivor(), _survivor("src/b.py", "g", "constant 5 -> 6")])
@@ -5508,6 +5620,15 @@ def test_build_mutation_fix_section():
     assert implement_issue.build_mutation_fix_section(report, auto_fix=False) == ""
     assert implement_issue.build_mutation_fix_section(_report(), auto_fix=True) == ""
     assert implement_issue.build_mutation_fix_section(None, auto_fix=True) == ""
+
+
+def test_build_mutation_fix_section_ignores_timed_out_mutants():
+    build = implement_issue.build_mutation_fix_section
+    assert build(_report(timed_out=[_mutant()]), auto_fix=True) == ""
+
+    section = build(_report(survivors=[_survivor()], timed_out=[_mutant()]), auto_fix=True)
+    assert "return value -> None" in section
+    assert "drop statement" not in section
 
 
 def _patch_single_issue(monkeypatch, mutation_gate_fn, calls, prompts=None, approved=True):
@@ -5643,6 +5764,32 @@ def test_auto_fix_prompt_has_no_survivor_section_without_survivors(monkeypatch, 
     assert len(prompts) == 2
     assert "tests pass without the implementation" in prompts[1]
     assert "## Surviving Mutants" not in prompts[1]
+
+
+@pytest.mark.parametrize("auto_fix", [False, True])
+def test_result_not_scored_stops_without_another_attempt(monkeypatch, tmp_path, auto_fix):
+    """Another attempt can't fix a timeout setting: post the reason and hand over to a person."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(max_retries=3))
+    monkeypatch.chdir(tmp_path)
+    reason = "the unmutated tests don't finish within 1 second"
+    error = implement_issue.MutationGateError(_report(killed=0, not_scored=reason), 80)
+    calls, prompts, posted = [], [], []
+    _patch_single_issue(monkeypatch, _failing_then_passing_gate(error), calls, prompts)
+    monkeypatch.setattr(
+        implement_issue, "post_attempt_failure", lambda n, a, e: posted.append((n, a, e))
+    )
+
+    assert implement_single_issue(_FAKE_ISSUE, auto_fix=auto_fix) is False
+
+    assert len(prompts) == 1
+    assert len(posted) == 1
+    assert posted[0][:2] == (_FAKE_ISSUE["number"], 1)
+    assert reason in posted[0][2]
+    handoffs = [c for c in calls if isinstance(c, list) and "needs-human" in c]
+    assert len(handoffs) == 1
+    assert handoffs[0][:4] == ["gh", "issue", "edit", str(_FAKE_ISSUE["number"])]
+    assert "in-progress" in handoffs[0]
+    assert not [c for c in calls if isinstance(c, list) and c[:3] == ["git", "push", "-u"]]
 
 
 # --- run_auto_fix_loop tests ---

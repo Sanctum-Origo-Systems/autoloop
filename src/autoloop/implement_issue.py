@@ -30,6 +30,7 @@ from autoloop.config import (
 from autoloop.context import resolve_section
 from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
 from autoloop.mutation import (
+    Mutant,
     MutationResult,
     Survivor,
     collect_diff,
@@ -1102,15 +1103,22 @@ class MutationReport:
 
 
 class MutationGateError(RuntimeError):
-    """The changed-lines kill rate is below a non-zero `mutation.threshold`."""
+    """`mutation.threshold` is not zero, and the kill rate is below it or was not scored."""
 
     def __init__(self, report: MutationReport, threshold: int):
         result = report.result
-        super().__init__(
-            f"mutation kill rate {result.kill_rate:.0%} is below mutation.threshold "
-            f"{threshold}% ({result.survived} surviving mutant(s)):\n"
-            + "\n".join(f"- {describe_survivor(s)}" for s in result.survivors)
-        )
+        if result.not_scored:
+            # The reason goes last: the issue comment keeps only the end of a long message.
+            lines = [f"mutation.threshold is {threshold}%, but the mutants were not scored."]
+            lines += [f"- timed out: {describe_mutant(m)}" for m in result.timed_out]
+            lines.append(f"Reason: {result.not_scored}")
+        else:
+            lines = [
+                f"mutation kill rate {result.kill_rate:.0%} is below mutation.threshold "
+                f"{threshold}% ({result.survived} surviving mutant(s)):"
+            ]
+            lines += [f"- {describe_survivor(s)}" for s in result.survivors]
+        super().__init__("\n".join(lines))
         self.report = report
 
 
@@ -1119,30 +1127,60 @@ def describe_survivor(survivor: Survivor) -> str:
     return f"`{survivor.file}` in `{survivor.function}`: {survivor.mutation}"
 
 
+def describe_mutant(mutant: Mutant) -> str:
+    """Name a mutant by file, line, function and mutation."""
+    return f"`{mutant.file}:{mutant.line}` in `{mutant.function}`: {mutant.description}"
+
+
+def summarize_mutation_result(result: MutationResult) -> str:
+    """Give the mutant counts, and the kill rate if any mutant was scored."""
+    tested = result.killed + result.survived
+    others = f"{result.survived} survived, {len(result.timed_out)} timed out"
+    if result.not_scored:
+        return f"not scored ({result.killed} killed, {others}): {result.not_scored}"
+    if not tested:
+        return f"no mutant was scored ({result.killed} killed, {others})"
+    return f"{result.killed}/{tested} mutants killed ({result.kill_rate:.0%}), {others}"
+
+
 def run_changed_lines_stage(branch: str, repo_dir: Path | None = None) -> MutationReport:
-    """Mutate the lines changed on `branch` and run the tests against each mutant."""
+    """Mutate the lines changed on `branch`, run the tests on each mutant, print the outcome."""
     base = repo_dir or Path()
     diff = collect_diff(branch, repo_dir, cfg)
     mutants, skipped_files = generate_mutants(diff, base, cfg.test_pattern)
-    return MutationReport(run_mutants(mutants, base, cfg), skipped_files)
+    result = run_mutants(mutants, base, cfg)
+    print(f"  Changed-lines mutation: {summarize_mutation_result(result)}")
+    for mutant in result.timed_out:
+        print(f"  Mutant timed out: {describe_mutant(mutant)}")
+    return MutationReport(result, skipped_files)
 
 
 def build_mutation_review_section(report: MutationReport | None) -> str:
-    """Format surviving mutants and skipped files for the PR review comment.
+    """Format the outcome of the changed-lines stage for the PR review comment.
 
-    Returns "" when the stage did not run or has neither survivors nor skipped files.
+    Returns "" when the stage did not run or has nothing to report: no survivors, timed-out
+    mutants, skipped files or warning, and no reason for not being scored.
     """
-    if report is None or not (report.result.survivors or report.skipped_files):
+    if report is None:
         return ""
     result = report.result
-    tested = result.killed + result.survived
-    lines = [
-        f"**Changed-lines mutation:** {result.killed}/{tested} mutants killed "
-        f"({result.kill_rate:.0%})"
-    ]
+    if not (
+        result.survivors
+        or result.timed_out
+        or result.not_scored
+        or result.warning
+        or report.skipped_files
+    ):
+        return ""
+    lines = [f"**Changed-lines mutation:** {summarize_mutation_result(result)}"]
+    if result.warning:
+        lines += ["", f"Warning: {result.warning}"]
     if result.survivors:
         lines += ["", "Surviving mutants:"]
         lines += [f"- {describe_survivor(s)}" for s in result.survivors]
+    if result.timed_out:
+        lines += ["", "Timed-out mutants (neither killed nor survived):"]
+        lines += [f"- {describe_mutant(m)}" for m in result.timed_out]
     if report.skipped_files:
         lines += ["", "Skipped files (not mutated):"]
         lines += [f"- `{f}`" for f in report.skipped_files]
@@ -1175,8 +1213,8 @@ def mutation_gate(
 
     Raises RuntimeError if tests still pass after reverting source-only changes.
     When `mutation.mode = "changed-lines"`, then mutates the changed lines and returns
-    the report, raising MutationGateError if the kill rate is below a non-zero
-    `mutation.threshold`. Returns None when the changed-lines stage does not run.
+    the report, raising MutationGateError if `mutation.threshold` is not zero and the kill
+    rate is below it or was not scored. Returns None when the changed-lines stage does not run.
     """
     skip_types = cfg.test_gate_skip_types if cfg.test_gate_skip_types else []
     if issue_type in skip_types:
@@ -2311,6 +2349,7 @@ def implement_single_issue(
         last_errors = None
         empty_branch_failure = False
         timeout_failure = False
+        not_scored_failure = False
         approved = False
         reviewed_sha = None
         mutation_report = None
@@ -2358,10 +2397,13 @@ def implement_single_issue(
             except (RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as e:
                 gate_msg = f"Mutation gate error: {e}"
                 print(f"  {gate_msg}")
-                last_errors = gate_msg + build_mutation_fix_section(
-                    getattr(e, "report", None), auto_fix
-                )
+                gate_report = getattr(e, "report", None)
+                last_errors = gate_msg + build_mutation_fix_section(gate_report, auto_fix)
                 post_attempt_failure(issue["number"], attempt, gate_msg)
+                if gate_report is not None and gate_report.result.not_scored:
+                    # Another attempt can't fix a timeout setting.
+                    not_scored_failure = True
+                    break
                 continue
 
             print("  Verification passed. Reviewing implementation...")
@@ -2401,6 +2443,8 @@ def implement_single_issue(
                 print("  Implementation timed out. Labeling needs-human.")
             elif empty_branch_failure:
                 print("  Implementation produced no changes. Labeling needs-human.")
+            elif not_scored_failure:
+                print("  Mutants were not scored. Labeling needs-human.")
             else:
                 print("  All retries exhausted. Labeling needs-human.")
             subprocess.run(
