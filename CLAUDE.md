@@ -9,6 +9,7 @@ Config-driven AI pipeline for triaging and implementing GitHub issues.
   - `config.py` — `AutoLoopConfig` dataclass + TOML loader
   - `claude_runner.py` — shared helper to invoke `claude -p` and parse JSON output
   - `implement_issue.py` — implementation pipeline (branch, implement, verify, review, PR)
+  - `integrity.py` — test guard: compares two versions of a test file and reports weakened checks
   - `triage_issues.py` — triage pipeline (evaluate, decompose, approve/reject)
   - `create_issue.py` — issue template builder and spec parser
   - `auto_close_parent.py` — close parent issues when all sub-issues complete

@@ -29,6 +29,14 @@ from autoloop.config import (
 )
 from autoloop.context import resolve_section
 from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
+from autoloop.integrity import (
+    Finding,
+    IntegrityReport,
+    build_integrity_comment,
+    compare_test_files,
+    is_collected_file,
+    tests_in,
+)
 from autoloop.mutation import (
     MutationResult,
     Survivor,
@@ -1275,38 +1283,141 @@ def scan_test_integrity_violations(diff_text: str, patterns: list[str]) -> list[
     return violations
 
 
-def check_test_integrity(branch: str, repo_dir: Path | None = None) -> list[str]:
-    """Run the test-integrity guard on test file diffs.
+def _line_scan(path: str, diff_text: str, patterns: list[str], added_only: bool) -> list[Finding]:
+    """Run the line-based scan on the diff of one file. *added_only* leaves out removed lines."""
+    findings = []
+    for violation in scan_test_integrity_violations(diff_text, patterns):
+        reason, _, code = violation.partition(": ")
+        if reason.startswith("Added") or not added_only:
+            findings.append(Finding(path, "", reason, code))
+    return findings
 
-    Returns a list of violations, empty if the guard is disabled or no issues found.
+
+def _changed_test_files(diff_range: str, repo_dir: Path | None) -> list[tuple[str, str]] | None:
+    """Return ``(old path, new path)`` of each changed test file, "" where there is none.
+
+    ``conftest.py`` always counts, because it can change how every test runs. Returns None if
+    git can't list the files.
     """
-    if not cfg.test_integrity_guard:
-        return []
-
-    if not cfg.test_pattern:
-        return []
-
-    diff_files = subprocess.run(
-        ["git", "diff", "--name-only", f"{default_branch_ref(cfg)}...{branch}"],
+    listing = subprocess.run(
+        ["git", "diff", "--name-status", "-M", "-z", diff_range],
         capture_output=True,
         text=True,
         cwd=repo_dir,
     )
-    test_files = [
-        f
-        for f in diff_files.stdout.strip().split("\n")
-        if f and fnmatch.fnmatch(f, cfg.test_pattern)
-    ]
-    if not test_files:
-        return []
+    if listing.returncode != 0:
+        return None
 
+    def matches(path: str) -> bool:
+        return fnmatch.fnmatch(path, cfg.test_pattern) or Path(path).name == "conftest.py"
+
+    parts = iter(listing.stdout.rstrip("\0").split("\0"))
+    files = []
+    for status in parts:
+        if not status:
+            continue
+        old = next(parts, "")
+        new = next(parts, "") if status[0] in "RC" else old
+        if status[0] in "AC" or (status[0] == "R" and not matches(old)):
+            old = ""
+        elif status[0] == "D":
+            new = ""
+        if (old and matches(old)) or (new and matches(new)):
+            files.append((old, new))
+    return files
+
+
+def _compare_test_file(old: str, new: str, base: str, branch: str, cwd: Path | None):
+    """Compare one changed test file between the merge base and the branch."""
+    path = new or old
+    report = IntegrityReport()
     diff = subprocess.run(
-        ["git", "diff", f"{default_branch_ref(cfg)}...{branch}", "--"] + test_files,
+        ["git", "diff", "-M", base, branch, "--", *dict.fromkeys(p for p in (old, new) if p)],
         capture_output=True,
         text=True,
-        cwd=repo_dir,
+        errors="replace",
+        cwd=cwd,
     )
-    return scan_test_integrity_violations(diff.stdout, cfg.test_integrity_patterns)
+
+    def scan(added_only: bool) -> list[Finding]:
+        return _line_scan(path, diff.stdout, cfg.test_integrity_patterns, added_only)
+
+    if diff.returncode != 0:
+        report.violations.append(Finding(path, "", "git can't show the changes to this file"))
+        return report
+    python = [name.endswith(".py") for name in (old, new) if name]
+    if not any(python):
+        report.violations += scan(added_only=False)
+        return report
+    if not all(python):
+        reason = "file renamed, so its tests may not run"
+        report.violations.append(Finding(path, "", reason, old))
+        return report
+
+    sources = []
+    for ref, name in ((base, old), (branch, new)):
+        shown = subprocess.run(["git", "show", f"{ref}:{name}"], capture_output=True, cwd=cwd)
+        if name and shown.returncode != 0:
+            report.violations.append(Finding(path, "", "git can't show one version of this file"))
+            report.violations += scan(added_only=False)
+            return report
+        sources.append(shown.stdout if name else b"")
+
+    try:
+        if old and not new:
+            lost = tests_in(sources[0])
+            report.violations += [Finding(path, n, "test deleted with its file") for n in lost]
+            if not lost:
+                report.changes.append(Finding(path, "", "file without tests deleted"))
+        elif old or Path(path).name == "conftest.py":
+            found = compare_test_files(sources[0], sources[1], path)
+            report.violations += found.violations
+            report.changes += found.changes
+            if old and old != new:
+                had_tests = bool(tests_in(sources[0]))
+                still_run = fnmatch.fnmatch(new, cfg.test_pattern) and is_collected_file(new)
+                if had_tests and not still_run:
+                    reason = "file renamed, so its tests may not run"
+                    report.violations.append(Finding(path, "", reason, old))
+                else:
+                    report.changes.append(Finding(path, "", "file renamed from", old))
+        report.violations += scan(added_only=True)
+    except (SyntaxError, ValueError, RecursionError):
+        # Keep today's scan, and say so: the comparison can't vouch for this file.
+        report = IntegrityReport(violations=scan(added_only=False))
+        report.violations.append(
+            Finding(path, "", "can't be parsed, so its tests can't be compared")
+        )
+    return report
+
+
+def check_test_integrity(branch: str, repo_dir: Path | None = None) -> IntegrityReport:
+    """Run the test-integrity guard on the test files that *branch* changes.
+
+    Python files are compared between the merge base and the branch. Other files, and ones
+    that can't be parsed, get a line-based scan of their diff. The report is empty if the
+    guard is disabled or nothing was found.
+    """
+    report = IntegrityReport()
+    if not cfg.test_integrity_guard or not cfg.test_pattern:
+        return report
+
+    base_ref = default_branch_ref(cfg)
+    files = _changed_test_files(f"{base_ref}...{branch}", repo_dir)
+    if files == []:
+        return report
+    merge_base = subprocess.run(
+        ["git", "merge-base", base_ref, branch], capture_output=True, text=True, cwd=repo_dir
+    )
+    base = merge_base.stdout.strip()
+    if files is None or merge_base.returncode != 0 or not base:
+        report.violations.append(Finding("tests", "", "git can't compare the branch with its base"))
+        return report
+    for old, new in files:
+        found = _compare_test_file(old, new, base, branch, repo_dir)
+        report.violations += found.violations
+        report.changes += found.changes
+    return report
 
 
 def find_protected_changes(branch: str, repo_dir: Path | None = None) -> list[str]:
@@ -2440,7 +2551,7 @@ def implement_single_issue(
             )
             return False
 
-        integrity_violations = check_test_integrity(branch, work_dir)
+        integrity = check_test_integrity(branch, work_dir)
 
         subprocess.run(["git", "push", "-u", "origin", branch], cwd=work_dir)
         pr_number = create_pr(
@@ -2467,12 +2578,25 @@ def implement_single_issue(
         label_in_review(issue["number"])
         print(f"  PR created for #{issue['number']}.")
 
-        if integrity_violations:
+        if pr_number is not None and (integrity.violations or integrity.changes):
+            subprocess.run(
+                [
+                    "gh",
+                    "pr",
+                    "comment",
+                    str(pr_number),
+                    "--repo",
+                    cfg.repo,
+                    "--body",
+                    build_integrity_comment(integrity),
+                ],
+            )
+        if integrity.violations:
             logging.warning(
                 "Test-integrity guard found %d violation(s) in #%s:\n%s",
-                len(integrity_violations),
+                len(integrity.violations),
                 issue["number"],
-                "\n".join(f"  - {v}" for v in integrity_violations),
+                "\n".join(f"  - {v}" for v in integrity.violations),
             )
             subprocess.run(
                 [
@@ -2569,7 +2693,7 @@ def implement_single_issue(
                 ],
             )
 
-        if integrity_violations:
+        if integrity.violations:
             auto_merge_decision, auto_merge_gates = "skipped-integrity", {}
         elif protected_changes:
             auto_merge_decision, auto_merge_gates = "skipped-protected", {}
