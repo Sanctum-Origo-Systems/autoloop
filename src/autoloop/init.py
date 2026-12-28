@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
@@ -226,8 +227,46 @@ EMPTY_TEST_PATTERN_WARNING = (
 )
 
 
+def _toml_escape(value: str) -> str:
+    """Return *value* escaped for use between double quotes in TOML."""
+    # JSON's escapes are valid in TOML, which also doesn't allow a bare DEL.
+    return json.dumps(value, ensure_ascii=False)[1:-1].replace("\x7f", "\\u007F")
+
+
+def render_toml(
+    repo: str,
+    reviewer: str,
+    verify_cmd: str,
+    test_pattern: str,
+    lint_cmd: str = "",
+    default_branch: str = "",
+) -> str:
+    """Return the content of autoloop.toml. An empty *lint_cmd* or *default_branch* is left out."""
+    values = {
+        "repo": repo,
+        "reviewer": reviewer,
+        "verify_cmd": verify_cmd,
+        "test_pattern": test_pattern,
+    }
+    text = TOML_TEMPLATE.format(**{key: _toml_escape(value) for key, value in values.items()})
+    # Escaped values hold no line breaks, so each of these lines occurs once.
+    for before, key, value in (
+        ("\ntest_pattern = ", "lint_command", lint_cmd),
+        ("\n\n# Models\n", "default_branch", default_branch),
+    ):
+        if value:
+            text = text.replace(before, f'\n{key} = "{_toml_escape(value)}"{before}', 1)
+    return text
+
+
 def write_toml(
-    target: Path, repo: str, reviewer: str, verify_cmd: str, test_pattern: str | None = None
+    target: Path,
+    repo: str,
+    reviewer: str,
+    verify_cmd: str,
+    test_pattern: str | None = None,
+    lint_cmd: str = "",
+    default_branch: str = "",
 ) -> None:
     path = target / "autoloop.toml"
     if path.exists():
@@ -235,30 +274,30 @@ def write_toml(
         return
     if test_pattern is None:
         test_pattern = infer_test_pattern(verify_cmd) or ""
-    path.write_text(
-        TOML_TEMPLATE.format(
-            repo=repo, reviewer=reviewer, verify_cmd=verify_cmd, test_pattern=test_pattern
-        )
-    )
+    text = render_toml(repo, reviewer, verify_cmd, test_pattern, lint_cmd, default_branch)
+    path.write_text(text, encoding="utf-8")
     print("  created autoloop.toml")
     if not test_pattern:
         print(f"  WARNING: {EMPTY_TEST_PATTERN_WARNING}")
         print("  pass --test-pattern GLOB to init, or edit autoloop.toml")
 
 
-def write_workflow(target: Path) -> None:
+def write_workflow(target: Path, ref: str = "main") -> None:
+    """Create the cleanup workflow, which installs autoloop from the branch or tag *ref*."""
     path = target / ".github" / "workflows" / "autoloop-cleanup.yml"
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         print("  workflow already exists, skipping (delete to regenerate)")
         return
-    path.write_text(WORKFLOW_TEMPLATE)
+    path.write_text(WORKFLOW_TEMPLATE.replace("/autoloop@main", f"/autoloop@{ref}"))
     print("  created .github/workflows/autoloop-cleanup.yml")
 
 
 def update_gitignore(target: Path) -> None:
     path = target / ".gitignore"
-    original = path.read_text() if path.exists() else ""
+    # Bytes, because text mode would rewrite CRLF line endings.
+    original = path.read_bytes().decode(errors="surrogateescape") if path.exists() else ""
+    newline = "\r\n" if "\r\n" in original else "\n"
     existing = {line.strip() for line in original.splitlines()}
     content = original
     for entry in GITIGNORE_ENTRIES:
@@ -266,11 +305,11 @@ def update_gitignore(target: Path) -> None:
             print(f"  .gitignore already has {entry}")
             continue
         if content and not content.endswith("\n"):
-            content += "\n"
-        content += entry + "\n"
+            content += newline
+        content += entry + newline
         print(f"  added {entry} to .gitignore")
     if content != original or not path.exists():
-        path.write_text(content)
+        path.write_bytes(content.encode(errors="surrogateescape"))
 
 
 def create_labels(repo: str, dry_run: bool = False) -> None:
@@ -394,14 +433,23 @@ DENY_LIST = [
 ]
 
 
+# Quoted text, an escaped character, or a separator between commands.
+_COMMAND_PART = re.compile(r"""("(?:[^"\\]|\\.)*"|'[^']*'|\\.)|&&|\|\||;""", re.DOTALL)
+
+
+def _split_command(cmd_string: str) -> list[str]:
+    """Split a compound command on && / || / ; outside quotes."""
+    parts, start = [], 0
+    for match in _COMMAND_PART.finditer(cmd_string):
+        if match[1] is None:
+            parts.append(cmd_string[start : match.start()])
+            start = match.end()
+    return [*parts, cmd_string[start:]]
+
+
 def _extract_command_prefixes(cmd_string: str) -> list[str]:
     """Split a compound command on && / || / ; and return Bash allowlist entries."""
-    parts: list[str] = []
-    for sep in ("&&", "||", ";"):
-        expanded: list[str] = []
-        for part in parts or [cmd_string]:
-            expanded.extend(part.split(sep))
-        parts = expanded
+    parts = _split_command(cmd_string)
 
     entries: list[str] = []
     for part in parts:
@@ -518,6 +566,23 @@ def check_checkout(target: Path, repo: str) -> list[str]:
     return []
 
 
+GENERATED_FILES = (
+    "autoloop.toml",
+    ".claude/settings.json",
+    ".github/workflows/autoloop-cleanup.yml",
+    ".gitignore",
+)
+
+
+def _print_file_plan(target: Path) -> None:
+    """Print what a real run would do with each file, without writing anything."""
+    print("\nPlan:")
+    for name in GENERATED_FILES:
+        # .gitignore is the only file that gets additions when it exists.
+        keep = name != ".gitignore" and (target / name).exists()
+        print(f"  [dry-run] {'keep the existing' if keep else 'write'} {name}")
+
+
 def run_init(
     repo: str,
     reviewer: str = "",
@@ -549,25 +614,21 @@ def run_init(
             print(f"  ok: top level of a checkout of {repo}")
         elif dry_run:
             print("  [dry-run] a real run would stop here; rerun from the repo root or use --force")
-            print("\nPlan:")
-            for name in (
-                "autoloop.toml",
-                ".claude/settings.json",
-                ".github/workflows/autoloop-cleanup.yml",
-                ".gitignore",
-            ):
-                print(f"  [dry-run] write {name}")
-            if not skip_labels:
-                create_labels(repo, dry_run=True)
-            create_review_queue_issue(repo, dry_run=True)
-            return
         else:
             print(
                 "\nNothing was changed. Run init from the top level of a checkout of"
                 f" {repo}, or pass --force to skip these checks."
             )
             raise SystemExit(1)
-        print()
+        if not dry_run:
+            print()
+
+    if dry_run:
+        _print_file_plan(target)
+        if not skip_labels:
+            create_labels(repo, dry_run=True)
+        create_review_queue_issue(repo, dry_run=True)
+        return
 
     print("Config:")
     write_toml(target, repo, reviewer, verify_cmd, test_pattern)
@@ -583,10 +644,10 @@ def run_init(
 
     if not skip_labels:
         print("\nLabels:")
-        create_labels(repo, dry_run=dry_run)
+        create_labels(repo)
 
     print("\nReview Queue:")
-    create_review_queue_issue(repo, dry_run=dry_run)
+    create_review_queue_issue(repo)
 
     print("\nDone! Next steps:")
     print("  1. Review autoloop.toml and .claude/settings.json")

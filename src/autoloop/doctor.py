@@ -41,6 +41,8 @@ class Check:
     name: str
     fn: Callable[[], tuple[bool | Literal["warn"], str]]
     fix_hint: str
+    # Reads a file that `autoloop setup` adds, so it can't pass until that pull request is merged.
+    reads_setup_files: bool = False
 
 
 @dataclass
@@ -335,15 +337,15 @@ def check_worktree_isolation(ctx: RepoContext) -> tuple[bool, str]:
     return True, f"Worktree isolation: enabled (implement runs in {resolved})"
 
 
-def check_verify_cmd(ctx: RepoContext) -> tuple[bool, str]:
-    """Run the repo's configured verify_cmd and report pass/fail."""
+def check_verify_cmd(ctx: RepoContext, cfg: AutoLoopConfig | None = None) -> tuple[bool, str]:
+    """Run the verify_cmd of *cfg*, or of the repo's autoloop.toml, and report pass/fail."""
     from autoloop.config import load_config
 
-    config_path = ctx.repo_dir / "autoloop.toml"
-    try:
-        cfg = load_config(config_path)
-    except Exception:
-        return False, "could not load autoloop.toml to read verify_cmd"
+    if cfg is None:
+        try:
+            cfg = load_config(ctx.repo_dir / "autoloop.toml")
+        except Exception:
+            return False, "could not load autoloop.toml to read verify_cmd"
 
     if not cfg.verify_cmd or not cfg.verify_cmd.strip():
         return True, "verify_cmd not set, skipping"
@@ -428,19 +430,27 @@ def check_lockfile_ignored(ctx: RepoContext) -> tuple[bool, str]:
     return True, f"{lock} is ignored and untracked"
 
 
-def get_checks(ctx: RepoContext, live: bool = False) -> list[Check]:
-    """Return the default set of doctor checks; live adds the paid run_claude probe."""
-    cfg = _load_cfg(ctx)
+def get_checks(
+    ctx: RepoContext, live: bool = False, planned: AutoLoopConfig | None = None
+) -> list[Check]:
+    """Return the default set of doctor checks; live adds the paid run_claude probe.
+
+    *planned* is the config of a repo whose autoloop.toml isn't merged yet.
+    """
+    cfg = planned or _load_cfg(ctx)
     checks = [
         Check(
             name="autoloop.toml",
             fn=lambda: check_autoloop_toml(ctx),
-            fix_hint='run "autoloop init" to generate it',
+            fix_hint='run "autoloop setup" to set up this repo, or "autoloop init" to only write '
+            "the files; if a setup pull request was merged, run git pull",
+            reads_setup_files=True,
         ),
         Check(
             name=".claude/settings.json",
             fn=lambda: check_claude_settings(ctx),
             fix_hint='run "autoloop init" to scaffold it, or create manually',
+            reads_setup_files=True,
         ),
         Check(
             name="claude CLI installed",
@@ -464,24 +474,27 @@ def get_checks(ctx: RepoContext, live: bool = False) -> list[Check]:
         ),
         Check(
             name="verify_cmd",
-            fn=lambda: check_verify_cmd(ctx),
+            fn=lambda: check_verify_cmd(ctx, planned),
             fix_hint='resolve the error above, then re-run "autoloop doctor"',
         ),
         Check(
             name="test_pattern",
             fn=lambda: check_test_pattern(ctx),
             fix_hint='set test_pattern in autoloop.toml (e.g. test_pattern = "*/tests/*")',
+            reads_setup_files=True,
         ),
         Check(
             name="Jev config",
             fn=lambda: check_jev(ctx),
             fix_hint="set the API key env var, or set jev.mode = 'off' in autoloop.toml",
+            reads_setup_files=True,
         ),
         Check(
             name=".autoloop.lock gitignored",
             fn=lambda: check_lockfile_ignored(ctx),
             fix_hint='run "autoloop init" or add .autoloop.lock to .gitignore; '
             'if tracked, run "git rm --cached .autoloop.lock"',
+            reads_setup_files=True,
         ),
         Check(
             name="default branch",
@@ -494,6 +507,7 @@ def get_checks(ctx: RepoContext, live: bool = False) -> list[Check]:
             fn=lambda: check_main_settings(ctx, cfg),
             fix_hint="commit .claude/settings.json with permissions.allow rules to the default "
             'branch, then run "git fetch origin"',
+            reads_setup_files=True,
         ),
         Check(
             name="claude --settings support",

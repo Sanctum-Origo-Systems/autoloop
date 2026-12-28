@@ -15,8 +15,10 @@ class TestTldrQuickstart:
         how_idx = README.index("## How It Works")
         assert tldr_idx < how_idx
 
-    def test_quickstart_includes_init(self):
-        assert "autoloop init" in README[: README.index("## Platform Support")]
+    def test_quickstart_shows_setup_and_not_init(self):
+        quickstart = README[: README.index("## Platform Support")]
+        assert "autoloop setup" in quickstart
+        assert "autoloop init" not in quickstart
 
     def test_quickstart_includes_doctor(self):
         assert "autoloop doctor" in README[: README.index("## Platform Support")]

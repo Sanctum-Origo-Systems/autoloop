@@ -205,6 +205,16 @@ def _origin_default_branch(repo_dir: Path) -> str:
     return default_branch_name(AutoLoopConfig(project_dir=str(repo_dir)))
 
 
+def fetch_branch(repo_dir: Path, branch: str) -> None:
+    """Fetch *branch* from origin, updating only origin/<branch>."""
+    # The explicit refspec updates origin/<branch> even in a single-branch clone.
+    _git(
+        repo_dir,
+        *("fetch", "--no-tags", "--no-recurse-submodules", "origin"),
+        f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
+    )
+
+
 def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
     """Fetch *branch*, updating only origin/<branch>, and read autoloop.toml from it.
 
@@ -213,18 +223,13 @@ def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
     autoloop.toml sets, or *branch* if it sets none. The models and max_story_points ignore
     environment variables.
     """
-    # The explicit refspec updates origin/<branch> even in a single-branch clone.
-    _git(
-        repo_dir,
-        *("fetch", "--no-tags", "--no-recurse-submodules", "origin"),
-        f"+refs/heads/{branch}:refs/remotes/origin/{branch}",
-    )
+    fetch_branch(repo_dir, branch)
     cfg = AutoLoopConfig(project_dir=str(repo_dir), default_branch=branch)
     content = RepoState(cfg).read(CONFIG_PATH)
     if content is None:
         raise UpgradeError(
             f"{CONFIG_PATH} not found on {default_branch_ref(cfg)}. "
-            "Run `autoloop init` to set up this repo, and merge the files it creates."
+            "Run `autoloop setup` to set up this repo, and merge the pull request it opens."
         )
     try:
         data = tomllib.loads(content.decode())
@@ -400,15 +405,16 @@ def deny_rules(state: RepoState) -> list[Result]:
     return changes + messages
 
 
-def _label_exists(cfg: AutoLoopConfig, name: str) -> bool:
-    """Return True if the repo has the label *name*. GitHub ignores case in label names."""
+def missing_labels(cfg: AutoLoopConfig) -> list[NewLabel]:
+    """Return autoloop's labels that the repo doesn't have. GitHub ignores case in label names."""
     # gh lists only 30 labels by default.
     cmd = ["gh", "label", "list", "--repo", cfg.repo, "--limit", "1000", "--json", "name"]
     output = _run(cmd, Path(cfg.project_dir)).stdout
     try:
-        return any(label["name"].casefold() == name.casefold() for label in json.loads(output))
+        existing = {label["name"].casefold() for label in json.loads(output)}
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         raise UpgradeError(f"could not read gh label list output: {exc}") from exc
+    return [NewLabel(*label) for label in LABELS if label[0].casefold() not in existing]
 
 
 def external_label(state: RepoState) -> list[Result]:
@@ -424,8 +430,7 @@ def external_label(state: RepoState) -> list[Result]:
         except ValueError as exc:
             message = f"can't be edited automatically: {exc}. Add this to {LABELS_KEY}:"
             results.append(Message(CONFIG_PATH, message, json.dumps(EXTERNAL_LABEL)))
-    if not _label_exists(state.cfg, EXTERNAL_LABEL):
-        results.append(next(NewLabel(*label) for label in LABELS if label[0] == EXTERNAL_LABEL))
+    results += [label for label in missing_labels(state.cfg) if label.name == EXTERNAL_LABEL]
     return results
 
 
