@@ -2,17 +2,22 @@
 
 Never deletes anything it can't prove is safe: dirty worktrees, open PRs, failed PR
 lookups and branches with commits not on origin/<default branch> are always kept.
+
+The one exception is a branch with the commits of a build that never got a PR. It is deleted
+when its issue is closed and its last commit is more than KEEP_FAILED_DAYS days old.
 """
 
 from __future__ import annotations
 
 import json
 import subprocess
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from autoloop.config import default_branch_ref
+from autoloop.unfinished import KEEP_FAILED_DAYS, get_unfinished_issue, has_no_own_commits
 
 if TYPE_CHECKING:
     from autoloop.config import AutoLoopConfig, RepoContext
@@ -141,14 +146,34 @@ def is_dirty(wt_path: Path) -> bool:
 
 def is_fully_merged(branch: str, ctx: RepoContext, cfg: AutoLoopConfig) -> bool:
     """True if every commit on *branch* is reachable from origin/<default branch>."""
-    base_ref = default_branch_ref(cfg)
-    result = _git(["rev-list", "--count", f"{base_ref}..refs/heads/{branch}"], ctx.repo_dir)
-    if result.returncode != 0:
-        return False
+    return has_no_own_commits(branch, default_branch_ref(cfg), ctx.repo_dir)
+
+
+def _is_issue_closed(number: int, cfg: AutoLoopConfig) -> bool:
+    """True only if GitHub says that the issue is closed."""
     try:
-        return int(result.stdout.strip()) == 0
-    except ValueError:
+        result = subprocess.run(
+            ["gh", "issue", "view", str(number), "--repo", cfg.repo, "--json", "state"],
+            capture_output=True,
+            text=True,
+        )
+        return result.returncode == 0 and json.loads(result.stdout)["state"] == "CLOSED"
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError, KeyError, TypeError):
         return False
+
+
+def is_expired(branch: str, issue_number: int, ctx: RepoContext, cfg: AutoLoopConfig) -> bool:
+    """True if nobody needs the commits of an unfinished build any more."""
+    # The newest date, not the one of the last commit: a commit can carry an old date.
+    result = _git(
+        ["rev-list", "--timestamp", f"{default_branch_ref(cfg)}..refs/heads/{branch}"],
+        ctx.repo_dir,
+    )
+    dates = [line.split()[0] for line in result.stdout.splitlines()]
+    if result.returncode != 0 or not dates:
+        return False
+    age_seconds = time.time() - max(map(int, dates))
+    return age_seconds > KEEP_FAILED_DAYS * 24 * 3600 and _is_issue_closed(issue_number, cfg)
 
 
 def delete_branch(branch: str, ctx: RepoContext) -> bool:
@@ -188,7 +213,9 @@ def _prune_worktree(
             True,
         )
 
-    drop_branch = state == "MERGED" or is_fully_merged(branch, ctx, cfg)
+    # An unfinished build's commits are in no PR. A PR found by the branch name is an older one.
+    in_merged_pr = state == "MERGED" and get_unfinished_issue(branch, ctx.repo_dir) is None
+    drop_branch = in_merged_pr or is_fully_merged(branch, ctx, cfg)
     if dry_run:
         outcome = "would remove" if drop_branch else "would remove worktree, keep branch"
         return PruneItem("worktree", name, outcome, f"PR {state}", would_remove=True), True
@@ -231,13 +258,21 @@ def _prune_branch(branch: str, ctx: RepoContext, cfg: AutoLoopConfig, dry_run: b
         return PruneItem("branch", branch, "kept (open PR)")
 
     pr_label = f"PR {state}" if state else "no PR"
-    if state != "MERGED" and not is_fully_merged(branch, ctx, cfg):
-        return PruneItem(
-            "branch",
-            branch,
-            "kept (needs human review)",
-            f"{pr_label}, commits not on {default_branch_ref(cfg)}",
-            needs_review=True,
+    unfinished_issue = get_unfinished_issue(branch, ctx.repo_dir)
+    in_merged_pr = state == "MERGED" and unfinished_issue is None
+    if not in_merged_pr and not is_fully_merged(branch, ctx, cfg):
+        may_expire = unfinished_issue is not None and state != "CLOSED"
+        if not may_expire or not is_expired(branch, unfinished_issue, ctx, cfg):
+            return PruneItem(
+                "branch",
+                branch,
+                "kept (needs human review)",
+                f"{pr_label}, commits not on {default_branch_ref(cfg)}",
+                needs_review=True,
+            )
+        pr_label += (
+            f", failed build, #{unfinished_issue} is closed, "
+            f"last commit more than {KEEP_FAILED_DAYS} days old"
         )
     if dry_run:
         return PruneItem("branch", branch, "would remove", pr_label, would_remove=True)

@@ -1931,7 +1931,7 @@ def test_create_branch_calls_in_order(monkeypatch):
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     branch = create_branch(issue)
@@ -1940,8 +1940,8 @@ def test_create_branch_calls_in_order(monkeypatch):
     assert calls[1] == ["git", "pull", "origin", "main"]
     assert calls[2][:4] == ["git", "push", "origin", "--delete"]
     assert branch in calls[2]
-    assert calls[3][0:3] == ["git", "checkout", "-B"]
-    assert branch in calls[3]
+    # Between these two, an earlier build's branch is looked up.
+    assert ["git", "checkout", "-B", branch] in calls[3:]
 
 
 def test_create_branch_succeeds_when_branch_already_exists(monkeypatch):
@@ -1952,7 +1952,7 @@ def test_create_branch_succeeds_when_branch_already_exists(monkeypatch):
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     branch = create_branch(issue)
@@ -1974,7 +1974,7 @@ def test_create_branch_ignores_remote_delete_failure(monkeypatch):
     def fake_run(cmd, **kwargs):
         if cmd[:4] == ["git", "push", "origin", "--delete"]:
             return type("R", (), {"returncode": 1, "stderr": "not found"})()
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     branch = create_branch(issue)
@@ -8555,7 +8555,7 @@ def test_create_branch_uses_repo_dir(monkeypatch, tmp_path):
     def fake_run(cmd, **kwargs):
         if "cwd" in kwargs:
             captured_cwds.append(kwargs["cwd"])
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     create_branch({"number": 1, "title": "Test"}, repo_dir=tmp_path)
@@ -8733,7 +8733,7 @@ def test_create_worktree_branch_resolves_worktree(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kwargs):
         calls.append((cmd, kwargs.get("cwd")))
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     resolved = []
 
@@ -8753,19 +8753,21 @@ def test_create_worktree_branch_resolves_worktree(monkeypatch, tmp_path):
 
 
 def test_cleanup_worktree_branch_removes_worktree_then_branch(monkeypatch, tmp_path):
-    """cleanup_worktree_branch removes the worktree before deleting the branch."""
+    """cleanup_worktree_branch removes the worktree before deleting a branch without commits."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path)
     wt_path = ctx.worktree_dir / "autoloop/42-test"
     calls = []
 
     def fake_run(cmd, **kwargs):
         calls.append((cmd, kwargs.get("cwd")))
-        return type("R", (), {"returncode": 0})()
+        stdout = "0\n" if cmd[:2] == ["git", "rev-list"] else ""
+        return type("R", (), {"returncode": 0, "stdout": stdout})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
-    cleanup_worktree_branch(ctx, wt_path, "autoloop/42-test")
+    assert cleanup_worktree_branch(ctx, wt_path, "autoloop/42-test") == ""
 
-    cmds = [cmd for cmd, _ in calls]
+    cmds = [cmd for cmd, _ in calls if cmd[:2] != ["git", "rev-list"]]
     assert cmds[0] == ["git", "worktree", "remove", "--force", str(wt_path)]
     assert cmds[1] == ["git", "branch", "-D", "autoloop/42-test"]
     assert cmds[2] == ["git", "push", "origin", "--delete", "autoloop/42-test"]
