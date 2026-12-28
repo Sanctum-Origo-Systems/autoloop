@@ -394,6 +394,7 @@ MUTATION_FIELDS = (
     "mutation_timeout",
     "mutation_threshold",
     "mutation_memory_limit",
+    "mutation_workers",
 )
 
 
@@ -478,6 +479,57 @@ def test_mutation_negative_memory_limit_raises(tmp_path):
     toml_path.write_text("[mutation]\nmemory_limit = -1\n")
     with pytest.raises(ValueError, match=r"mutation\.memory_limit"):
         load_config(toml_path)
+
+
+@pytest.mark.parametrize(
+    "toml",
+    ['repo = "acme-corp/widget"\n', "[mutation]\ntimeout = 30\n"],
+    ids=["no-table", "table-without-workers"],
+)
+def test_mutation_workers_defaults_to_one(tmp_path, toml):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(toml)
+    assert load_config(toml_path).mutation_workers == 1
+
+
+@pytest.mark.parametrize("workers", [1, 4])
+def test_mutation_workers_loads_unchanged(tmp_path, workers):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(f"[mutation]\nworkers = {workers}\n")
+    assert load_config(toml_path).mutation_workers == workers
+
+
+@pytest.mark.parametrize("workers", ["0", "-1", '"4"', "2.0", "2.5", "true", "false"])
+def test_mutation_invalid_workers_raises(tmp_path, workers):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(f"[mutation]\nworkers = {workers}\n")
+    with pytest.raises(ValueError, match=r"mutation\.workers must be an integer of 1 or more"):
+        load_config(toml_path)
+
+
+def test_mutation_several_workers_need_a_memory_limit(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text("[mutation]\nworkers = 2\nmemory_limit = 0\n")
+    with pytest.raises(ValueError, match="needs a memory limit") as excinfo:
+        load_config(toml_path)
+    assert "mutation.workers" in str(excinfo.value)
+    assert "mutation.memory_limit" in str(excinfo.value)
+
+
+def test_mutation_one_worker_loads_without_a_memory_limit(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text("[mutation]\nworkers = 1\nmemory_limit = 0\n")
+    config = load_config(toml_path)
+    assert config.mutation_workers == 1
+    assert config.mutation_memory_limit == 0
+
+
+def test_readme_describes_mutation_workers():
+    readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+    rows = [line for line in readme.splitlines() if line.startswith("| `mutation.workers` |")]
+    assert len(rows) == 1
+    for text in ("| `1` |", "integer of 1 or more", "`mutation.memory_limit`", "no effect yet"):
+        assert text in rows[0], text
 
 
 def test_readme_describes_mutation_memory_limit():

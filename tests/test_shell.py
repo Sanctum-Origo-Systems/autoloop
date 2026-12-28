@@ -1,4 +1,4 @@
-"""Tests for autoloop.shell: commands whose process group dies on timeout or memory limit."""
+"""Tests for autoloop.shell: commands whose process group dies on timeout, memory limit or stop."""
 
 from __future__ import annotations
 
@@ -7,13 +7,14 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from unittest.mock import patch
 
 import pytest
 
 from autoloop import shell
-from autoloop.shell import MemoryLimitExceeded, run_shell
+from autoloop.shell import CommandStopped, MemoryLimitExceeded, run_shell
 
 TIMEOUT = 2
 
@@ -356,3 +357,138 @@ class TestGroupRss:
     def test_reads_real_ps(self, capsys):
         assert shell._group_rss_kb(os.getpgrp()) > 1024
         assert capsys.readouterr().err == ""
+
+
+@pytest.fixture()
+def stop_after():
+    """Return a function giving an event that another thread sets once `wait_ready()` returns."""
+    threads = []
+
+    def start(wait_ready) -> threading.Event:
+        stop = threading.Event()
+
+        def set_when_ready():
+            wait_ready()
+            stop.set()
+
+        threads.append(threading.Thread(target=set_when_ready))
+        threads[-1].start()
+        return stop
+
+    yield start
+    for thread in threads:
+        thread.join()
+
+
+class TestStop:
+    @pytest.mark.parametrize("memory_limit", [0, 1000])
+    @pytest.mark.parametrize("timeout", [None, LONG_TIMEOUT])
+    @pytest.mark.parametrize("capture_output", [True, False], ids=["captured", "not-captured"])
+    def test_kills_group_and_reaps_shell(
+        self, orphan_probe, stop_after, tmp_path, memory_limit, timeout, capture_output
+    ):
+        start = time.monotonic()
+        with pytest.raises(CommandStopped, match="was stopped"):
+            run_shell(
+                f"echo $$ > shell.pid; {orphan_probe.command('grandchild', 'nosigterm')}",
+                cwd=tmp_path,
+                timeout=timeout,
+                capture_output=capture_output,
+                memory_limit=memory_limit,
+                stop=stop_after(orphan_probe.wait_started),
+            )
+        assert time.monotonic() - start < 15  # the probe sleeps for 30 seconds
+        # A killed process that nobody waited for could still be signalled.
+        with pytest.raises(ProcessLookupError):
+            os.kill(int((tmp_path / "shell.pid").read_text()), 0)
+        assert len(orphan_probe.pids()) == 2
+        assert orphan_probe.alive() == []
+
+    def test_stuck_ps_does_not_delay_the_stop(
+        self, fake_ps, orphan_probe, stop_after, tmp_path, capsys
+    ):
+        marker = tmp_path / "ps-ran"
+        env = fake_ps(f"echo ran > {shlex.quote(str(marker))}; exec sleep 20")
+        stopped_at = []
+
+        def wait_for_ps():
+            orphan_probe.wait_started()
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            stopped_at.append(time.monotonic())
+
+        with pytest.raises(CommandStopped):
+            run_shell(
+                orphan_probe.command("grandchild"),
+                cwd=tmp_path,
+                env=env,
+                timeout=None,
+                memory_limit=1000,
+                stop=stop_after(wait_for_ps),
+            )
+        assert time.monotonic() - stopped_at[0] < shell._PS_TIMEOUT_SECONDS / 4
+        assert marker.exists()
+        assert orphan_probe.alive() == []
+        assert capsys.readouterr().err == ""
+
+    @pytest.mark.parametrize("memory_limit", [0, 1000])
+    def test_already_set_event_never_runs_the_command(self, tmp_path, memory_limit):
+        stop = threading.Event()
+        stop.set()
+        with (
+            patch("autoloop.shell.subprocess.Popen", wraps=subprocess.Popen) as popen,
+            pytest.raises(CommandStopped),
+        ):
+            run_shell(
+                "touch marker", cwd=tmp_path, timeout=TIMEOUT, memory_limit=memory_limit, stop=stop
+            )
+        popen.assert_not_called()
+        assert not (tmp_path / "marker").exists()
+
+    def test_exception_is_not_a_timeout_or_memory_stop(self):
+        assert not issubclass(CommandStopped, (subprocess.TimeoutExpired, MemoryLimitExceeded))
+
+
+class TestUnsetStop:
+    """An event that is never set changes nothing."""
+
+    @pytest.mark.parametrize("memory_limit", [0, 1000])
+    @pytest.mark.parametrize("text", [True, False], ids=["text", "bytes"])
+    def test_result_matches_run_without_stop(self, tmp_path, memory_limit, text):
+        command = "echo out; echo err >&2; sleep 0.3; echo more; exit 3"
+        kwargs = {
+            "capture_output": True,
+            "text": text,
+            "cwd": tmp_path,
+            "timeout": LONG_TIMEOUT,
+            "memory_limit": memory_limit,
+        }
+        with_stop = run_shell(command, stop=threading.Event(), **kwargs)
+        assert vars(with_stop) == vars(run_shell(command, **kwargs))
+        assert with_stop.returncode == 3
+
+    @pytest.mark.parametrize("memory_limit", [0, 1000])
+    def test_timeout_reports_the_callers_timeout(self, orphan_probe, tmp_path, memory_limit):
+        with pytest.raises(subprocess.TimeoutExpired) as excinfo:
+            run_shell(
+                f"echo started; {orphan_probe.command('grandchild')}",
+                capture_output=True,
+                cwd=tmp_path,
+                timeout=TIMEOUT,
+                memory_limit=memory_limit,
+                stop=threading.Event(),
+            )
+        assert excinfo.value.timeout == TIMEOUT
+        assert excinfo.value.stdout == b"started\n"
+        assert orphan_probe.alive() == []
+
+    def test_memory_limit_still_applies(self, tmp_path):
+        with pytest.raises(MemoryLimitExceeded, match="over the 100 MB limit"):
+            run_shell(
+                _alloc_command(),
+                cwd=tmp_path,
+                timeout=LONG_TIMEOUT,
+                memory_limit=100,
+                stop=threading.Event(),
+            )
