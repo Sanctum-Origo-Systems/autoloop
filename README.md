@@ -681,16 +681,37 @@ Example workflow from your phone:
 | `eval.fixup_ignore` | `[]` | Glob patterns for shared files (e.g. `["docs/**", "*.lock"]`) that never count as fixups, in addition to the built-in ignore list |
 | `max_pr_review_rounds` | `3` | Max fixes when `--auto-fix` is used, each after a failed PR review. The last fix is reviewed too, so N allows up to N fixes and N + 1 reviews. Must be at least 1 |
 | `implement.isolation` | `"off"` | `"off"` — run in project directory (default). `"worktree"` — run in a persistent git worktree. See [Worktree Isolation](#worktree-isolation) |
-| `mutation.mode` | `""` | Empty (default) disables the changed-lines mutation stage. `"changed-lines"` (the only non-empty mode) mutates lines changed by the PR after the revert check passes. It needs a non-empty `test_pattern`. Surviving mutants and skipped (non-Python or unparsable) files are posted in the PR review comment. With `--auto-fix`, a retry after a threshold failure is asked to add a test that kills each survivor |
+| `mutation.mode` | `""` | Empty (default) disables the changed-lines mutation stage. `"changed-lines"` (the only non-empty mode) mutates lines changed by the PR after the revert check passes. It needs a non-empty `test_pattern`. Surviving and timed-out mutants and skipped (non-Python or unparsable) files are posted in the PR review comment. With `--auto-fix`, a retry after a threshold failure is asked to add a test that kills each survivor. See [Changed-Lines Mutation](#changed-lines-mutation) |
 | `mutation.test_cmd` | `""` | Test command run against each mutant. Empty falls back to `verify_cmd` |
 | `mutation.max_mutants` | `20` | Maximum number of mutants generated per run |
-| `mutation.timeout` | `120` | Timeout (seconds) for each mutant's test run |
+| `mutation.timeout` | `120` | Timeout (seconds) for each mutant's test run, and for the run on the unmutated code before them. A mutant over the limit is reported as timed out, neither killed nor survived. Set it to about three times what the tests normally take. See [Changed-Lines Mutation](#changed-lines-mutation) |
 | `mutation.memory_limit` | `4096` | Memory limit (MB) for each mutant's test run, applied to the combined memory of its process group. A mutant over the limit is stopped, counts as killed, and is named in the output. `0` turns the limit off; negative values are refused. Memory is polled about every 0.1 seconds, so it can overshoot the limit between polls, and by more on a busy machine, where each reading takes longer. A process that starts its own session is not counted |
-| `mutation.threshold` | `0` | Minimum mutation score (percent of mutants killed) required to pass. `0` is report-only: the score is reported but never fails the run |
+| `mutation.threshold` | `0` | Minimum mutation score (percent of mutants killed, leaving out timed-out ones) required to pass. Above `0`, a result that is not scored fails too. `0` is report-only: the score is reported but never fails the run |
 | `upgrade.skip` | `[]` (list of strings) | Steps that `autoloop upgrade` never runs in this repo (e.g. `["git-rm-rule"]`). Read from the default branch. An unknown name is an error that lists the valid ones. See [Upgrading](#upgrading) |
 | `triage_labels` | `["ready", "rejected", ...]` | Labels that indicate an issue has been triaged |
 
 All fields can be overridden by environment variables (e.g. `AUTOLOOP_IMPL_MODEL`, `AUTOLOOP_TIMEOUT`).
+
+## Changed-Lines Mutation
+
+With `[mutation] mode = "changed-lines"`, implement makes small changes (mutants) to the lines a PR changed and runs the tests against each one. A good test suite notices them. Each mutant has one of three outcomes:
+
+- **Killed:** the tests failed, or the run was stopped for going over `mutation.memory_limit`.
+- **Survived:** the tests passed, so nothing checks that line closely enough.
+- **Timed out:** the tests didn't finish within `mutation.timeout`. This is neither killed nor survived, because a slow machine gives the same result as an endless loop.
+
+The kill rate is `killed / (killed + survived)`. Timed-out mutants are listed separately and don't change it.
+
+**When a result is not scored.** The tests first run once on the unmutated code, with the same timeout and memory limit. The result is not scored, and no kill rate is shown, when:
+
+- that first run fails, times out or goes over the memory limit (no mutant runs then), or
+- at least 2 mutants timed out and they are more than a quarter of the mutants that ran.
+
+With `mutation.threshold` above `0`, a result that is not scored fails the gate. Implement then posts the reason on the issue and labels it `needs-human` without another attempt, because new code can't fix a timeout setting. With `threshold = 0` the build continues, and the PR comment says why the result was not scored. A single timed-out mutant never fails a build.
+
+**Choosing `mutation.timeout`.** Use about three times what `mutation.test_cmd` (or `verify_cmd`) takes on the machine that runs AutoLoop. If the first run takes more than half of the timeout, a warning gives the measured time and a value to set. A much higher value only makes mutants with an endless loop take longer.
+
+**Upgrading from v0.27.0 or earlier:** kill rates can drop, because timeouts no longer count as kills. If a `mutation.threshold` that used to pass now fails, check the timed-out mutants and the timeout first.
 
 ## Worktree Isolation
 
