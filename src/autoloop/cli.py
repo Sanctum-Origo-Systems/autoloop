@@ -38,8 +38,36 @@ def build_parser():
 
     subparsers = parser.add_subparsers(dest="command")
 
+    # setup
+    setup_parser = subparsers.add_parser(
+        "setup", help="Add autoloop to this repo: detect what it needs and open a pull request"
+    )
+    setup_parser.add_argument("--repo", help="GitHub owner/repo (default: the origin remote)")
+    setup_parser.add_argument(
+        "--verify-cmd", metavar="COMMAND", help="Command that runs your tests (default: detected)"
+    )
+    setup_parser.add_argument(
+        "--lint-cmd", metavar="COMMAND", help='Lint command (default: detected; "" for none)'
+    )
+    setup_parser.add_argument(
+        "--test-pattern", metavar="GLOB", help="Glob that matches test files (default: detected)"
+    )
+    setup_parser.add_argument(
+        "--reviewer", default="", help="GitHub username to assign pull requests to"
+    )
+    setup_parser.add_argument(
+        "--dry-run", action="store_true", help="Only show the plan, even with --yes"
+    )
+    setup_parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Never ask; stop with exit code 2 if something is unclear",
+    )
+
     # init
-    init_parser = subparsers.add_parser("init", help="Scaffold autoloop onto a new repo")
+    init_parser = subparsers.add_parser(
+        "init", help="Write autoloop's files into this folder, without opening a pull request"
+    )
     init_parser.add_argument("--repo", required=True, help="GitHub owner/repo")
     init_parser.add_argument("--reviewer", default="", help="GitHub username for PR reviews")
     init_parser.add_argument(
@@ -264,8 +292,8 @@ def main():
 
     from autoloop.config import RepoContext
 
-    # upgrade doesn't use the data dir, and creating a RepoContext can copy history files there.
-    needs_ctx = args.command not in ("init", "status", "upgrade")
+    # setup and upgrade don't use it here, and creating a RepoContext can copy history files.
+    needs_ctx = args.command not in ("init", "setup", "status", "upgrade")
     ctx = RepoContext(repo_dir=Path.cwd()) if needs_ctx else None
 
     if args.command == "init":
@@ -492,6 +520,20 @@ def main():
 
         cfg = load_config()
         sys.exit(prune_main(ctx, cfg, dry_run=args.dry_run))
+
+    elif args.command == "setup":
+        from autoloop.setup_repo import Options, run_setup
+
+        options = Options(
+            repo=args.repo,
+            verify_cmd=args.verify_cmd,
+            lint_cmd=args.lint_cmd,
+            test_pattern=args.test_pattern,
+            reviewer=args.reviewer,
+            dry_run=args.dry_run,
+            yes=args.yes,
+        )
+        sys.exit(run_setup(Path.cwd(), options))
 
     elif args.command == "upgrade":
         from autoloop.upgrade import run_upgrade
