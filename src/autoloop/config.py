@@ -219,6 +219,10 @@ _ENV_MAP: dict[str, tuple[str, type]] = {
 }
 
 
+class ConfigNotFoundError(FileNotFoundError):
+    """There is no autoloop.toml. The message tells the user what to do."""
+
+
 class RepoConfigError(ValueError):
     """`repo` is missing or isn't owner/name. The message tells the user what to do."""
 
@@ -233,11 +237,11 @@ def repo_problem(repo: object) -> str:
 
 
 @contextmanager
-def exit_on_repo_error() -> Iterator[None]:
-    """End the command with exit code 1 and only the message if `repo` can't be used."""
+def exit_on_config_error() -> Iterator[None]:
+    """End the command with exit code 1 and only the message if there is no usable config."""
     try:
         yield
-    except RepoConfigError as exc:
+    except (ConfigNotFoundError, RepoConfigError) as exc:
         print(exc, file=sys.stderr)
         sys.exit(1)
 
@@ -245,12 +249,15 @@ def exit_on_repo_error() -> Iterator[None]:
 def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoLoopConfig:
     """Load config with precedence: env vars > TOML file > dataclass defaults.
 
-    Raises FileNotFoundError when the resolved config path does not exist, and RepoConfigError
+    Raises ConfigNotFoundError when the resolved config path does not exist, and RepoConfigError
     when `repo` isn't owner/name. With require_repo=False, `repo` isn't checked.
     """
     config_path = path or Path.cwd() / "autoloop.toml"
     if not config_path.exists():
-        raise FileNotFoundError(f"Config file not found: {config_path}")
+        raise ConfigNotFoundError(
+            f"There is no {config_path}. Run autoloop from the folder that has it, or run"
+            " `autoloop setup` to add autoloop to this repo."
+        )
     config = AutoLoopConfig()
     config.project_dir = str(config_path.parent.resolve())
 

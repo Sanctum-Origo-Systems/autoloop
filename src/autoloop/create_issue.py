@@ -694,7 +694,7 @@ def build_issue(
 
 def main():
     from autoloop import __version__
-    from autoloop.config import RepoContext, exit_on_repo_error, load_config
+    from autoloop.config import RepoContext, exit_on_config_error, load_config
 
     parser = argparse.ArgumentParser(description="Create or edit a GitHub issue")
     parser.add_argument(
@@ -740,7 +740,7 @@ def main():
     args = parser.parse_args()
 
     # After parsing, so that --help and --version work without a valid config.
-    with exit_on_repo_error():
+    with exit_on_config_error():
         cfg = load_config()
     ctx = RepoContext(repo_dir=Path.cwd())
 

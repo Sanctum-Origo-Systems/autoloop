@@ -13,7 +13,7 @@ from autoloop.config import (
     RepoContext,
     default_branch_name,
     default_branch_ref,
-    exit_on_repo_error,
+    exit_on_config_error,
     load_config,
     repo_problem,
     touches_protected_path,
@@ -134,7 +134,7 @@ def test_env_var_overrides_all_mapped_fields(autoloop_toml, monkeypatch):
 
 
 def test_missing_toml_raises(tmp_path):
-    with pytest.raises(FileNotFoundError, match="Config file not found"):
+    with pytest.raises(FileNotFoundError, match="Run autoloop from the folder that has it"):
         load_config(tmp_path / "nonexistent.toml")
 
 
@@ -215,15 +215,15 @@ def test_repo_problem_accepts_owner_name(repo):
     assert repo_problem(repo) == ""
 
 
-def test_exit_on_repo_error_prints_only_the_message(capsys):
-    with pytest.raises(SystemExit) as exc, exit_on_repo_error():
+def test_exit_on_config_error_prints_only_the_message(capsys):
+    with pytest.raises(SystemExit) as exc, exit_on_config_error():
         raise RepoConfigError(REPO_NOT_SET)
     assert exc.value.code == 1
     assert capsys.readouterr() == ("", f"{REPO_NOT_SET}\n")
 
 
-def test_exit_on_repo_error_leaves_other_errors_alone():
-    with pytest.raises(ValueError, match="something else"), exit_on_repo_error():
+def test_exit_on_config_error_leaves_other_errors_alone():
+    with pytest.raises(ValueError, match="something else"), exit_on_config_error():
         raise ValueError("something else")
 
 
@@ -821,7 +821,7 @@ def test_load_config_resolves_from_cwd(tmp_path, monkeypatch):
 def test_load_config_no_path_missing_toml(tmp_path, monkeypatch):
     """load_config() raises FileNotFoundError when cwd has no autoloop.toml."""
     monkeypatch.chdir(tmp_path)
-    with pytest.raises(FileNotFoundError, match="Config file not found"):
+    with pytest.raises(FileNotFoundError, match="Run autoloop from the folder that has it"):
         load_config()
 
 
@@ -1666,3 +1666,30 @@ def test_default_branch_cache_not_shared_between_configs(tmp_path):
 def test_docs_documents_default_branch():
     settings = (Path(__file__).parent.parent / "docs" / "settings.md").read_text()
     assert '| `default_branch` | `""` (auto-detect) |' in settings
+
+
+@pytest.mark.parametrize(
+    "argv", [["triage"], ["implement"], ["review-pr", "5"], ["fix-pr", "5"], ["preflight"]]
+)
+def test_command_without_config_file_says_what_to_do(monkeypatch, tmp_path, capsys, argv):
+    """Regression: a folder without autoloop.toml ended every command in a traceback."""
+    from autoloop import cli
+
+    folder = tmp_path / "über — fox"
+    folder.mkdir()
+    monkeypatch.chdir(folder)
+    monkeypatch.setattr("sys.argv", ["autoloop", *argv])
+
+    def no_calls(*args, **kwargs):
+        raise AssertionError(f"called before the config was checked: {args}")
+
+    monkeypatch.setattr("subprocess.run", no_calls)
+    with pytest.raises(SystemExit) as exc:
+        cli.main()
+
+    assert exc.value.code == 1
+    err = capsys.readouterr().err
+    assert err == (
+        f"There is no {folder / 'autoloop.toml'}. Run autoloop from the folder that has it, or run"
+        " `autoloop setup` to add autoloop to this repo.\n"
+    )
