@@ -219,9 +219,9 @@ def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
     """Fetch *branch*, updating only origin/<branch>, and read autoloop.toml from it.
 
     The returned state's cfg only has the fields that name the repo (repo, project_dir and
-    default_branch), the models, max_story_points and upgrade_skip. default_branch is what
-    autoloop.toml sets, or *branch* if it sets none. The models and max_story_points ignore
-    environment variables.
+    default_branch), the models, max_story_points, impl_timeout and upgrade_skip.
+    default_branch is what autoloop.toml sets, or *branch* if it sets none. The models,
+    max_story_points and impl_timeout ignore environment variables.
     """
     fetch_branch(repo_dir, branch)
     cfg = AutoLoopConfig(project_dir=str(repo_dir), default_branch=branch)
@@ -250,6 +250,9 @@ def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
     if type(points) is not int:
         raise UpgradeError(f"max_story_points in {CONFIG_PATH} must be a whole number")
     cfg.max_story_points = points
+    # Only listed in the preview, so a value that isn't a whole number is no reason to stop.
+    if type(seconds := data.get("impl_timeout")) is int:
+        cfg.impl_timeout = seconds
     # The same precedence as load_config().
     cfg.repo = os.environ.get("AUTOLOOP_REPO") or data.get("repo", cfg.repo)
     cfg.default_branch = data.get("default_branch") or branch
@@ -679,7 +682,11 @@ def _add_to_json_list(text: str, key: str, rules: tuple[str, ...]) -> str:
 
 
 def _custom_settings(cfg: AutoLoopConfig) -> list[str]:
-    """Return a line for each model or size limit in autoloop.toml that differs from the default."""
+    """Return a line for each setting in autoloop.toml that may hold back a newer default.
+
+    These are the models and max_story_points if they differ from the default, and an
+    impl_timeout below it.
+    """
     defaults = AutoLoopConfig()
     lines = []
     for key in MODEL_KEYS:
@@ -694,6 +701,12 @@ def _custom_settings(cfg: AutoLoopConfig) -> list[str]:
         lines.append(
             f"max_story_points = {cfg.max_story_points}"
             f" (the default is now {defaults.max_story_points}; triage splits larger issues)"
+        )
+    # It also used to write 900.
+    if cfg.impl_timeout < defaults.impl_timeout:
+        lines.append(
+            f"impl_timeout = {cfg.impl_timeout}"
+            f" (the default is now {defaults.impl_timeout}; a build that takes longer is stopped)"
         )
     return lines
 

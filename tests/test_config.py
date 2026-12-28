@@ -80,7 +80,7 @@ def test_partial_toml_keeps_defaults(tmp_path, monkeypatch):
 
     assert config.triage_model == "haiku"
     assert config.impl_model == "claude-opus-5-6"
-    assert config.impl_timeout == 900
+    assert config.impl_timeout == 1800
     assert config.verify_cmd == "uv run pytest"
     assert config.lint_command == ""
     assert config.max_story_points == 5

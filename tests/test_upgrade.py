@@ -764,6 +764,24 @@ def test_own_max_story_points_is_left_alone(repo, monkeypatch, capsys, points, l
     assert out.endswith("Nothing to do.\n")
 
 
+@pytest.mark.parametrize(
+    ("seconds", "listed"),
+    [("900", True), ("1800", False), ("3600", False), ("900.5", False), ('"900"', False)],
+)
+def test_own_impl_timeout_is_left_alone(repo, monkeypatch, capsys, seconds, listed):
+    """init used to write 900. Only a limit below the default can stop a good build."""
+    monkeypatch.setenv("AUTOLOOP_TIMEOUT", "60")
+    _publish(repo, _settings([GIT_RM_RULE]), TOML + f"impl_timeout = {seconds}\n")
+
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+
+    out = capsys.readouterr().out
+    line = "    impl_timeout = 900 (the default is now 1800; a build that takes longer is stopped)"
+    assert (line in out.splitlines()) is listed
+    assert ("impl_timeout" in out) is listed
+    assert out.endswith("Nothing to do.\n")
+
+
 def test_max_story_points_must_be_a_whole_number(repo, monkeypatch, capsys):
     _publish(repo, _settings([GIT_RM_RULE]), TOML + 'max_story_points = "3"\n')
 
