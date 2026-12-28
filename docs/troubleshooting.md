@@ -6,7 +6,7 @@
 |---|---|
 | Triage says `rejected` | The issue is missing something, usually testable acceptance criteria. Read its comment, edit the issue, remove the label and run triage again. See [Writing good issues](writing-issues.md) |
 | `No more ready issues` | Run `autoloop triage`. If an issue is `ready` but skipped, look for a second label, an open PR that closes it, or a `Depends on:` line. See [If someone else is already on it](how-it-works.md#if-someone-else-is-already-on-it) and [Put issues in order](writing-issues.md#put-issues-in-order) |
-| `needs-human` on an issue or PR | autoloop stopped and needs you. The last comment says why. Fix that, remove the label and run it again |
+| `needs-human` on an issue or PR | autoloop stopped and needs you. The last comments say why, and [where the code of a failed build is](how-it-works.md#if-a-build-fails). Fix the cause, remove the label and run it again |
 | It says a Claude Code session is active | Close it, open it from the parent folder, or turn on [worktree isolation](how-it-works.md#worktree-isolation) |
 | The build is stopped at the time limit | Raise `impl_timeout`, or `test_timeout` if your tests are the slow part. See [Models and time limits](settings.md#models-and-time-limits) |
 | The build fails right away with a model error | Your `claude` is probably too old for that model. See [Prerequisites](../README.md#prerequisites) |

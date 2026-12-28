@@ -83,6 +83,8 @@ class FakeRepo:
             return _cp(cmd, stdout="".join(f"{b}\n" for b in self.branches))
         if sub[0] == "status":
             return _cp(cmd, stdout=" M src/app.py\n" if cwd in self.dirty else "")
+        if sub[0] == "config":  # no branch here holds a build that never got a PR
+            return _cp(cmd, 1)
         if sub[0] == "rev-list":
             base, branch = sub[-1].split("..refs/heads/")
             self.base_refs.append(base)

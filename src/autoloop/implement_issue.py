@@ -52,6 +52,12 @@ from autoloop.review_queue import (
     strip_markdown_code,
 )
 from autoloop.shell import run_shell
+from autoloop.unfinished import (
+    KEEP_FAILED_DAYS,
+    clear_unfinished,
+    has_no_own_commits,
+    mark_unfinished,
+)
 
 cfg = None
 
@@ -825,6 +831,36 @@ def targeted_issue_blocked(number: int) -> bool:
     return True
 
 
+def _branch_commit(branch: str, repo_dir: Path | None) -> str:
+    """Return the full ID of the last commit on the local *branch*, or "" if there is none."""
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def set_aside_earlier_build(branch: str, issue_number: int, repo_dir: Path | None = None) -> None:
+    """Rename a leftover *branch* that has commits of its own, so a new build can't drop them."""
+    commit = _branch_commit(branch, repo_dir)
+    if not commit or has_no_own_commits(branch, default_branch_ref(cfg), repo_dir):
+        return
+    # A short ID can belong to two commits, so fall back to the full one.
+    for commit_id in (commit[:7], commit):
+        name = f"{branch}-failed-{commit_id}"
+        found = _branch_commit(name, repo_dir)
+        if found == commit:
+            return
+        if not found:
+            break
+    # A rename also works while the branch is checked out in a worktree.
+    subprocess.run(["git", "branch", "-m", branch, name], cwd=repo_dir, check=True)
+    mark_unfinished(name, issue_number, repo_dir)
+    print(f"  Kept the earlier build of #{issue_number} as {name}")
+
+
 def create_branch(issue: dict, repo_dir: Path | None = None) -> str:
     """Create feature branch from the latest default branch, cleaning up any stale branch first."""
     branch = build_branch_name(issue)
@@ -836,7 +872,9 @@ def create_branch(issue: dict, repo_dir: Path | None = None) -> str:
         cwd=repo_dir,
         capture_output=True,
     )
+    set_aside_earlier_build(branch, issue["number"], repo_dir)
     subprocess.run(["git", "checkout", "-B", branch], cwd=repo_dir, check=True)
+    mark_unfinished(branch, issue["number"], repo_dir)
     return branch
 
 
@@ -851,7 +889,9 @@ def create_worktree_branch(issue: dict, ctx: RepoContext) -> tuple[str, Path]:
         cwd=ctx.repo_dir,
         capture_output=True,
     )
+    set_aside_earlier_build(branch, issue["number"], ctx.repo_dir)
     wt_path = resolve_working_dir(cfg.implement_isolation, ctx, branch)
+    mark_unfinished(branch, issue["number"], ctx.repo_dir)
     return branch, wt_path
 
 
@@ -1777,25 +1817,62 @@ def ensure_clean_main(repo_dir: Path | None = None):
     subprocess.run(["git", "pull", "--ff-only", "origin", base], cwd=repo_dir)
 
 
-def cleanup_branch(branch: str, repo_dir: Path | None = None):
-    """Delete failed branch locally and remotely."""
-    subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir)
-    subprocess.run(["git", "branch", "-D", branch], cwd=repo_dir)
+def _drop_failed_branch(branch: str, repo_dir: Path | None) -> str:
+    """Delete a failed build's *branch*, unless it has or may have commits of its own.
+
+    Returns the last commit of a branch that was kept, or "". A copy on the remote is deleted
+    in any case: the build never got as far as pushing it.
+    """
+    kept = ""
+    if has_no_own_commits(branch, default_branch_ref(cfg), repo_dir):
+        subprocess.run(["git", "branch", "-D", branch], cwd=repo_dir)
+    else:
+        kept = _branch_commit(branch, repo_dir)
     subprocess.run(
         ["git", "push", "origin", "--delete", branch],
         cwd=repo_dir,
         capture_output=True,
     )
+    return kept
 
 
-def cleanup_worktree_branch(ctx: RepoContext, wt_path: Path, branch: str):
-    """Remove a failed branch's worktree, then delete the branch locally and remotely."""
+def cleanup_branch(branch: str, repo_dir: Path | None = None) -> str:
+    """Leave a failed build's branch. Returns its last commit if it was kept, or ""."""
+    subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir)
+    return _drop_failed_branch(branch, repo_dir)
+
+
+def cleanup_worktree_branch(ctx: RepoContext, wt_path: Path, branch: str) -> str:
+    """Remove a failed build's worktree. Returns the branch's last commit if it was kept, or ""."""
     subprocess.run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=ctx.repo_dir)
-    subprocess.run(["git", "branch", "-D", branch], cwd=ctx.repo_dir)
+    return _drop_failed_branch(branch, ctx.repo_dir)
+
+
+def build_kept_branch_comment(number: int, branch: str, commit: str) -> str:
+    """Build the issue comment that says where the commits of a failed build are."""
+    return (
+        "**The code of this build is kept.** There is no pull request, but the agent had "
+        "already committed changes:\n\n"
+        f"- Branch: `{branch}`\n"
+        f"- Commit: `{commit}`\n\n"
+        "Both are only on the machine that ran the build. Nothing was pushed. To look at the "
+        "code, run this there, in the repo's folder:\n\n"
+        "```bash\n"
+        f"git log -p {default_branch_ref(cfg)}..{branch}\n"
+        f"git worktree add ../autoloop-{number} {branch}\n"
+        "```\n\n"
+        f"The next build of this issue starts again and renames the branch to "
+        f"`{branch}-failed-{commit[:7]}`. `autoloop prune` deletes it when the issue is closed "
+        f"and its last commit is more than {KEEP_FAILED_DAYS} days old."
+    )
+
+
+def post_kept_branch(number: int, branch: str, commit: str) -> None:
+    """Say on the issue, and in the log, where the commits of a failed build are."""
+    print(f"  Kept branch {branch} at {commit}")
+    comment = build_kept_branch_comment(number, branch, commit)
     subprocess.run(
-        ["git", "push", "origin", "--delete", branch],
-        cwd=ctx.repo_dir,
-        capture_output=True,
+        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", comment],
     )
 
 
@@ -2574,9 +2651,11 @@ def implement_single_issue(
                 ],
             )
             if use_worktree:
-                cleanup_worktree_branch(ctx, work_dir, branch)
+                kept_commit = cleanup_worktree_branch(ctx, work_dir, branch)
             else:
-                cleanup_branch(branch, repo_dir)
+                kept_commit = cleanup_branch(branch, repo_dir)
+            if kept_commit:
+                post_kept_branch(issue["number"], branch, kept_commit)
             log_run(
                 issue["number"],
                 False,
@@ -2610,6 +2689,9 @@ def implement_single_issue(
             repo_dir=work_dir,
             permission_denials=denials,
         )
+        if pr_number is not None:
+            # From here on, the state of the PR decides what happens to the branch.
+            clear_unfinished(branch, work_dir)
         if pr_number is not None and created_prs is not None:
             created_prs.append(
                 {
