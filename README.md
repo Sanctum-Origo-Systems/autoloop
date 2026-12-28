@@ -721,12 +721,12 @@ Copies hold tracked and untracked files, but no ignored ones such as `.venv/` or
 *Checks.* Before any mutant runs in a copy, AutoLoop checks that:
 
 - the unmutated tests pass in all copies at the same time, each within twice `mutation.timeout` and within `mutation.memory_limit`;
-- the tests load each mutated file from their own copy. With an editable install, for example, they may load it from the original repo. Mutants in such files run one at a time in the repo itself, and the output names the files;
+- the tests load each mutated file from their own copy, and only from there. With an editable install, for example, they may load it from the original repo, or a command they start may do so. Mutants in such files run one at a time in the repo itself, and the output names the files;
 - the tests fail when the mutated files are broken on purpose.
 
 If the first or last check fails, one worker is used and the output says why. A mutant that times out next to others is run again alone, and only that second result counts.
 
-These checks can't catch tests that clash only now and then, for example over a fixed port or a shared file or database. Such a clash can make a test fail and count a mutant as killed that should have survived. If kill rates differ between runs, or if your tests share anything outside the repo, use `mutation.workers = 1`.
+These checks can't notice a script that the tests run straight from the original repo by its full path. They also can't catch tests that clash only now and then, for example over a fixed port or a shared file or database. Such a clash can make a test fail and count a mutant as killed that should have survived. If kill rates differ between runs, or if your tests share anything outside the repo, use `mutation.workers = 1`.
 
 **Upgrading from v0.27.0 or earlier:** kill rates can drop, because timeouts no longer count as kills. If a `mutation.threshold` that used to pass now fails, check the timed-out mutants and the timeout first.
 

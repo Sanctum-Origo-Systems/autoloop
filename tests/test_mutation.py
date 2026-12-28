@@ -1372,7 +1372,7 @@ class TestControls:
         result = parallel.run(mutants)
         out = capsys.readouterr().out
         assert out.startswith("Using 1 mutation worker instead of 2: ")
-        assert "don't load the mutated files from their own copy: mod.py\n" in out
+        assert "don't load the mutated files from their own copy only: mod.py\n" in out
         assert parallel.directories() == {parallel.path}
         assert (result.killed, result.survived) == (2, 2)
         assert result == parallel.run(mutants, workers=1)
@@ -1391,12 +1391,30 @@ class TestControls:
         result = parallel.run(mutants)
         assert capsys.readouterr().out == (
             "Mutants in these files run one at a time, because the tests don't load the files "
-            "from their own copy: original.py\n"
+            "from their own copy only: original.py\n"
         )
         assert parallel.path not in parallel.directories("mod.py")
         assert parallel.directories("original.py") == {parallel.path}
         parallel.assert_repo_runs_were_alone()
         assert (result.killed, result.survived) == (2, 4)
+        assert result == parallel.run(mutants, workers=1)
+
+    def test_file_loaded_from_the_copy_and_from_the_original(self, parallel, capsys):
+        """Tests import the copy, and a command they start imports the installed original.
+
+        The command would never see a mutant in a copy, so a mutant only it notices would survive.
+        """
+        command = f"import sys; sys.path.insert(0, {str(parallel.path)!r}); {VALUE_CHECK.strip()}"
+        parallel.set_up(
+            "import subprocess, sys, mod\n"
+            f"sys.exit(subprocess.run([sys.executable, '-c', {command!r}]).returncode)\n"
+        )
+        mutants = _value_mutants(2, 3, 4, 0)
+        result = parallel.run(mutants)
+        assert "don't load the mutated files from their own copy only: mod.py" in (
+            capsys.readouterr().out
+        )
+        assert (result.killed, result.survived) == (2, 2)
         assert result == parallel.run(mutants, workers=1)
 
     def test_tests_that_need_the_same_lock(self, parallel, capsys, tmp_path):

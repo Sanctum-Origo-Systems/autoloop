@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import fnmatch
+import glob
 import math
 import os
 import re
@@ -337,15 +338,19 @@ def _test_run_failed(
     timeout: int,
     memory_limit: int = 0,
     stop: threading.Event | None = None,
+    bytecode_dir: Path | None = None,
 ) -> bool:
     """Run `command` with a fresh bytecode cache. Return True on non-zero exit.
 
+    With `bytecode_dir`, an empty directory, the bytecode of all imported files is kept there.
     Raises subprocess.TimeoutExpired if the run took longer than `timeout` seconds,
     MemoryLimitExceeded if it used more than `memory_limit` MB (0 = no limit), and
     CommandStopped if `stop` was set.
     """
     with tempfile.TemporaryDirectory(prefix="autoloop-pycache-") as pycache:
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": pycache}
+        if bytecode_dir:
+            env |= {"PYTHONDONTWRITEBYTECODE": "", "PYTHONPYCACHEPREFIX": str(bytecode_dir)}
         result = run_shell(
             command,
             stdout=subprocess.DEVNULL,
@@ -536,21 +541,41 @@ def _break_source(source: bytes) -> bytes:
     return b"".join([*lines[:index], statement, *lines[index:]])
 
 
-def _find_proven_files(files: list[str], copies: list[Path], config: AutoLoopConfig) -> list[str]:
-    """Run the unmutated tests in all copies at once; return the files they load from there.
+def _was_imported(path: Path, bytecode_dir: Path) -> bool:
+    """True if a run that kept its bytecode in `bytecode_dir` imported the file `path`."""
+    # Python repeats the source file's absolute path below the directory.
+    for source in {path.absolute(), path.resolve()}:
+        cache = bytecode_dir.joinpath(*source.parent.parts[1:])
+        if any(cache.glob(f"{glob.escape(source.stem)}.*.pyc")):
+            return True
+    return False
+
+
+def _find_proven_files(
+    files: list[str], repo_dir: Path, copies: list[Path], config: AutoLoopConfig
+) -> list[str]:
+    """Run the unmutated tests in all copies at once; return the files they load only from there.
 
     A line added to each file creates a marker when the file is loaded. The marker belongs to
-    one file in one copy. A file is proven only if its markers from all copies exist.
+    one file in one copy. A file is proven only if its markers from all copies exist, and if no
+    run also imported it from `repo_dir`: that part of the tests would never see a mutant.
 
     Raises _OneWorkerNeeded unless the tests pass in every copy.
     """
     timeout, memory_limit = config.mutation_timeout * 2, config.mutation_memory_limit
 
-    def find_problem(copy: Path, stop: threading.Event) -> str:
+    def find_problem(copy_number: int, stop: threading.Event) -> str:
         # Returned, not raised, so that the other runs can finish. Killing one could leave a
         # lock file behind that makes all later runs fail.
         try:
-            failed = _test_run_failed(_test_command(config), copy, timeout, memory_limit, stop)
+            failed = _test_run_failed(
+                _test_command(config),
+                copies[copy_number],
+                timeout,
+                memory_limit,
+                stop,
+                bytecode_dirs[copy_number],
+            )
         except subprocess.TimeoutExpired:
             return f"they don't finish within {timeout} seconds, twice `mutation.timeout`"
         except MemoryLimitExceeded:
@@ -558,6 +583,7 @@ def _find_proven_files(files: list[str], copies: list[Path], config: AutoLoopCon
         return "they fail" if failed else ""
 
     with tempfile.TemporaryDirectory(prefix="autoloop-markers-") as directory:
+        bytecode_dirs = [Path(directory, f"bytecode{number}") for number in range(len(copies))]
         markers: dict[str, list[Path]] = {file: [] for file in files}
         contents: dict[Path, bytes] = {}
         for file_number, file in enumerate(files):
@@ -570,12 +596,17 @@ def _find_proven_files(files: list[str], copies: list[Path], config: AutoLoopCon
                     line = f"\n__import__('io').open({ascii(str(marker))}, 'w').close()\n"
                     contents[target] = target.read_bytes() + line.encode()
         with _replaced_files(contents):
-            problems = _run_side_by_side(find_problem, copies, len(copies))
+            problems = _run_side_by_side(find_problem, list(range(len(copies))), len(copies))
         if problem := next(filter(None, problems), ""):
             raise _OneWorkerNeeded(
                 f"the unmutated tests don't pass side by side in separate copies: {problem}"
             )
-        return [file for file in files if all(marker.exists() for marker in markers[file])]
+        return [
+            file
+            for file in files
+            if all(marker.exists() for marker in markers[file])
+            and not any(_was_imported(repo_dir / file, found) for found in bytecode_dirs)
+        ]
 
 
 def _check_tests_notice_break(files: list[str], copy: Path, config: AutoLoopConfig) -> None:
@@ -600,7 +631,7 @@ def _run_in_copies(
     """Run mutants at the same time, each worker in a copy of the repo.
 
     Returns one outcome per mutant, or None if the mutant must run alone in `repo_dir`: the
-    tests don't load its file from the copies, or it timed out, perhaps only because other
+    tests don't load its file only from the copies, or it timed out, perhaps only because other
     tests were running. Raises _OneWorkerNeeded, before any mutant runs, if a control fails.
     """
     files = list(dict.fromkeys(m.file for m in mutants if _mutant_target(repo_dir, m.file)))
@@ -613,16 +644,16 @@ def _run_in_copies(
         except (MutationCopyError, OSError) as exc:
             raise _OneWorkerNeeded(f"the repo can't be copied ({exc})") from exc
 
-        proven = _find_proven_files(files, copies, config)
+        proven = _find_proven_files(files, repo_dir, copies, config)
         unproven = ", ".join(file for file in files if file not in proven)
         if not proven:
             raise _OneWorkerNeeded(
-                f"the tests don't load the mutated files from their own copy: {unproven}"
+                f"the tests don't load the mutated files from their own copy only: {unproven}"
             )
         if unproven:
             print(
                 "Mutants in these files run one at a time, because the tests don't load the "
-                f"files from their own copy: {unproven}"
+                f"files from their own copy only: {unproven}"
             )
         _check_tests_notice_break(proven, copies[0], config)
 
