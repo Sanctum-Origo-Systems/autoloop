@@ -686,6 +686,7 @@ Example workflow from your phone:
 | `mutation.max_mutants` | `20` | Maximum number of mutants generated per run |
 | `mutation.timeout` | `120` | Timeout (seconds) for each mutant's test run |
 | `mutation.memory_limit` | `4096` | Memory limit (MB) for each mutant's test run, applied to the combined memory of its process group. A mutant over the limit is stopped, counts as killed, and is named in the output. `0` turns the limit off; negative values are refused. Memory is polled about every 0.1 seconds, so it can overshoot the limit between polls, and by more on a busy machine, where each reading takes longer. A process that starts its own session is not counted |
+| `mutation.workers` | `1` | Number of mutants to test at the same time. Must be an integer of 1 or more; anything else (e.g. `0`, `"4"`, `2.0`, `true`) is refused. Above 1, `mutation.memory_limit` must not be `0`. This setting has no effect yet: mutants still run one at a time until the parallel runner (sub-issue 3 of #705) lands |
 | `mutation.threshold` | `0` | Minimum mutation score (percent of mutants killed) required to pass. `0` is report-only: the score is reported but never fails the run |
 | `upgrade.skip` | `[]` (list of strings) | Steps that `autoloop upgrade` never runs in this repo (e.g. `["git-rm-rule"]`). Read from the default branch. An unknown name is an error that lists the valid ones. See [Upgrading](#upgrading) |
 | `triage_labels` | `["ready", "rejected", ...]` | Labels that indicate an issue has been triaged |

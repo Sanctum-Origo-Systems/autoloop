@@ -144,6 +144,7 @@ class AutoLoopConfig:
     mutation_timeout: int = 120
     mutation_threshold: int = 0
     mutation_memory_limit: int = 4096
+    mutation_workers: int = 1
     # Names of `autoloop upgrade` steps that never run in this repo.
     upgrade_skip: list[str] = field(default_factory=list)
     project_dir: str = ""
@@ -372,6 +373,17 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
             "mutation.memory_limit must be 0 (off) or a positive number of MB, "
             f"got {config.mutation_memory_limit}"
         )
+    if "workers" in mutation:
+        workers = mutation["workers"]
+        # Not coerced with int(), which accepts "4", 2.5 and true. A bool is also an int.
+        if not isinstance(workers, int) or isinstance(workers, bool) or workers < 1:
+            raise ValueError(f"mutation.workers must be an integer of 1 or more, got {workers!r}")
+        if workers > 1 and config.mutation_memory_limit == 0:
+            raise ValueError(
+                f"mutation.workers = {workers} needs a memory limit: more than one worker "
+                "requires mutation.memory_limit above 0"
+            )
+        config.mutation_workers = workers
 
     config.upgrade_skip = parse_upgrade_skip(data)
 
