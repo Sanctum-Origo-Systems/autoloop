@@ -14,6 +14,7 @@ Config-driven AI pipeline for triaging and implementing GitHub issues.
   - `auto_close_parent.py` — close parent issues when all sub-issues complete
   - `fix_pr.py` — fix broken PRs (rebase, resolve conflicts, fix lint/test failures)
   - `init.py` — scaffold autoloop onto a new repo
+  - `upgrade.py`, `upgrade_toml.py`, `upgrade_workflow.py` — bring a repo set up earlier up to the installed version
   - `mcp_server.py` — MCP server for remote control
 - `tests/` — pytest test suite
 - `templates/` — CI workflow template
