@@ -12,6 +12,7 @@ from pathlib import Path
 from autoloop.config import AutoLoopConfig, RepoContext, default_branch_name
 from autoloop.jev import GATE_HIGH, GATE_LOW, JEV_POINTS, _in_middle_band, band_for
 from autoloop.jev_log import HUMAN_EDIT_WINDOW_DAYS, human_edited_within, load_run_history
+from autoloop.redact import publishable
 
 MIN_N = 20
 FOOTER_PREFIX = "---\n\n*Generated at "
@@ -1127,7 +1128,14 @@ def _close_superseded_report_prs(ctx: RepoContext, new_pr: int, new_branch: str)
     for number in superseded:
         try:
             result = subprocess.run(
-                ["gh", "pr", "close", str(number), "--comment", f"Superseded by #{new_pr}."],
+                [
+                    "gh",
+                    "pr",
+                    "close",
+                    str(number),
+                    "--comment",
+                    publishable(f"Superseded by #{new_pr}."),
+                ],
                 capture_output=True,
                 text=True,
                 cwd=repo_dir,
@@ -1215,7 +1223,7 @@ def _publish_via_pr(
                     "pr",
                     "create",
                     "--title",
-                    pr_title,
+                    publishable(pr_title),
                     "--body",
                     "Automated JEV report update.",
                 ],

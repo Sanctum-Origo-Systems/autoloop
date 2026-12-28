@@ -15,6 +15,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
 from autoloop.config import AutoLoopConfig, RepoContext, default_branch_name, default_branch_ref
+from autoloop.redact import publishable
 
 _PR_LIMIT = 500
 
@@ -1511,7 +1512,15 @@ def _publish_via_pr(
         pr_title = f"chore: update eval report ({date})"
         result = _run(
             ctx,
-            ["gh", "pr", "create", "--title", pr_title, "--body", "Automated eval report update."],
+            [
+                "gh",
+                "pr",
+                "create",
+                "--title",
+                publishable(pr_title),
+                "--body",
+                "Automated eval report update.",
+            ],
         )
         if result.returncode != 0:
             return f"Error: PR creation failed\n{result.stderr}"

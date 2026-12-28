@@ -100,6 +100,25 @@ With isolation on, implement's agent, verification, push and PR creation all run
 
 Start with `isolation = "off"` (default). Enable on one repo to validate, then default on once first-attempt rates hold.
 
+## What autoloop posts in public
+
+Issues, comments and pull requests can be public. autoloop cleans every text it posts there, such as test output, review findings, designs, denied commands and triage reasons. It replaces:
+
+- the values of environment variables with `***`, if they have at least 8 characters and the name contains `KEY`, `TOKEN`, `SECRET`, `PASSW` or `CREDENTIAL`, or `AUTH` or `PAT` as a whole word between underscores;
+- well-known tokens with `***`, wherever they come from: GitHub, GitLab, Anthropic, OpenRouter, OpenAI, Slack, AWS and Google keys, and what follows `Bearer`;
+- the user and password in a URL such as `postgres://user:password@host` with `***`. If an environment variable holds such a URL, its password is also replaced where it is shown alone;
+- your home folder with `~`, and your user name in pytest's temporary folder: `pytest-of-user`.
+
+Text that you wrote stays as it is. When autoloop changes the `Depends on` line in an issue, for example, it doesn't touch the rest.
+
+This is a safety net, not a guarantee. autoloop can't recognize:
+
+- an encoded secret, such as base64;
+- a password or an unusual token that your tests read from a file;
+- names of people, companies or servers.
+
+It also doesn't clean what an agent commits. Review that in the pull request, and don't give autoloop access to secrets it doesn't need.
+
 ## Where autoloop keeps its data
 
 Operational data (`run_history.jsonl`, `jev_decisions.jsonl`) is stored outside the repo tree in `~/.autoloop/<id>/`, keyed by git remote URL. This keeps operational data out of your working tree and supports multiple repos on the same machine.

@@ -46,7 +46,7 @@ from autoloop.mutation import (
     run_mutants,
 )
 from autoloop.prune import delete_branch, format_report, prune, remove_worktree
-from autoloop.redact import clean_output, code_block
+from autoloop.redact import clean_output, code_block, publishable
 from autoloop.review_queue import (
     parse_dependency_numbers,
     refresh_review_queue,
@@ -318,7 +318,9 @@ def _omit_heredoc_bodies(command: str) -> list[str]:
 
 def _shorten_denied_input(text: str) -> str:
     """Shorten a denied command or path to one line, without heredoc bodies."""
-    detail = "; ".join(line for line in _omit_heredoc_bodies(text) if line.strip())
+    # Clean before cutting: a secret that is cut in two is not recognized any more.
+    lines = _omit_heredoc_bodies(publishable(text))
+    detail = "; ".join(line for line in lines if line.strip())
     if len(detail) > _MAX_DENIAL_DETAIL_CHARS:
         detail = detail[:_MAX_DENIAL_DETAIL_CHARS] + " …"
     return detail
@@ -1047,7 +1049,7 @@ def post_design(number: int, design: str):
     """Post the implementation design as a comment on the issue."""
     comment = f"**{DESIGN_COMMENT_MARKER}**\n\n{design}"
     subprocess.run(
-        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", comment],
+        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", publishable(comment)],
     )
 
 
@@ -1099,15 +1101,15 @@ def post_timeout_failure(number: int, attempt: int, timeout_seconds: int):
     """Post timeout failure with actionable guidance as a comment on the issue."""
     comment = build_timeout_comment(attempt, timeout_seconds)
     subprocess.run(
-        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", comment],
+        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", publishable(comment)],
     )
 
 
 def post_attempt_failure(number: int, attempt: int, errors: str):
     """Post verification failure as a comment on the issue."""
-    comment = f"**AutoLoop Attempt {attempt} failed:**\n\n{code_block(errors[-2000:])}"
+    comment = f"**AutoLoop Attempt {attempt} failed:**\n\n{code_block(publishable(errors)[-2000:])}"
     subprocess.run(
-        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", comment],
+        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", publishable(comment)],
     )
 
 
@@ -1704,11 +1706,12 @@ def parse_review_response(text: str) -> tuple[bool, str]:
     """Parse the review verdict JSON into an (approved, feedback) pair."""
     data = _extract_review_json(text)
     if data is None:
+        excerpt = publishable(text)[:500]
         try:
             json.loads(text)
         except json.JSONDecodeError:
-            return False, f"Review response was not valid JSON:\n{text[:500]}"
-        return False, f"Review response was malformed:\n{text[:500]}"
+            return False, f"Review response was not valid JSON:\n{excerpt}"
+        return False, f"Review response was malformed:\n{excerpt}"
     if data.get("approved"):
         return True, data.get("summary", "") or ""
     issues = data.get("issues") or []
@@ -1900,7 +1903,7 @@ def post_kept_branch(number: int, branch: str, commit: str) -> None:
     print(f"  Kept branch {branch} at {commit}")
     comment = build_kept_branch_comment(number, branch, commit)
     subprocess.run(
-        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", comment],
+        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", publishable(comment)],
     )
 
 
@@ -1963,9 +1966,9 @@ def create_pr(
             "--repo",
             cfg.repo,
             "--title",
-            title,
+            publishable(title),
             "--body",
-            body,
+            publishable(body),
             "--head",
             branch,
             "--base",
@@ -2068,7 +2071,7 @@ def post_in_progress_comment(number: int):
         "this issue. It will open a PR when implementation is complete."
     )
     subprocess.run(
-        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", comment],
+        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", publishable(comment)],
     )
 
 
@@ -2270,7 +2273,7 @@ def run_auto_fix_loop(
         findings = _get_last_review_comment(pr_number, cfg.repo).replace(REVIEW_FAILURE_MARKER, "")
         findings = findings.strip()
     if findings:
-        body = code_block(findings[-2000:])
+        body = code_block(publishable(findings)[-2000:])
     else:
         body = "No review findings available."
     if no_change_round is not None:
@@ -2290,7 +2293,7 @@ def run_auto_fix_loop(
             "--repo",
             cfg.repo,
             "--body",
-            comment,
+            publishable(comment),
         ],
     )
     return False, None
@@ -2745,7 +2748,7 @@ def implement_single_issue(
                     "--repo",
                     cfg.repo,
                     "--body",
-                    build_integrity_comment(integrity),
+                    publishable(build_integrity_comment(integrity)),
                 ],
             )
         for change in integrity.changes:
@@ -2808,7 +2811,7 @@ def implement_single_issue(
                         "--repo",
                         cfg.repo,
                         "--body",
-                        build_protected_changes_comment(protected_changes),
+                        publishable(build_protected_changes_comment(protected_changes)),
                     ],
                 )
 
@@ -2824,7 +2827,7 @@ def implement_single_issue(
                     "--repo",
                     cfg.repo,
                     "--body",
-                    mutation_section,
+                    publishable(mutation_section),
                 ],
             )
 
@@ -2848,7 +2851,7 @@ def implement_single_issue(
                     "--repo",
                     cfg.repo,
                     "--body",
-                    comment,
+                    publishable(comment),
                 ],
             )
 

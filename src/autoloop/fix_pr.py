@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from autoloop.config import default_branch_name, default_branch_ref
+from autoloop.redact import publishable
 from autoloop.shell import run_shell
 
 if TYPE_CHECKING:
@@ -428,7 +429,7 @@ def force_push(branch: str, repo_dir: Path) -> bool:
 def post_pr_comment(pr_number: int, repo: str, message: str) -> None:
     """Post a comment on a GitHub PR."""
     subprocess.run(
-        ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", message],
+        ["gh", "pr", "comment", str(pr_number), "--repo", repo, "--body", publishable(message)],
         capture_output=True,
     )
 

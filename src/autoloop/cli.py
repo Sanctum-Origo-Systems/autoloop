@@ -596,7 +596,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
     import autoloop.implement_issue as impl
     from autoloop.claude_runner import run_claude
     from autoloop.config import RepoContext
-    from autoloop.redact import code_block
+    from autoloop.redact import code_block, publishable
 
     _zero_result = {
         "success": False,
@@ -812,7 +812,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
                     "--repo",
                     cfg.repo,
                     "--body",
-                    comment,
+                    publishable(comment),
                 ],
                 capture_output=True,
             )
@@ -848,7 +848,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
                     "--repo",
                     cfg.repo,
                     "--body",
-                    comment,
+                    publishable(comment),
                 ],
                 capture_output=True,
             )

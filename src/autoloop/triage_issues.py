@@ -20,6 +20,7 @@ from autoloop.claude_runner import ClaudeResult, extract_json_object, run_claude
 from autoloop.config import REVIEW_QUEUE_LABEL
 from autoloop.create_issue import build_issue_body
 from autoloop.implement_issue import detect_issue_type, parse_spec_references, read_conventions
+from autoloop.redact import publishable
 from autoloop.review_queue import (
     _DEPENDS_ON_RE,
     iter_markdown_segments,
@@ -1055,7 +1056,7 @@ def flag_duplicate(number: int, duplicates: list[dict], cfg: AutoLoopConfig, pri
             "--repo",
             cfg.repo,
             "--body",
-            f"**Auto-triage — needs-human (potential duplicate):**\n\n{dup_lines}",
+            publishable(f"**Auto-triage — needs-human (potential duplicate):**\n\n{dup_lines}"),
         ],
     )
 
@@ -1092,7 +1093,7 @@ def enrich_issue_with_files(number: int, files: list[dict], cfg: AutoLoopConfig)
     file_lines = "\n".join(f"- `{f['path']}` — {f['reason']}" for f in files)
     comment = f"**Auto-triage — File Discovery:**\n\nIdentified files to modify:\n{file_lines}"
     subprocess.run(
-        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", comment],
+        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", publishable(comment)],
     )
 
 
@@ -1119,7 +1120,7 @@ def reject_issue(number: int, reason: str, cfg: AutoLoopConfig):
             "--repo",
             cfg.repo,
             "--body",
-            f"**Auto-triage — Rejected:** {reason}",
+            publishable(f"**Auto-triage — Rejected:** {reason}"),
         ],
     )
 
@@ -1138,7 +1139,7 @@ def rewrite_issue_body(
 def apply_rewrite(number: int, body: str, cfg: AutoLoopConfig):
     """Update the issue body, drop the 'rejected' label, and note the auto-fix."""
     subprocess.run(
-        ["gh", "issue", "edit", str(number), "--repo", cfg.repo, "--body", body],
+        ["gh", "issue", "edit", str(number), "--repo", cfg.repo, "--body", publishable(body)],
     )
     subprocess.run(
         [
@@ -1191,7 +1192,7 @@ def approve_issue(number: int, priority: str, reason: str, cfg: AutoLoopConfig):
             "--repo",
             cfg.repo,
             "--body",
-            f"**Auto-triage — Ready ({priority}):** {reason}",
+            publishable(f"**Auto-triage — Ready ({priority}):** {reason}"),
         ],
     )
 
@@ -1300,9 +1301,9 @@ def create_sub_issues_by_step(
                 "--repo",
                 cfg.repo,
                 "--title",
-                step["title"],
+                publishable(step["title"]),
                 "--body",
-                body,
+                publishable(body),
                 *label_args,
             ],
             capture_output=True,
@@ -1391,7 +1392,7 @@ def redirect_dependents(
                 "--repo",
                 cfg.repo,
                 "--body",
-                build_dependency_rewrite_comment(parent, sub_issues),
+                publishable(build_dependency_rewrite_comment(parent, sub_issues)),
             ],
         )
         changed.append(issue["number"])
@@ -1442,7 +1443,7 @@ def decompose_issue(
             "--repo",
             cfg.repo,
             "--body",
-            comment,
+            publishable(comment),
         ],
     )
     step_to_issue = create_sub_issues_by_step(
@@ -1465,7 +1466,7 @@ def decompose_issue(
                 "--repo",
                 cfg.repo,
                 "--body",
-                build_sub_issue_summary_comment(number, sub_issues),
+                publishable(build_sub_issue_summary_comment(number, sub_issues)),
             ],
         )
         subprocess.run(
@@ -1479,8 +1480,10 @@ def decompose_issue(
                 "--reason",
                 "not planned",
                 "--comment",
-                f"Decomposed into {len(sub_issues)} sub-issues. "
-                "Closing parent — work continues in children.",
+                publishable(
+                    f"Decomposed into {len(sub_issues)} sub-issues. "
+                    "Closing parent — work continues in children."
+                ),
             ],
         )
 
@@ -1619,8 +1622,10 @@ def triage_issue(
                     "--repo",
                     cfg.repo,
                     "--body",
-                    "**Auto-triage — needs-human:** issue targets protected paths"
-                    f" ({', '.join(mentioned_files)}). Requires manual implementation.",
+                    publishable(
+                        "**Auto-triage — needs-human:** issue targets protected paths"
+                        f" ({', '.join(mentioned_files)}). Requires manual implementation."
+                    ),
                 ],
             )
             return results
@@ -1708,8 +1713,10 @@ def triage_issue(
                     "--repo",
                     cfg.repo,
                     "--body",
-                    f"**Auto-triage — needs-human:** decomposition depth {depth}"
-                    f" >= max {cfg.max_decomposition_depth}. Requires manual decomposition.",
+                    publishable(
+                        f"**Auto-triage — needs-human:** decomposition depth {depth}"
+                        f" >= max {cfg.max_decomposition_depth}. Requires manual decomposition."
+                    ),
                 ],
             )
         else:
