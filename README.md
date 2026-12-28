@@ -11,9 +11,9 @@ It works best on small, clear issues in a repo with good tests. It runs on macOS
 
 - **Python 3.13+**
 - **uv** (recommended): [install](https://docs.astral.sh/uv/getting-started/installation/) or use pip instead
-- **Node.js 22+**: required by Claude Code CLI
+- **Node.js 18+**: only needed to install the Claude Code CLI with `npm`, as below
 - **GitHub CLI (`gh`)**: [install](https://cli.github.com/) then run `gh auth login`
-- **Claude Code CLI (`claude`) v2.1.358 or later**: `npm install -g @anthropic-ai/claude-code@latest`, then check with `claude --version` (requires a Claude Max or Pro subscription)
+- **Claude Code CLI (`claude`) v2.1.358 or later**: `npm install -g @anthropic-ai/claude-code@latest`, then check with `claude --version` (requires a paid Claude plan or a Claude Console account; the free plan doesn't include Claude Code)
   - **Which Claude models you can use depends on the installed `claude` CLI version** (and your plan). autoloop passes `triage_model`, `impl_model` and `review_model` straight to `claude --model`, so a model newer than your CLI fails at run time. Upgrade the CLI before switching to a newer model.
   - The default `impl_model` (and `review_model`) is `claude-opus-5-6`, which is tested on CLI v2.1.358. Older CLIs such as 2.1.160 can't run it. Upgrade, or set `impl_model` in `autoloop.toml` to a model your CLI supports.
   - Implement runs pass permission rules with `--settings`, so the CLI must support that flag. `autoloop doctor` checks this.
