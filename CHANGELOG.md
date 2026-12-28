@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.28.0
+
+Fewer needless splits, and test checks that are faster and more honest. Triage now sizes an issue by its source lines and keeps issues whole that fit in one pull request. `mutation.workers` tests several mutants at once, each worker in its own copy of the repo. A mutant whose tests time out no longer counts as caught. The test guard compares the tests themselves instead of diff lines, and says on the pull request what it found and why.
+
+### Triage
+- fix: size issues by source lines, not tests or docs; the default `max_story_points` is 5 instead of 3; a sub-issue of up to 5 points is accepted at any depth; the prompt says when an issue is already part of a split; `autoloop upgrade` lists an old value under `Left alone` (#702) (written by hand, $0.41 review)
+
+### Changed-lines mutation
+- fix: timed-out mutants are listed separately and count neither as killed nor as survived; the tests run on the unmutated code first; a result with too many timeouts is not scored and fails a set threshold (#709) ($2.98)
+- feat: test several mutants at once with `mutation.workers` (default 1); the memory limit covers all workers together, and one worker is used, with the reason, when the tests can't safely run side by side (#706, #707, #708, PRs #713 and #714) ($1.43, $1.77 and $4.11)
+
+### Test guard
+- fix: compare the tests at the merge base and on the branch with `ast`; allow renames and setup changes that keep every check; flag weakened checks, skips, patched functions and changes outside tests; comment on the pull request with the reasons (#681, #696, #697, #698, #699, PR #711) (written by hand, $3.11 review)
+
+### CI
+- chore: AutoLoop's own repo allows its test suite 600 seconds instead of 300 (#714) (written by hand)
+
+### Docs
+- docs: README sections on choosing `mutation.timeout` and `mutation.workers`, and on what the test guard flags.
+- docs: README install examples and the `templates/autoloop-cleanup.yml` pin point at v0.28.0.
+
+Total: 4 PRs, $13.81 (2 built by AutoLoop, 2 written by hand)
+
 ## v0.27.0
 
 `autoloop upgrade` brings a repo that already uses AutoLoop in line with the installed version. Until now each release listed steps to do by hand, because `init` never rewrites an existing file. The new command finds what is missing, shows it, and after a yes opens one pull request with the changes. New permissions for agents are always shown first. It never edits the default branch or your checkout, only adds what is missing, and leaves your own choices alone.
