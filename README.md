@@ -19,8 +19,9 @@ Config-driven AI pipeline that triages GitHub issues, implements them via Claude
 ```bash
 uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.28.0
 cd your-repo
-autoloop init --repo your-org/your-repo --verify-cmd "npm test"
-autoloop doctor                           # verify environment
+autoloop setup                            # finds what it needs, asks, opens a PR
+# Merge that PR, then:
+git pull && autoloop doctor               # verify environment
 # Create a GitHub issue with a clear title and acceptance criteria
 autoloop triage --drain                   # evaluates and labels issues
 autoloop implement --auto-fix             # builds, reviews, fixes if needed
@@ -251,41 +252,59 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first, and co
 
 ## Quick Start (Local Mode)
 
-### 1. Initialize your repo
+### 1. Set up your repo
 
 ```bash
 cd ~/my-project
-autoloop init --repo owner/repo --reviewer your-github-username --verify-cmd "pytest"
+autoloop setup
 ```
 
-Run init from the top level of a clone of `owner/repo`. Before it changes anything, init checks that the current directory is the root of a git work tree and that `origin` points at `--repo` (HTTPS or SSH). If either check fails, it prints what it found and exits non-zero. Pass `--force` to skip the checks, for example before the remote exists. `--dry-run` reports the check result and prints the plan.
+Setup reads the repo's files on its default branch, shows what it found and what agents will be allowed to do, and asks before it changes anything:
 
-This creates three files:
+```
+Found
+  repo            example/fox      from the origin remote
+  default branch  main
+  test command    npm test         from package.json
+  lint command    npm run lint     from package.json
+  test files      src/**/*.test.*  matches 12 now
+
+Agents will be allowed to edit and delete files, commit, switch branches and run the two commands above.
+They can't push, call GitHub, reset or force-delete.
+...
+Open a pull request with this setup? [Y/n]
+```
+
+After a yes, it creates the labels and the pinned Review Queue issue on GitHub and opens a pull request from `chore/autoloop-setup`. It then runs `autoloop doctor`'s checks and your test command once. Your checkout and the default branch stay as they are. **Merge the pull request and run `git pull`**, because autoloop reads its files from there.
 
 | File | Purpose |
 |------|---------|
-| `autoloop.toml` | Pipeline configuration (models, timeouts, verify command) |
+| `autoloop.toml` | Pipeline configuration (models, timeouts, test and lint commands) |
+| `.claude/settings.json` | What agents may and may not do. If you have one, setup only adds what is missing and leaves out anything you blocked |
 | `.github/workflows/autoloop-cleanup.yml` | CI workflow that cleans labels and auto-closes parent issues on merge, and refreshes the Review Queue issue when a PR changes |
 | `.gitignore` | Adds `autoloop/run_history.jsonl` and `.autoloop.lock` |
 
-It also creates GitHub labels (`ready`, `rejected`, `in-progress`, etc.) used by the triage system.
+Setup asks if it finds no test command or more than one. It looks for a `test` script in `package.json`, pytest in `pyproject.toml`, a `test` target in a `Makefile`, `Cargo.toml` and `go.mod`. These flags answer for it:
 
-`test_pattern` is inferred from `--verify-cmd` (pytest, npm test, jest, vitest, mocha). For a custom verify script, pass `--test-pattern GLOB`, e.g. `--test-pattern "*/tests/*"` (fnmatch's `*` also matches `/`, so this matches tests in any top-level folder). If the pattern can't be inferred, init writes `test_pattern = ""` and warns: an empty pattern disables the test-file gate and the mutation gate.
+| Flag | Meaning |
+|------|---------|
+| `--verify-cmd` | Command that runs your tests |
+| `--lint-cmd` | Lint command (`""` for none) |
+| `--test-pattern` | Glob that matches test files, e.g. `"*/tests/*"`. In it, `*` also matches `/`. Empty disables the test-file and mutation gates |
+| `--repo` | GitHub `owner/repo`, if it can't be read from the `origin` remote |
+| `--reviewer` | GitHub username to assign PRs to |
+| `--dry-run` | Show the plan and stop |
+| `--yes` | Never ask. If something is unclear, setup changes nothing and exits with code 2 |
+
+If the push is refused because your GitHub token can't change workflows, run `gh auth refresh -s workflow` and then setup again.
+
+**`autoloop init`** writes the same files into the current folder instead, without detecting anything, committing or opening a pull request. Use it before the repo is on GitHub, or in scripts: `autoloop init --repo owner/repo --verify-cmd "pytest"`. It must run in the root of a clone whose `origin` is `--repo`, unless you pass `--force`.
 
 Operational data (`run_history.jsonl`, `jev_decisions.jsonl`) is stored outside the repo tree in `~/.autoloop/<id>/`, keyed by git remote URL. This keeps operational data out of your working tree and supports multiple repos on the same machine. Daily eval snapshots are stored in `~/.autoloop/<id>/eval_snapshots/`. Only published snapshots are committed to `autoloop/eval_snapshots/` together with `EVAL.md` (via PRs with `--publish --pr`). `eval --publish` compares against the last published snapshot and publishes only on a material change, so a no-change run leaves the working tree clean. Add `--force` to publish anyway, e.g. to roll out a fix to how metrics are calculated or formatted. If `chore/eval-<date>` already has an open PR, `--pr` adds the new commit to that PR. A stale local branch (merged, or with a merged or closed PR) is replaced. Any other existing branch gets a suffix (`-2`, `-3`, …). If publishing fails, `EVAL.md` and the snapshot are restored on `main`.
 
-Commit the generated files:
-
-```bash
-git add autoloop.toml .github/workflows/autoloop-cleanup.yml .gitignore
-git commit -m "feat: add autoloop pipeline"
-git push
-```
-
 ### Local Mode Notes
 
-- `autoloop init` scaffolds the required `.claude/settings.json` permissions.
-  If you skipped init, create one manually (see template).
+- `autoloop setup` adds the required `.claude/settings.json` permissions.
 - Session detection guards all commands that launch `claude -p`. If a conflict
   is detected, autoloop exits with a message. Launch your Claude Code session
   from the parent folder, or enable [worktree isolation](#worktree-isolation).
@@ -320,7 +339,7 @@ Implement runs pass `origin/main:.claude/settings.json` to `claude -p` via `--se
 
 `autoloop doctor --live` also runs a paid probe (off by default): it calls `claude -p` in a throwaway worktree of `origin/main` and passes if the agent can write and commit a file and its `git push` to a nonexistent remote is denied. The worktree and branch are removed afterwards, and the probe's cost is printed.
 
-Each check reports pass or fail with a fix suggestion. Exit code 0 if all pass, 1 if any fail. Run this once after `autoloop init` and again if implementations start failing unexpectedly.
+Each check reports pass or fail with a fix suggestion. Exit code 0 if all pass, 1 if any fail. Run this once after merging the setup pull request and again if implementations start failing unexpectedly.
 
 ### 3. Configure
 
@@ -389,7 +408,7 @@ Triage evaluates each untriaged issue and applies a label:
 | `rejected` | Missing required fields (autoloop attempts to auto-fix and re-triage once) |
 | `needs-human` | Touches protected paths or requires human judgment |
 
-If someone outside the project is working on an issue, add the `external` label yourself. Triage and batch `implement` runs then leave the issue alone. `autoloop init` creates the label and lists it in `triage_labels`. In a repo set up earlier, create the label and, if your `autoloop.toml` sets `triage_labels`, add `external` to that list.
+If someone outside the project is working on an issue, add the `external` label yourself. Triage and batch `implement` runs then leave the issue alone. `autoloop setup` creates the label and lists it in `triage_labels`. In a repo set up earlier, create the label and, if your `autoloop.toml` sets `triage_labels`, add `external` to that list.
 
 ### 6. Implement
 
@@ -435,7 +454,7 @@ The CI workflow triggers on `merge_group` events, so it works with GitHub's merg
 
 #### The Review Queue issue
 
-`autoloop init` creates a pinned issue labeled `review-queue`. Its body is the list of what to review next. autoloop rebuilds it from GitHub's live state each time, so merging PRs out of order never leaves it stale.
+`autoloop setup` creates a pinned issue labeled `review-queue`. Its body is the list of what to review next. autoloop rebuilds it from GitHub's live state each time, so merging PRs out of order never leaves it stale.
 
 **Open** lists every open PR in the repo, including hand-written ones, in review order. Each PR has one state:
 
@@ -905,7 +924,8 @@ The commands above backfill autoloop's own repo. For another repo, run the scrip
 
 | Command | Description |
 |---------|-------------|
-| `autoloop init` | Scaffold autoloop onto a new repo |
+| `autoloop setup` | Add autoloop to this repo: detect the test command and the rest, ask, and open a pull request |
+| `autoloop init` | Write autoloop's files into this folder, without opening a pull request |
 | `autoloop doctor` | Verify environment and configuration (`--live` adds a paid permission probe) |
 | `autoloop plan` | Create issues from a spec file |
 | `autoloop triage` | Triage untriaged issues |
