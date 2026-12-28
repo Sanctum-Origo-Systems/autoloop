@@ -17,6 +17,7 @@ import glob
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -29,6 +30,7 @@ from dataclasses import dataclass, field
 from enum import Enum, auto
 from pathlib import Path
 from queue import SimpleQueue
+from typing import IO
 
 from autoloop.config import AutoLoopConfig, default_branch_ref
 from autoloop.mutation_copies import MutationCopyError, mutation_copies, remove_leftover_copies
@@ -304,6 +306,9 @@ class MutationResult:
     `not_scored` says why the result can't be trusted, or is "" when it can. `kill_rate` is
     None for such a result, and when the only mutants that ran timed out. `warning` says that
     the unmutated tests come close to the timeout.
+
+    If the unmutated tests didn't pass, `test_output` is the end of their output, unchanged:
+    use `redact.clean_output` before publishing it. If they failed, `hint` says how to repeat it.
     """
 
     killed: int
@@ -316,6 +321,8 @@ class MutationResult:
     timed_out: list[Mutant] = field(default_factory=list)
     not_scored: str = ""
     warning: str = ""
+    test_output: str = field(default="", repr=False)
+    hint: str = ""
 
 
 def _mutant_target(repo_dir: Path, path: str) -> Path | None:
@@ -339,10 +346,12 @@ def _test_run_failed(
     memory_limit: int = 0,
     stop: threading.Event | None = None,
     bytecode_dir: Path | None = None,
+    output: IO[bytes] | None = None,
 ) -> bool:
     """Run `command` with a fresh bytecode cache. Return True on non-zero exit.
 
     With `bytecode_dir`, an empty directory, the bytecode of all imported files is kept there.
+    What the command prints goes to the file `output`, or is thrown away without it.
     Raises subprocess.TimeoutExpired if the run took longer than `timeout` seconds,
     MemoryLimitExceeded if it used more than `memory_limit` MB (0 = no limit), and
     CommandStopped if `stop` was set.
@@ -353,8 +362,8 @@ def _test_run_failed(
             env |= {"PYTHONDONTWRITEBYTECODE": "", "PYTHONPYCACHEPREFIX": str(bytecode_dir)}
         result = run_shell(
             command,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=output or subprocess.DEVNULL,
+            stderr=subprocess.STDOUT if output else subprocess.DEVNULL,
             cwd=repo_dir,
             env=env,
             timeout=timeout,
@@ -409,31 +418,75 @@ def _run_mutant(
     return _Outcome.KILLED if failed else _Outcome.SURVIVED
 
 
+# How much of the unmutated run's output is kept.
+_OUTPUT_TAIL_BYTES = 64 * 1024
+
+
+@dataclass(frozen=True)
+class _UnmutatedRun:
+    """What the tests did on the unmutated code.
+
+    If the tests didn't pass, `reason` says why no mutant can be scored, and `output` is the
+    end of what they printed. `hint` is set only if they failed. `warning` is set if they
+    passed but took more than half of the timeout.
+    """
+
+    reason: str = ""
+    warning: str = ""
+    output: str = ""
+    hint: str = ""
+
+
+def _repeat_hint(command: str) -> str:
+    """Say how the mutation test runs differ from the normal one, and how to repeat one."""
+    if re.search(r"[;&|()<>\n]", command):
+        # The variables must apply to every part of the command.
+        command = f"sh -c {shlex.quote(command)}"
+    return (
+        "The mutation check sets two variables that the normal test run doesn't, so that no "
+        "mutant is tested with old bytecode. To repeat this run:\n"
+        f'PYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX="$(mktemp -d)" {command}'
+    )
+
+
+def _read_tail(file: IO[bytes]) -> str:
+    """Return the last `_OUTPUT_TAIL_BYTES` of `file` as text, starting with a whole line."""
+    start = max(file.seek(0, os.SEEK_END) - _OUTPUT_TAIL_BYTES, 0)
+    file.seek(start)
+    tail = file.read(_OUTPUT_TAIL_BYTES)
+    if start and b"\n" in tail:
+        tail = tail.split(b"\n", 1)[1]
+    return tail.decode(errors="replace").strip()
+
+
 def _check_unmutated_run(
     command: str, repo_dir: Path, timeout: int, memory_limit: int
-) -> tuple[str, str]:
-    """Run the tests once on the unmutated code, under the same limits as a mutant.
-
-    Returns (reason, warning). `reason` says why no mutant can be scored, or is "" if the
-    tests passed. `warning` is set if they passed but took more than half of `timeout`.
-    """
+) -> _UnmutatedRun:
+    """Run the tests once on the unmutated code, under the same limits as a mutant."""
+    reason = hint = ""
     started = time.monotonic()
-    try:
-        failed = _test_run_failed(command, repo_dir, timeout, memory_limit)
-    except subprocess.TimeoutExpired:
-        unit = "second" if timeout == 1 else "seconds"
-        return f"the unmutated tests don't finish within {timeout} {unit} (`mutation.timeout`)", ""
-    except MemoryLimitExceeded:
-        return f"the unmutated tests use more than {memory_limit} MB (`mutation.memory_limit`)", ""
+    with tempfile.TemporaryFile(prefix="autoloop-output-") as output:
+        try:
+            if _test_run_failed(command, repo_dir, timeout, memory_limit, output=output):
+                reason, hint = "the unmutated tests fail", _repeat_hint(command)
+        except subprocess.TimeoutExpired:
+            unit = "second" if timeout == 1 else "seconds"
+            reason = (
+                f"the unmutated tests don't finish within {timeout} {unit} (`mutation.timeout`)"
+            )
+        except MemoryLimitExceeded:
+            reason = (
+                f"the unmutated tests use more than {memory_limit} MB (`mutation.memory_limit`)"
+            )
+        if reason:
+            return _UnmutatedRun(reason, output=_read_tail(output), hint=hint)
     elapsed = time.monotonic() - started
-    if failed:
-        return "the unmutated tests fail", ""
     if elapsed <= timeout / 2:
-        return "", ""
+        return _UnmutatedRun()
     suggested = math.ceil(elapsed * 3 / 10) * 10
-    return "", (
-        f"the unmutated tests took {elapsed:.1f} seconds, more than half of `mutation.timeout` "
-        f"({timeout}). Set `mutation.timeout` to {suggested}."
+    return _UnmutatedRun(
+        warning=f"the unmutated tests took {elapsed:.1f} seconds, more than half of "
+        f"`mutation.timeout` ({timeout}). Set `mutation.timeout` to {suggested}."
     )
 
 
@@ -719,15 +772,16 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
     memory_limit = config.mutation_memory_limit
     budget = max(config.mutation_max_mutants, 0)
     to_run = mutants[:budget]
-    not_scored = warning = ""
+    unmutated = _UnmutatedRun()
     if to_run:
-        not_scored, warning = _check_unmutated_run(
+        unmutated = _check_unmutated_run(
             _test_command(config), repo_dir, config.mutation_timeout, memory_limit
         )
+    not_scored = unmutated.reason
     if not_scored:
         to_run = []
-    if warning:
-        print(f"Warning: {warning}")
+    if unmutated.warning:
+        print(f"Warning: {unmutated.warning}")
     killed = 0
     survivors: list[Survivor] = []
     errored: list[Mutant] = []
@@ -772,5 +826,7 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
         errored=errored,
         timed_out=timed_out,
         not_scored=not_scored,
-        warning=warning,
+        warning=unmutated.warning,
+        test_output=unmutated.output,
+        hint=unmutated.hint,
     )

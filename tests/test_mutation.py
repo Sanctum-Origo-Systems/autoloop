@@ -776,10 +776,81 @@ class TestUnmutatedRun:
         with patch("autoloop.mutation.run_shell", side_effect=_ok) as run:
             run_mutants(_fake_mutants(1), repo, cfg)
         unmutated, mutant = (
-            (c.args, {k: v for k, v in c.kwargs.items() if k != "env"}) for c in run.call_args_list
+            (c.args, {k: v for k, v in c.kwargs.items() if k not in ("env", "stdout", "stderr")})
+            for c in run.call_args_list
         )
         assert unmutated == mutant
         assert (mutant[1]["timeout"], mutant[1]["memory_limit"]) == (7, 512)
+
+    @pytest.mark.parametrize("stream", ["stdout", "stderr"])
+    def test_keeps_the_output_and_says_how_to_repeat_the_run(self, repo, stream):
+        """Regression (#732): the output was thrown away, so nobody saw which test failed."""
+        _write(repo, "check.py", f"import sys\nprint('test_fox fails', file=sys.{stream})\n1 / 0\n")
+        command = _python("check.py")
+        result = run_mutants(_fake_mutants(1), repo, AutoLoopConfig(mutation_test_cmd=command))
+        assert result.not_scored == "the unmutated tests fail"
+        assert "test_fox fails" in result.test_output
+        assert "ZeroDivisionError" in result.test_output
+        assert result.hint.endswith(
+            f'\nPYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX="$(mktemp -d)" {command}'
+        )
+
+    @pytest.mark.parametrize("command", ["cd sub && ./check", "true; ./check", "cat x | ./check"])
+    def test_repeat_command_sets_the_variables_for_every_part(self, tmp_path, command):
+        (tmp_path / "sub").mkdir()
+        (tmp_path / "x").touch()
+        for folder in (tmp_path, tmp_path / "sub"):
+            _write(
+                folder, "check", "#!/bin/sh\necho $PYTHONDONTWRITEBYTECODE $PYTHONPYCACHEPREFIX\n"
+            )
+            (folder / "check").chmod(0o755)
+        repeat = mutation._repeat_hint(command).splitlines()[-1]
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PYTHON")}
+        out = subprocess.run(
+            repeat, shell=True, cwd=tmp_path, env=env, capture_output=True, text=True, check=True
+        ).stdout.split()
+        assert out[0] == "1"
+        assert Path(out[1]).is_dir()
+        Path(out[1]).rmdir()
+
+    def test_keeps_only_the_end_of_long_output(self, repo):
+        script = "import sys\nprint('START', 'x\\n' * 2_500_000)\nsys.exit('test_fox fails')\n"
+        _write(repo, "check.py", script)
+        cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"))
+        result = run_mutants(_fake_mutants(1), repo, cfg)
+        assert result.test_output.endswith("test_fox fails")
+        assert "START" not in result.test_output
+        assert len(result.test_output) <= mutation._OUTPUT_TAIL_BYTES
+
+    @pytest.mark.parametrize(
+        ("rest", "config", "reason"),
+        [
+            ("import time; time.sleep(60)", {"mutation_timeout": 2}, "don't finish within 2"),
+            (
+                "x = b'x' * (300 << 20); import time; time.sleep(60)",
+                {"mutation_memory_limit": 100},
+                "use more than 100 MB",
+            ),
+        ],
+        ids=["timeout", "memory"],
+    )
+    def test_a_stopped_run_keeps_the_output_so_far(self, repo, rest, config, reason):
+        _write(repo, "check.py", f"print('test_fox runs', flush=True)\n{rest}\n")
+        cfg = AutoLoopConfig(mutation_test_cmd=_python("check.py"), **config)
+        result = run_mutants(_fake_mutants(1), repo, cfg)
+        assert reason in result.not_scored
+        assert result.test_output == "test_fox runs"
+        assert result.hint == ""
+
+    def test_output_of_a_run_that_passes_is_not_kept(self, repo):
+        cfg = AutoLoopConfig(mutation_test_cmd="echo fine")
+        result = run_mutants(_fake_mutants(1), repo, cfg)
+        assert (result.test_output, result.hint) == ("", "")
+
+    def test_output_that_is_not_text(self, repo):
+        cfg = AutoLoopConfig(mutation_test_cmd=r"printf 'caf\351 fox'; exit 1")
+        result = run_mutants(_fake_mutants(1), repo, cfg)
+        assert result.test_output == "caf\ufffd fox"
 
     def test_skipped_when_budget_leaves_no_mutants(self, repo):
         with patch("autoloop.mutation.run_shell") as run:

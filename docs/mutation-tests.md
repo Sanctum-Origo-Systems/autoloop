@@ -24,6 +24,25 @@ The tests first run once on the unmutated code, with the same timeout and memory
 
 With `mutation.threshold` above `0`, a result that is not scored fails the gate. Implement then posts the reason on the issue and labels it `needs-human` without another attempt, because new code can't fix a timeout setting. With `threshold = 0` the build continues, and the PR comment says why the result was not scored. A single timed-out mutant never fails a build.
 
+### When the tests pass normally but fail here
+
+The first run differs from the normal test run (`verify_cmd`) in three ways:
+
+- It sets `PYTHONDONTWRITEBYTECODE=1`, and `PYTHONPYCACHEPREFIX` to an empty temporary folder, so that no mutant is tested with old bytecode. A test that expects `__pycache__` next to the source then fails, for example.
+- It uses `mutation.test_cmd`, if you set it.
+- `mutation.timeout` and `mutation.memory_limit` apply instead of `test_timeout`.
+
+The log shows the last 40 lines of the test output, and the comment the last 1,500 characters. If the tests failed, both also give the command that repeats the run with the two variables.
+
+### Private data in comments
+
+Comments can be public. Before AutoLoop puts test output in one, also when the normal tests fail, it replaces:
+
+- the values of environment variables with `KEY`, `TOKEN`, `SECRET` or `PASSWORD` in their name with `***`, if they have at least 8 characters;
+- the work folder with `.` and the home folder with `~`.
+
+This is a safety net, not a guarantee. AutoLoop can't recognize a secret that your tests read from a file, for example. The log on your machine shows the output of the first run unchanged.
+
 ## Choosing `mutation.timeout`
 
 Use about three times what `mutation.test_cmd` (or `verify_cmd`) takes on the machine that runs AutoLoop. If the first run takes more than half of the timeout, a warning gives the measured time and a value to set. A much higher value only makes mutants with an endless loop take longer.
