@@ -1,0 +1,115 @@
+# Setting up a repo
+
+First install what's listed under [Prerequisites](../README.md#prerequisites).
+
+- **macOS**: fully supported (local mode)
+- **Linux**: fully supported (local + unattended/VPS mode)
+- **Windows**: not supported
+
+## Install autoloop
+
+Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.29.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
+
+```bash
+uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@<tag>
+```
+
+Verify it worked:
+
+```bash
+autoloop version
+```
+
+With pip instead of uv:
+
+```bash
+pip install git+https://github.com/Sanctum-Origo-Systems/autoloop@<tag>
+```
+
+## Run setup
+
+```bash
+cd ~/my-project
+autoloop setup
+```
+
+Setup reads the repo's files on its default branch, shows what it found and what agents will be allowed to do, and asks before it changes anything:
+
+```
+Found
+  repo            example/fox      from the origin remote
+  default branch  main
+  test command    npm test         from package.json
+  lint command    npm run lint     from package.json
+  test files      src/**/*.test.*  matches 12 now
+
+Agents will be allowed to edit and delete files, commit, switch branches and run the two commands above.
+They can't push, call GitHub, reset or force-delete.
+...
+Open a pull request with this setup? [Y/n]
+```
+
+After a yes, it creates the labels and the pinned Review Queue issue on GitHub and opens a pull request from `chore/autoloop-setup`. It then runs `autoloop doctor`'s checks and your test command once. Your checkout and the default branch stay as they are. **Merge the pull request and run `git pull`**, because autoloop reads its files from there.
+
+| File | Purpose |
+|------|---------|
+| `autoloop.toml` | Pipeline configuration (models, timeouts, test and lint commands) |
+| `.claude/settings.json` | What agents may and may not do. If you have one, setup only adds what is missing and leaves out anything you blocked |
+| `.github/workflows/autoloop-cleanup.yml` | CI workflow that cleans labels and auto-closes parent issues on merge, and refreshes the Review Queue issue when a PR changes |
+| `.gitignore` | Adds `autoloop/run_history.jsonl` and `.autoloop.lock` |
+
+## Flags
+
+Setup asks if it finds no test command or more than one. It looks for a `test` script in `package.json`, pytest in `pyproject.toml`, a `test` target in a `Makefile`, `Cargo.toml` and `go.mod`. These flags answer for it:
+
+| Flag | Meaning |
+|------|---------|
+| `--verify-cmd` | Command that runs your tests |
+| `--lint-cmd` | Lint command (`""` for none) |
+| `--test-pattern` | Glob that matches test files, e.g. `"*/tests/*"`. In it, `*` also matches `/`. Empty disables the test-file and mutation gates |
+| `--repo` | GitHub `owner/repo`, if it can't be read from the `origin` remote |
+| `--reviewer` | GitHub username to assign PRs to |
+| `--dry-run` | Show the plan and stop |
+| `--yes` | Never ask. If something is unclear, setup changes nothing and exits with code 2 |
+
+If the push is refused because your GitHub token can't change workflows, run `gh auth refresh -s workflow` and then setup again.
+
+## Without a pull request: `autoloop init`
+
+`autoloop init` writes the same files into the current folder instead, without detecting anything, committing or opening a pull request. Use it before the repo is on GitHub, or in scripts: `autoloop init --repo owner/repo --verify-cmd "pytest"`. It must run in the root of a clone whose `origin` is `--repo`, unless you pass `--force`.
+
+Two more flags: `--dry-run` shows what it would write, and `--skip-labels` creates no labels on GitHub.
+
+## Check it with `autoloop doctor`
+
+```bash
+autoloop doctor
+```
+
+Checks that everything is set up correctly before your first run:
+
+```
+✓ autoloop.toml found and valid
+✓ .claude/settings.json found
+✓ claude CLI installed (v2.1.358)
+✓ claude CLI authenticated
+✓ gh CLI installed and authenticated
+✓ No active Claude Code session conflict
+✓ verify_cmd passes ("pytest" → exit 0)
+✓ test_pattern = "tests/*.py"
+✓ .autoloop.lock is ignored and untracked
+✓ default branch main (origin/main found)
+✓ origin/main:.claude/settings.json valid (12 allow rules)
+✓ claude CLI supports --settings
+✓ CLAUDE.md found
+```
+
+Doctor reports the default branch in use (`default_branch` from `autoloop.toml`, else `origin/HEAD`, else `main`) and fails if `origin/<branch>` does not exist. The examples here assume `main`.
+
+Implement runs pass `origin/main:.claude/settings.json` to `claude -p` via `--settings`. Doctor fails if that file can't be read or the installed CLI lacks `--settings`, because implement runs would then have no permission rules. It warns if `permissions.allow` is empty, warns if `test_pattern` is empty (the test-file and mutation gates are then off), and warns if the repo has no `CLAUDE.md` (triage and implement prompts then say so in place of the project conventions).
+
+`autoloop doctor --live` also runs a paid probe (off by default): it calls `claude -p` in a throwaway worktree of `origin/main` and passes if the agent can write and commit a file and its `git push` to a nonexistent remote is denied. The worktree and branch are removed afterwards, and the probe's cost is printed.
+
+Each check reports pass or fail with a fix suggestion. Exit code 0 if all pass, 1 if any fail. Run this once after merging the setup pull request and again if implementations start failing unexpectedly.
+
+Next: [write your first issue](writing-issues.md).

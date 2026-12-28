@@ -33,6 +33,7 @@ uv run pytest
 - Every new function gets a test, and every fix gets a regression test that fails without it.
 - Start the title with `fix:`, `feat:`, `docs:`, `test:`, `refactor:` or `chore:`, and end it with the issue number, e.g. `fix: read every dependency in a list (#123)`.
 - The core package uses only the Python standard library. Please ask before adding a dependency.
+- Documentation: the README is one page for new users. Details go in the page under `docs/` that they belong to, and a new setting goes in `docs/settings.md`.
 - If a change means that repos already using autoloop need an edit, such as a new label, permission rule or workflow line, add a step for it to `autoloop upgrade` in `src/autoloop/upgrade.py`, with a test. `autoloop init` never rewrites existing files.
 
 Run these before you push:

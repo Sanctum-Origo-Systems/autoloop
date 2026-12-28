@@ -1,0 +1,57 @@
+# Mutation tests
+
+A mutation test checks your tests: it plants a small bug and sees whether they notice. This is off by default. Turn it on in `autoloop.toml`:
+
+```toml
+[mutation]
+mode = "changed-lines"
+```
+
+With `[mutation] mode = "changed-lines"`, implement makes small changes (mutants) to the lines a PR changed and runs the tests against each one. A good test suite notices them. Each mutant has one of three outcomes:
+
+- **Killed:** the tests failed, or the run was stopped for going over `mutation.memory_limit`.
+- **Survived:** the tests passed, so nothing checks that line closely enough.
+- **Timed out:** the tests didn't finish within `mutation.timeout`. This is neither killed nor survived, because a slow machine gives the same result as an endless loop.
+
+The kill rate is `killed / (killed + survived)`. Timed-out mutants are listed separately and don't change it.
+
+## When a result is not scored
+
+The tests first run once on the unmutated code, with the same timeout and memory limit. The result is not scored, and no kill rate is shown, when:
+
+- that first run fails, times out or goes over the memory limit (no mutant runs then), or
+- at least 2 mutants timed out and they are more than a quarter of the mutants that ran.
+
+With `mutation.threshold` above `0`, a result that is not scored fails the gate. Implement then posts the reason on the issue and labels it `needs-human` without another attempt, because new code can't fix a timeout setting. With `threshold = 0` the build continues, and the PR comment says why the result was not scored. A single timed-out mutant never fails a build.
+
+## Choosing `mutation.timeout`
+
+Use about three times what `mutation.test_cmd` (or `verify_cmd`) takes on the machine that runs AutoLoop. If the first run takes more than half of the timeout, a warning gives the measured time and a value to set. A much higher value only makes mutants with an endless loop take longer.
+
+## Choosing `mutation.workers`
+
+With the default of `1`, mutants run one after the other. A higher value tests several at once, each worker in its own temporary copy of the repo. The results are meant to be the same, only faster. Start with `2`. Go up to the number of CPU cores divided by the number of cores one test run keeps busy: for tests that use a single core on an 8-core machine, that is at most `8`. If tests already use all cores (e.g. `pytest -n auto`), keep `1`. Before the first mutant, there are two extra rounds of test runs, so a few quick mutants gain little.
+
+Copies hold tracked and untracked files, but no ignored ones such as `.venv/` or `.env`. The test command must work without those, or one worker is used.
+
+### Memory
+
+All workers together stay within 75% of the available memory on Linux, or 50% of the physical memory elsewhere. AutoLoop starts at most that amount divided by `mutation.memory_limit` workers. With the default limit of 4096 MB, 2 workers need about 11 GB available on Linux. If fewer workers start than you asked for, set `mutation.memory_limit` closer to what your tests need. A container's own memory limit is not taken into account, so choose a lower value there. Each worker also needs at least 2 mutants.
+
+### Checks
+
+Before any mutant runs in a copy, AutoLoop checks that:
+
+- the unmutated tests pass in all copies at the same time, each within twice `mutation.timeout` and within `mutation.memory_limit`;
+- the tests load each mutated file from their own copy, and only from there. With an editable install, for example, they may load it from the original repo, or a command they start may do so. Mutants in such files run one at a time in the repo itself, and the output names the files;
+- the tests fail when the mutated files are broken on purpose.
+
+If the first or last check fails, one worker is used and the output says why. A mutant that times out next to others is run again alone, and only that second result counts.
+
+These checks can't notice a script that the tests run straight from the original repo by its full path. They also can't catch tests that clash only now and then, for example over a fixed port or a shared file or database. Such a clash can make a test fail and count a mutant as killed that should have survived. If kill rates differ between runs, or if your tests share anything outside the repo, use `mutation.workers = 1`.
+
+## If you upgraded from v0.27.0 or earlier
+
+Kill rates can drop, because timeouts no longer count as kills. If a `mutation.threshold` that used to pass now fails, check the timed-out mutants and the timeout first.
+
+All the settings are listed under [Mutation tests](settings.md#mutation-tests) in the settings reference.
