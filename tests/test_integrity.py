@@ -661,6 +661,32 @@ def test_ordinary_code_outside_a_test_is_not_flagged():
     assert _compare(BASE, code + BASE).violations == []
 
 
+@pytest.mark.parametrize(
+    "edit",
+    [
+        ("    assert x == 1\n", ""),
+        ("x == 1", "x == 2"),
+        ("def test_in", "def in"),
+        ("class TestIn", "class In"),
+    ],
+)
+@pytest.mark.parametrize("place", ["INNER = {}\n", "def test_a(run):\n    assert run({})\n"])
+def test_weaker_test_code_in_a_string_is_flagged(edit, place):
+    """Regression: the old scan of diff lines caught these."""
+    inner = "class TestIn:\n  def test_in(self):\n    assert x == 1\n"
+    old, new = (place.format(f'"""\\\n{text}"""') for text in (inner, _edit(inner, edit)))
+    _flagged(old, new)
+
+
+def test_removed_assertion_outside_a_test_is_flagged():
+    _flagged("assert VERSION == 3\n\n" + BASE, BASE)
+
+
+def test_deleted_test_in_an_uncollected_class_is_flagged():
+    old = "class Fox:\n    def test_a(self):\n        go()\n\n    x = 1\n"
+    _flagged(old, "class Fox:\n    x = 1\n", "Fox.test_a")
+
+
 def test_harmless_module_mark_is_listed():
     (change,) = _allowed(BASE, "pytestmark = pytest.mark.slow\n\n" + BASE)
     assert "mark" in change.reason

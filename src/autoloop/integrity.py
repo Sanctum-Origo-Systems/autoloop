@@ -75,6 +75,7 @@ _MUTATORS = frozenset(
     "append extend insert remove pop clear update setdefault add discard reset_mock "
     "configure_mock".split()
 )
+_TEST_LINE_RE = re.compile(r"\s*(assert[ (]|(async )?def test_|class Test)")
 # Names that change which tests pytest collects.
 _COLLECTION_NAMES = frozenset(
     {"collect_ignore", "collect_ignore_glob", "pytest_plugins", "__test__", "load_tests"}
@@ -385,6 +386,17 @@ def _targets(target: ast.AST, value: ast.AST | None, kind: str = "value"):
             yield from _targets(item, value, f"{kind} item {i}")
     elif isinstance(target, ast.Starred):
         yield from _targets(target.value, value, f"{kind} rest")
+
+
+def _test_lines(tree: ast.AST) -> Counter:
+    """Count the lines of test code inside the string constants of *tree*."""
+    return Counter(
+        line.strip()
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+        for line in node.value.splitlines()
+        if _TEST_LINE_RE.match(line)
+    )
 
 
 def _sets_part_of_an_object(stmt: ast.stmt) -> bool:
@@ -828,6 +840,13 @@ class _Comparison:
                 self.violation("", "changes an object outside a test, effect unknown", _code(stmt))
             elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
                 self.violation("", "new call outside a test, effect unknown", _code(stmt))
+        for text in before:
+            if before[text] and text.startswith("Assert("):
+                self.violation("", "assertion outside a test removed or changed")
+        # Tests that write other tests to a file keep their checks in strings.
+        lost = _test_lines(old.tree) - _test_lines(new.tree)
+        for line in lost:
+            self.violation("", "line of test code in a string removed or changed", line)
         calls = Counter(_dump(c) for c in old.outside_calls())
         for call in new.outside_calls():
             if calls[_dump(call)]:
@@ -932,7 +951,7 @@ class _Comparison:
         elif before.unit.is_test:
             more = f" ({candidates} tests could be its new name)" if candidates > 1 else ""
             self.violation(name, "test deleted, or renamed and changed" + more)
-        elif before.checks:
+        elif before.checks or before.node.name.startswith("test_"):
             self.violation(name, "helper with checks deleted, or renamed and changed")
 
     def _is_rename(self, before: _Body, after: _Body) -> bool:
