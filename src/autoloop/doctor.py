@@ -62,7 +62,7 @@ def check_autoloop_toml(ctx: RepoContext) -> tuple[bool, str]:
     try:
         load_config(config_path)
     except FileNotFoundError:
-        return False, "autoloop.toml not found"
+        return False, "autoloop.toml not found; run `autoloop setup` to add it"
     except RepoConfigError as exc:
         return False, str(exc)
     except Exception as exc:

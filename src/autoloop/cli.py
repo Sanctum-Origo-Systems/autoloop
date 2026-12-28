@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from autoloop import __version__
-from autoloop.config import exit_on_repo_error
+from autoloop.config import exit_on_config_error
 
 if TYPE_CHECKING:
     from autoloop.config import RepoContext
@@ -279,7 +279,7 @@ def build_parser():
     return parser
 
 
-@exit_on_repo_error()
+@exit_on_config_error()
 def main():
     parser = build_parser()
     args = parser.parse_args()
