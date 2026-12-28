@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.30.0
+
+Easier to start with. The README is now one page that leads from installing AutoLoop to merging a first pull request, and the details moved to short pages in `docs/`. Builds get 30 minutes instead of 15, because issues are split less since v0.28.0. A missing `autoloop.toml` or `repo` now gives a message that says what to do, and pull requests are no longer assigned to AutoLoop's maintainer when nobody is set.
+
+### Config
+- fix: refuse a config whose `repo` is missing, empty or not `owner/name`; it used to fall back to the maintainers' own repository; `autoloop doctor` shows it as a failed check, and the example paths in the prompts are neutral (#725, PR #726) ($4.67)
+- fix: a folder without `autoloop.toml` gives one message instead of a traceback (#727) (written by hand)
+- fix: `pr_reviewer` has no default, and pull requests have no assignee when it isn't set (#724) (written by hand)
+- fix: the default `impl_timeout` is 1800 seconds instead of 900; `autoloop upgrade` lists a lower value under `Left alone` (#720) (written by hand)
+
+### CI
+- chore: AutoLoop's own repo takes the changes from `autoloop upgrade`: agents can't use `gh`, and the cleanup workflow uses v0.29.0 (#721) (made by `autoloop upgrade`)
+
+### Docs
+- docs: one-page README for new users and 14 pages in `docs/`; a test checks the links and that every setting, command and flag is documented; the Node.js and Claude account requirements are corrected (#723) (written by hand)
+- docs: install examples and the `templates/autoloop-cleanup.yml` pin point at v0.30.0.
+
+Total: 6 PRs, $4.67 (1 built by AutoLoop, 4 written by hand, 1 made by `autoloop upgrade`)
+
 ## v0.29.0
 
 `autoloop setup` adds AutoLoop to a repo with one command. It reads the default branch, finds the repo, the test and lint commands and the test files, and asks only about what it can't work out. It shows what agents will be allowed to do before it asks, and after a yes it opens one pull request. Your checkout and the default branch stay as they are.
