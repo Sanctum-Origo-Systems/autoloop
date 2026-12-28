@@ -177,7 +177,7 @@ Create the label "external" on GitHub now, and open a pull request with the rest
 | `deny-rules` | Adds the `permissions.deny` rules that `autoloop init` writes, such as `Bash(git push*)`. One that would block something in your `permissions.allow` or `permissions.ask` is left out, and both rules are named |
 | `external-label` | Creates the `external` label, and adds it to `triage_labels` if `autoloop.toml` sets that list |
 | `fork-condition` | Adds the `if:` line that skips the `review-queue` job on pull requests from forks. A job with its own `if:` is left alone |
-| `workflow-pins` | Raises older `vX.Y.Z` pins of autoloop in the cleanup workflow to the installed version, once that is released. Pins on `main`, a branch or a commit stay |
+| `workflow-pins` | Raises older `vX.Y.Z` pins of autoloop in the cleanup workflow to the installed version, once that is released. Pins on `main`, a branch or a commit stay. If an old version is used in another form, it prints the install target to use |
 | `review-queue-job` | Prints the job to add by hand if the cleanup workflow has none |
 
 To turn a step off for a repo, name it in `autoloop.toml` on the default branch. An unknown name is an error that lists the valid ones:

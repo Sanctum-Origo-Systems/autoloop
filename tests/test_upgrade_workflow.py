@@ -182,7 +182,11 @@ def test_job_that_handles_forks_needs_nothing(condition):
 
 def test_workflow_from_init_needs_nothing():
     state = FakeState(WORKFLOW_TEMPLATE)
-    assert [step(state) for step in (fork_condition, workflow_pins, review_queue_job)] == [None] * 3
+    assert [fork_condition(state), workflow_pins(state), review_queue_job(state)] == [
+        None,
+        [],
+        None,
+    ]
 
 
 @pytest.mark.parametrize(
@@ -212,7 +216,8 @@ def test_fork_condition_by_hand(text, reason):
 
 
 def test_old_pins_are_raised():
-    change = workflow_pins(FakeState(OLD))
+    [change] = workflow_pins(FakeState(OLD))
+    assert [change] == workflow_pins(FakeState(OLD))
     assert change == NewPins(("v0.1.0", "v0.21.0"), (0, 27, 0))
     assert change.summary == ("pin v0.1.0, v0.21.0 -> v0.27.0 (2 places)",)
 
@@ -224,7 +229,7 @@ def test_old_pins_are_raised():
         f"-         run: {INSTALL}@v0.21.0\n",
         f"+         run: {INSTALL}@v0.27.0\n",
     ]
-    assert workflow_pins(FakeState(after)) is None
+    assert workflow_pins(FakeState(after)) == []
 
 
 def test_pin_summary_counts_places():
@@ -251,7 +256,7 @@ def test_pin_summary_counts_places():
 )
 def test_other_pins_are_left_alone(target):
     text = f"jobs:\n  a:\n    steps:\n      - run: {target}\n"
-    assert workflow_pins(FakeState(text)) is None
+    assert workflow_pins(FakeState(text)) == []
     assert raise_pins(text, (0, 27, 0)) == text
 
 
@@ -270,10 +275,10 @@ def test_other_ways_to_write_an_install_are_recognised(target):
 
 def test_pins_stay_when_the_installed_version_has_no_release(releases, monkeypatch):
     releases.clear()
-    assert workflow_pins(FakeState(OLD)) is None
+    assert workflow_pins(FakeState(OLD)) == []
     monkeypatch.setattr(upgrade, "__version__", "0.28.0.dev1")
     releases.append("0.28.0.dev1")
-    assert workflow_pins(FakeState(OLD)) is None
+    assert workflow_pins(FakeState(OLD)) == []
 
 
 @pytest.mark.parametrize(
@@ -291,6 +296,47 @@ def test_release_exists(monkeypatch, tmp_path, output, expected):
     assert upgrade._release_exists(tmp_path, VERSION) is expected
     url = "https://github.com/Sanctum-Origo-Systems/autoloop.git"
     assert calls == [("ls-remote", "--tags", url, "refs/tags/v0.27.0")]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "https://github.com/Sanctum-Origo-Systems/autoloop/archive/refs/tags/v0.9.0.tar.gz",
+        '"https://github.com/Sanctum-Origo-Systems/autoloop/archive/v0.9.0.zip"',
+        "https://github.com/Sanctum-Origo-Systems/autoloop@v0.9.0",
+    ],
+)
+def test_old_version_in_another_form_gives_the_install_target(target):
+    text = f"jobs:\n  a:\n    steps:\n      - run: pip install {target}\n"
+    [message] = workflow_pins(FakeState(text))
+    assert isinstance(message, Message)
+    assert message.paste == "git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.27.0"
+    assert raise_pins(text, (0, 27, 0)) == text
+    # Next to a pin that can be raised, both are reported.
+    both = workflow_pins(FakeState(f"{text}      - run: {INSTALL}@v0.9.0\n"))
+    assert both == [NewPins(("v0.9.0",), (0, 27, 0)), message]
+    for newer in ("0.27.0", "0.100.0"):
+        assert workflow_pins(FakeState(text.replace("0.9.0", newer))) == []
+
+
+def test_changes_are_applied_to_the_file_as_it_is_now(tmp_path):
+    """The two workflow steps edit the same file, and a person may have edited it too."""
+    file = tmp_path / WORKFLOW_PATH
+    file.parent.mkdir(parents=True)
+    [pins] = workflow_pins(FakeState(OLD))
+    file.write_text(OLD.replace("ubuntu-latest", "edited-later"))
+    for change in (pins, fork_condition(FakeState(OLD))):
+        change.apply(tmp_path)
+    after = file.read_text()
+    assert after.count("edited-later") == 2
+    assert after.count("@v0.27.0") == 2
+    assert after.count(CONDITION_LINE) == 1
+
+
+def test_condition_on_a_step_is_not_one_on_the_job():
+    text = OLD.replace("      - name: Install\n", "      - name: Install\n        if: always()\n")
+    assert fork_condition(FakeState(text)) == ForkCondition()
+    assert _diff(text, add_fork_condition(text)) == [f"+ {CONDITION_LINE}"]
 
 
 def test_parse_version():
@@ -325,7 +371,7 @@ def test_missing_job_gives_the_job_to_paste(pin, expected):
 
 def test_missing_workflow_gives_one_message():
     results = [step(FakeState(None)) for step in (fork_condition, workflow_pins, review_queue_job)]
-    assert results[:2] == [None, None]
+    assert results[:2] == [None, []]
     assert "is missing on the default branch" in results[2].text
     assert results[2].paste == "autoloop init --repo acme-corp/widget"
 

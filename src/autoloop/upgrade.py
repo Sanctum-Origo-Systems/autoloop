@@ -37,6 +37,7 @@ from autoloop.upgrade_workflow import (
     NewPins,
     find_job,
     handles_forks,
+    has_other_old_version,
     old_pins,
     parse_version,
     review_queue_paste,
@@ -462,15 +463,20 @@ def _release_exists(repo_dir: Path, version: str) -> bool:
     return bool(_git(repo_dir, "ls-remote", "--tags", url, f"refs/tags/v{version}"))
 
 
-def workflow_pins(state: RepoState) -> Result:
+def workflow_pins(state: RepoState) -> list[Result]:
     """Raise old version pins to the installed version, if that has been released."""
     text, target = _workflow(state), parse_version(__version__)
     if text is None or target is None:
-        return None
-    old = old_pins(text, target)
-    if not old or not _release_exists(Path(state.cfg.project_dir), __version__):
-        return None
-    return NewPins(tuple(old), target)
+        return []
+    old, other = old_pins(text, target), has_other_old_version(text, target)
+    if not (old or other) or not _release_exists(Path(state.cfg.project_dir), __version__):
+        return []
+    results: list[Result] = [NewPins(tuple(old), target)] if old else []
+    if other:
+        advice = "uses an older autoloop in a way that can't be edited automatically. Install this:"
+        paste = f"git+https://github.com/{AUTOLOOP_REPO}@v{__version__}"
+        results.append(Message(WORKFLOW_PATH, advice, paste))
+    return results
 
 
 def review_queue_job(state: RepoState) -> Result:
@@ -782,8 +788,9 @@ def _confirm(question: str) -> bool:
 def run_upgrade(repo_dir: Path, *, dry_run: bool = False, yes: bool = False) -> int:
     """Preview the upgrade of the repo at *repo_dir* and, once confirmed, open a pull request.
 
-    A missing label is created before that, so that a failure leaves nothing to undo. *yes* skips the question. *dry_run* stops after the preview, even with *yes*. Returns the
-    exit code.
+    A missing label is created first. If that fails, no pull request is opened; if the pull
+    request fails, the label stays. *yes* skips the question. *dry_run* stops after the preview,
+    even with *yes*. Returns the exit code.
     """
     try:
         state = load_state(repo_dir)

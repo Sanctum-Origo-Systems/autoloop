@@ -43,7 +43,7 @@ from autoloop.upgrade import (
     git_rm_rule,
     load_state,
 )
-from autoloop.upgrade_workflow import WORKFLOW_PATH
+from autoloop.upgrade_workflow import WORKFLOW_PATH, ForkCondition, NewPins
 
 TOML = 'repo = "acme-corp/widget"\n'
 RM_CHANGE = Change(SETTINGS_PATH, ALLOW_KEY, (GIT_RM_RULE,))
@@ -1403,3 +1403,46 @@ def test_readme_lists_every_step():
     readme = (Path(__file__).parent.parent / "README.md").read_text()
     documented = [name for name in upgrade.STEPS if f"| `{name}` | " in readme]
     assert documented == list(upgrade.STEPS)
+
+
+def test_list_entry_is_added_to_the_file_as_it_is_now(tmp_path):
+    """Another step may have edited the file after this one read it."""
+    file = tmp_path / "autoloop.toml"
+    file.write_text(LISTED.replace('"mine"', '"edited-later"') + "timeout = 5\n")
+    upgrade.TomlListEntry("triage_labels", "external").apply(tmp_path)
+    expected = LISTED_AFTER.replace('"mine"', '"edited-later"') + "timeout = 5\n"
+    assert file.read_text() == expected
+
+
+def test_edit_that_fails_the_toml_check_gives_text_to_paste(repo, commands, monkeypatch, capsys):
+    """The only list that can be edited is inside a string, so the parsed result would be wrong."""
+    toml = f'{TOML}note = """\ntriage_labels = ["x"]\n"""\ntriage_labels = [1]\n'
+    _publish(repo, UP_TO_DATE, toml)
+    assert _run_cli(monkeypatch, "--yes") == 0
+    out = capsys.readouterr().out
+    assert '\n    "external"\n' in out.partition("Needs a person:")[2]
+    assert "Will change" not in out
+    commands.assert_nothing_published()
+
+
+def test_all_kinds_of_change_are_shown_with_permissions_first():
+    changes = [
+        ForkCondition(),
+        upgrade.TomlListEntry("triage_labels", "external"),
+        NewPins(("v0.1.0",), (0, 2, 0)),
+        RM_CHANGE,
+    ]
+    preview = format_preview(AutoLoopConfig(default_branch="trunk"), changes)
+    body = format_pr_body(upgrade._file_changes(changes))
+    assert f"    add to permissions.allow: {GIT_RM_RULE}  {MORE_ACCESS}\n" in preview
+    assert body.startswith("## Permission changes\n")
+    for text in (preview, body.partition("## All changes")[2]):
+        positions = [text.index(change.summary[0]) for change in (RM_CHANGE, *changes[:3])]
+        assert positions[0] == min(positions)
+        assert text.count(WORKFLOW_PATH) == 1
+
+
+def test_workflow_change_alone_is_not_a_permission_change():
+    body = format_pr_body([ForkCondition()])
+    assert "Permission changes" not in body and MORE_ACCESS not in body
+    assert f"- `{WORKFLOW_PATH}`\n  - `{ForkCondition().summary[0]}`\n" in body

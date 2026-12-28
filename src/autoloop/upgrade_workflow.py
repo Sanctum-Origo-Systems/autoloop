@@ -23,6 +23,11 @@ _INSTALL = re.compile(
     rf"(git\+\S*?{re.escape(AUTOLOOP_REPO)}(?:\.git)?@)v(\d+)\.(\d+)\.(\d+)(?![\w.+-])",
     re.IGNORECASE,
 )
+# Another reference to a version of autoloop, such as the URL of a release archive.
+_OTHER_VERSION = re.compile(
+    rf"{re.escape(AUTOLOOP_REPO)}(?:\.git)?[@/#=]\S*?v?(\d+)\.(\d+)\.(\d+)(?=\.tar\.|\.zip|[\s\"']|$)",
+    re.IGNORECASE,
+)
 
 
 def _strip_comment(line: str) -> str:
@@ -174,6 +179,15 @@ def _old_pins(line: str, target: Version) -> list[re.Match]:
 def old_pins(text: str, target: Version) -> list[str]:
     """Return the version of every install line pinned below *target*, in order of appearance."""
     return [f"v{m[2]}.{m[3]}.{m[4]}" for line in text.split("\n") for m in _old_pins(line, target)]
+
+
+def has_other_old_version(text: str, target: Version) -> bool:
+    """Return True if *text* uses a version below *target* in a way that raise_pins() can't edit."""
+    return any(
+        (int(m[1]), int(m[2]), int(m[3])) < target
+        for line in text.split("\n")
+        for m in _OTHER_VERSION.finditer(_INSTALL.sub("", _strip_comment(line)))
+    )
 
 
 def raise_pins(text: str, target: Version) -> str:
