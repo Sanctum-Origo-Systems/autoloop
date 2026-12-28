@@ -83,6 +83,20 @@ The command exits 0 whether or not there is anything to do. It exits non-zero if
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
 
+### v0.30.0
+
+Install it, then run `autoloop upgrade` in each repo. It raises the version pins. One setting is worth changing by hand:
+
+- **`impl_timeout`:** the default is now 1800 seconds instead of 900. `autoloop init` and `autoloop setup` used to write `impl_timeout = 900` in `autoloop.toml`, and a value there still wins. `autoloop upgrade` lists it under `Left alone` but doesn't change it. Change it to 1800 or remove the line, because issues are split less since v0.28.0 and a larger build can need more than 15 minutes. It is only a ceiling. The same limit applies to reviews and to each step of `fix-pr`.
+
+Three things change without any setting:
+
+- **A config without a valid `repo` is refused.** Commands stop with a message and exit code 1 before they contact GitHub or start Claude. Set `repo = "owner/name"` in `autoloop.toml`, or the `AUTOLOOP_REPO` environment variable. `autoloop init` and `autoloop setup` always write it.
+- **A folder without `autoloop.toml`** gives a message that says what to do, instead of a traceback.
+- **Pull requests have no assignee unless `pr_reviewer` is set.**
+
+The README is now a single page. What it used to explain is in the other pages of this folder.
+
 ### v0.29.0
 
 Install it, then run `autoloop upgrade` in each repo. It raises the version pins, and nothing else changes in a repo that already uses autoloop.
