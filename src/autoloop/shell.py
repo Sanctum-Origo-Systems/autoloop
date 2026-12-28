@@ -114,6 +114,12 @@ def _group_rss_kb(
     return sum(rss for group, rss in rows if group == pgid)
 
 
+def group_memory_readable() -> bool:
+    """True if `memory_limit` can be enforced here. If not, a warning may be printed."""
+    # This process is in the group, so a total that was really read can't be 0.
+    return bool(_group_rss_kb(os.getpgrp()))
+
+
 def _communicate_within_memory(
     proc: subprocess.Popen,
     timeout: float | None,

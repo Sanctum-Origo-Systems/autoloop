@@ -686,7 +686,7 @@ Example workflow from your phone:
 | `mutation.max_mutants` | `20` | Maximum number of mutants generated per run |
 | `mutation.timeout` | `120` | Timeout (seconds) for each mutant's test run, and for the run on the unmutated code before them. A mutant over the limit is reported as timed out, neither killed nor survived. Set it to about three times what the tests normally take. See [Changed-Lines Mutation](#changed-lines-mutation) |
 | `mutation.memory_limit` | `4096` | Memory limit (MB) for each mutant's test run, applied to the combined memory of its process group. A mutant over the limit is stopped, counts as killed, and is named in the output. `0` turns the limit off; negative values are refused. Memory is polled about every 0.1 seconds, so it can overshoot the limit between polls, and by more on a busy machine, where each reading takes longer. A process that starts its own session is not counted |
-| `mutation.workers` | `1` | Number of mutants to test at the same time. Must be an integer of 1 or more; anything else (e.g. `0`, `"4"`, `2.0`, `true`) is refused. Above 1, `mutation.memory_limit` must not be `0`. This setting has no effect yet: mutants still run one at a time until the parallel runner (sub-issue 3 of #705) lands |
+| `mutation.workers` | `1` | Number of mutants to test at the same time. Must be an integer of 1 or more; anything else (e.g. `0`, `"4"`, `2.0`, `true`) is refused. Above 1, `mutation.memory_limit` must not be `0`. Fewer workers start if there are few mutants or too little memory, or if the tests can't safely run side by side; the output then says why. See [Changed-Lines Mutation](#changed-lines-mutation) |
 | `mutation.threshold` | `0` | Minimum mutation score (percent of mutants killed, leaving out timed-out ones) required to pass. Above `0`, a result that is not scored fails too. `0` is report-only: the score is reported but never fails the run |
 | `upgrade.skip` | `[]` (list of strings) | Steps that `autoloop upgrade` never runs in this repo (e.g. `["git-rm-rule"]`). Read from the default branch. An unknown name is an error that lists the valid ones. See [Upgrading](#upgrading) |
 | `triage_labels` | `["ready", "rejected", ...]` | Labels that indicate an issue has been triaged |
@@ -711,6 +711,22 @@ The kill rate is `killed / (killed + survived)`. Timed-out mutants are listed se
 With `mutation.threshold` above `0`, a result that is not scored fails the gate. Implement then posts the reason on the issue and labels it `needs-human` without another attempt, because new code can't fix a timeout setting. With `threshold = 0` the build continues, and the PR comment says why the result was not scored. A single timed-out mutant never fails a build.
 
 **Choosing `mutation.timeout`.** Use about three times what `mutation.test_cmd` (or `verify_cmd`) takes on the machine that runs AutoLoop. If the first run takes more than half of the timeout, a warning gives the measured time and a value to set. A much higher value only makes mutants with an endless loop take longer.
+
+**Choosing `mutation.workers`.** With the default of `1`, mutants run one after the other. A higher value tests several at once, each worker in its own temporary copy of the repo. The results are meant to be the same, only faster. Start with `2`. Go up to the number of CPU cores divided by the number of cores one test run keeps busy: for tests that use a single core on an 8-core machine, that is at most `8`. If tests already use all cores (e.g. `pytest -n auto`), keep `1`. Before the first mutant, there are two extra rounds of test runs, so a few quick mutants gain little.
+
+Copies hold tracked and untracked files, but no ignored ones such as `.venv/` or `.env`. The test command must work without those, or one worker is used.
+
+*Memory.* All workers together stay within 75% of the available memory on Linux, or 50% of the physical memory elsewhere. AutoLoop starts at most that amount divided by `mutation.memory_limit` workers. With the default limit of 4096 MB, 2 workers need about 11 GB available on Linux. If fewer workers start than you asked for, set `mutation.memory_limit` closer to what your tests need. A container's own memory limit is not taken into account, so choose a lower value there. Each worker also needs at least 2 mutants.
+
+*Checks.* Before any mutant runs in a copy, AutoLoop checks that:
+
+- the unmutated tests pass in all copies at the same time, each within twice `mutation.timeout` and within `mutation.memory_limit`;
+- the tests load each mutated file from their own copy. With an editable install, for example, they may load it from the original repo. Mutants in such files run one at a time in the repo itself, and the output names the files;
+- the tests fail when the mutated files are broken on purpose.
+
+If the first or last check fails, one worker is used and the output says why. A mutant that times out next to others is run again alone, and only that second result counts.
+
+These checks can't catch tests that clash only now and then, for example over a fixed port or a shared file or database. Such a clash can make a test fail and count a mutant as killed that should have survived. If kill rates differ between runs, or if your tests share anything outside the repo, use `mutation.workers = 1`.
 
 **Upgrading from v0.27.0 or earlier:** kill rates can drop, because timeouts no longer count as kills. If a `mutation.threshold` that used to pass now fails, check the timed-out mutants and the timeout first.
 

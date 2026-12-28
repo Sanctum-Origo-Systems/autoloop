@@ -528,8 +528,12 @@ def test_readme_describes_mutation_workers():
     readme = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
     rows = [line for line in readme.splitlines() if line.startswith("| `mutation.workers` |")]
     assert len(rows) == 1
-    for text in ("| `1` |", "integer of 1 or more", "`mutation.memory_limit`", "no effect yet"):
+    for text in ("| `1` |", "integer of 1 or more", "`mutation.memory_limit`"):
         assert text in rows[0], text
+    assert "no effect yet" not in rows[0]
+    section = readme.split("**Choosing `mutation.workers`.**")[1].split("\n## ")[0]
+    for text in ("75% of the available memory", "50% of the physical memory", "only now and then"):
+        assert text in section, text
 
 
 def test_readme_describes_mutation_memory_limit():

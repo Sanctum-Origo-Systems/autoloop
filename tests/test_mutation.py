@@ -6,8 +6,11 @@ import ast
 import os
 import py_compile
 import shlex
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -1039,3 +1042,558 @@ class TestUnappliableMutant:
         assert not (repo / "missing.py").exists()
         assert (repo.parent / "outside.py").read_text() == "x = 0\n"
         assert _snapshot(repo) == before
+
+
+# --- Parallel mutants ---
+
+# Fails for a VALUE of 3 or more.
+VALUE_CHECK = "import mod\nassert mod.VALUE < 3\n"
+
+
+def _value_mutant(source: str, file: str = "mod.py") -> Mutant:
+    return Mutant(file, MODULE_PLACEHOLDER, 1, source.strip().replace("\n", "; "), source)
+
+
+def _value_mutants(*values: int, file: str = "mod.py") -> list[Mutant]:
+    return [_value_mutant(f"VALUE = {value}\n", file) for value in values]
+
+
+def _mtimes(repo: Path) -> dict[str, int]:
+    """Map the repo's files and directories, except git's own, to when they last changed."""
+    paths = [repo, *(p for p in repo.rglob("*") if ".git" not in p.relative_to(repo).parts)]
+    return {str(p): p.stat().st_mtime_ns for p in paths}
+
+
+class ParallelRepo:
+    """A repo whose mutants can run in parallel, and a record of where each one ran."""
+
+    def __init__(self, path: Path, temp: Path):
+        self.path = path
+        self.temp = temp
+        # The mutant, the directory it ran in, and when that run started and ended.
+        self.runs: list[tuple[Mutant, Path, float, float]] = []
+
+    def set_up(self, check: str, **files: str) -> None:
+        """Commit check.py and one module per keyword argument (default: mod.py)."""
+        _write(self.path, "check.py", check)
+        for name, source in (files or {"mod": "VALUE = 1\n"}).items():
+            _write(self.path, f"{name}.py", source)
+        _commit(self.path)
+
+    def run(self, mutants: list[Mutant], workers: int = 2, **config) -> mutation.MutationResult:
+        """Run the mutants, then check that the repo is unchanged and no copy is left."""
+        self.runs.clear()
+        before = _snapshot(self.path)
+        settings = {
+            "mutation_test_cmd": _python("check.py"),
+            "mutation_timeout": 30,
+            "mutation_memory_limit": 1000,
+            **config,
+        }
+        try:
+            return run_mutants(
+                mutants, self.path, AutoLoopConfig(mutation_workers=workers, **settings)
+            )
+        finally:
+            assert _snapshot(self.path) == before
+            self.assert_no_copies()
+
+    def assert_no_copies(self) -> None:
+        assert list(self.temp.iterdir()) == []
+        assert _git(self.path, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+    def directories(self, file: str | None = None) -> set[Path]:
+        """The directories in which mutants (of `file`) ran."""
+        return {path for mutant, path, *_ in self.runs if file in (None, mutant.file)}
+
+    def assert_repo_runs_were_alone(self) -> None:
+        for number, (_, path, start, end) in enumerate(self.runs):
+            if path == self.path:
+                others = self.runs[:number] + self.runs[number + 1 :]
+                assert all(o_end <= start or o_start >= end for *_, o_start, o_end in others)
+
+
+@pytest.fixture()
+def parallel(repo, tmp_path, monkeypatch) -> ParallelRepo:
+    """Enough memory for all workers, and a temporary directory that holds nothing but copies."""
+    temp = tmp_path.resolve() / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    monkeypatch.setenv("TMPDIR", str(temp))
+    # rmtree deletes by bare name, which conftest's WriteGuard takes as relative to the cwd.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(mutation, "_memory_budget_mb", lambda: 100_000)
+    parallel = ParallelRepo(repo, temp)
+    real_run = mutation._run_mutant
+
+    def recording_run(mutant, repo_dir, *args):
+        start = time.monotonic()
+        try:
+            return real_run(mutant, repo_dir, *args)
+        finally:
+            parallel.runs.append((mutant, repo_dir, start, time.monotonic()))
+
+    monkeypatch.setattr(mutation, "_run_mutant", recording_run)
+    return parallel
+
+
+class TestParallelResult:
+    def test_same_result_and_output_for_any_number_of_workers(self, parallel, capsys):
+        # `other` hides `open` and has no final newline; neither may disturb the controls.
+        check = "import mod, other\nassert mod.VALUE < 3 and other.VALUE < 3\n"
+        parallel.set_up(check, mod="VALUE = 1\n", other="open = None\nVALUE = 1")
+        slow = "import time\ntime.sleep(0.5)\n"
+        mutants = [
+            # The slow ones end after others that come later in the list.
+            _value_mutant(f"{slow}VALUE = 2\n"),
+            _value_mutant(slow + HOG_SRC),
+            _value_mutant(f"{slow}VALUE = 3\n"),
+            Mutant("missing.py", "f", 1, "return value -> None", "x = 1\n"),
+            _value_mutant("while True:\n    pass\n"),
+            _value_mutant(HOG_SRC, "other.py"),
+            *_value_mutants(0, 5, file="other.py"),
+            *_value_mutants(2),
+            *_value_mutants(9),  # over max_mutants
+        ]
+        results, outputs = {}, {}
+        for workers in (1, 2, 4):
+            results[workers] = parallel.run(
+                mutants,
+                workers,
+                mutation_max_mutants=9,
+                mutation_timeout=3,
+                mutation_memory_limit=100,
+            )
+            outputs[workers] = capsys.readouterr().out
+            copies = parallel.directories() - {parallel.path}
+            assert len(copies) == (workers if workers > 1 else 0)
+
+        one = results[1]
+        assert one.killed == 4
+        assert [s.mutation for s in one.survivors] == [mutants[i].description for i in (0, 6, 8)]
+        assert (one.errored, one.timed_out, one.skipped) == (
+            [mutants[3]],
+            [mutants[4]],
+            mutants[9:],
+        )
+        assert [line.split(":")[1].strip() for line in outputs[1].splitlines()] == [
+            "mod.py",
+            "other.py",
+        ]
+        assert results[2] == results[4] == one
+        assert outputs[2] == outputs[4] == outputs[1]
+
+    def test_one_worker_makes_no_copy_and_no_thread(self, parallel, monkeypatch):
+        parallel.set_up(VALUE_CHECK)
+        git_calls: list[tuple] = []
+        commands: list[str] = []
+        real_run = mutation.run_shell
+
+        def recording_run(command, **kwargs):
+            commands.append(command)
+            return real_run(command, **kwargs)
+
+        def no_thread(self):
+            raise AssertionError("a thread was started")
+
+        monkeypatch.setattr(mutation, "run_shell", recording_run)
+        monkeypatch.setattr("autoloop.mutation_copies._git", lambda *args: git_calls.append(args))
+        monkeypatch.setattr(threading.Thread, "start", no_thread)
+        result = parallel.run(_value_mutants(2, 3, 4, 0), workers=1)
+        assert (result.killed, result.survived) == (2, 2)
+        assert git_calls == []
+        assert commands == [_python("check.py")] * 5  # the unmutated run and 4 mutants
+
+    def test_repo_is_not_written_to(self, parallel):
+        parallel.set_up(VALUE_CHECK)
+        before = _mtimes(parallel.path)
+        result = parallel.run(_value_mutants(2, 3, 4, 0))
+        assert (result.killed, result.survived) == (2, 2)
+        assert len(parallel.directories() - {parallel.path}) == 2
+        assert _mtimes(parallel.path) == before
+
+    def test_nothing_is_copied_unless_the_unmutated_tests_pass(self, parallel, monkeypatch):
+        parallel.set_up("raise SystemExit(1)\n")
+        monkeypatch.setattr(mutation, "mutation_copies", lambda *args: pytest.fail("copied"))
+        result = parallel.run(_value_mutants(2, 3, 4, 5))
+        assert result.not_scored == "the unmutated tests fail"
+        assert parallel.runs == []
+
+    def test_endless_find_all_is_stopped_with_two_workers(self, parallel, orphan_probe, capsys):
+        """The case from #650, which a memory limit stops long before the timeout."""
+        parallel.set_up(FIND_ALL_CHECK, finder=FIND_ALL_SRC)
+        line = next(n for n, t in enumerate(FIND_ALL_SRC.split("\n"), 1) if "start = index" in t)
+        endless = next(
+            m
+            for m in mutate_source("finder.py", FIND_ALL_SRC, [(line, line)])
+            if m.description == "drop statement `Assign`"
+        )
+        harmless = [Mutant("finder.py", "find_all", 1, f"none {i}", FIND_ALL_SRC) for i in range(3)]
+        started = time.monotonic()
+        result = parallel.run(
+            [endless, *harmless],
+            mutation_test_cmd=f"{_python('check.py')} {shlex.quote(str(orphan_probe.pid_file))}",
+            mutation_timeout=120,
+            mutation_memory_limit=150,
+        )
+        assert time.monotonic() - started < 60
+        assert (result.killed, result.survived, result.timed_out) == (1, 3, [])
+        assert capsys.readouterr().out == (
+            f"Mutant stopped for memory (over 150 MB): finder.py:{line} in find_all: "
+            "drop statement `Assign`\n"
+        )
+        assert parallel.path not in parallel.directories()
+        assert orphan_probe.alive() == []
+
+    @pytest.mark.parametrize("alone", ["survived", "killed", "timed out"])
+    def test_mutant_slow_only_next_to_others_is_run_again_alone(self, parallel, alone):
+        in_repo = {"survived": "pass", "killed": "sys.exit(1)", "timed out": "time.sleep(60)"}
+        parallel.set_up(
+            "import os, sys, time, mod\n"
+            "if mod.VALUE == 7:\n"
+            f"    if os.getcwd() == {str(parallel.path.resolve())!r}:\n"
+            f"        {in_repo[alone]}\n"
+            "    else:\n"
+            "        time.sleep(60)\n"
+        )
+        mutants = _value_mutants(2, 7, 3, 4)
+        result = parallel.run(mutants, mutation_timeout=3)
+        assert result.killed == (alone == "killed")
+        assert result.timed_out == (mutants[1:2] if alone == "timed out" else [])
+        survivors = mutants if alone == "survived" else [mutants[0], *mutants[2:]]
+        assert [s.mutation for s in result.survivors] == [m.description for m in survivors]
+        assert [m for m, path, *_ in parallel.runs if path == parallel.path] == [mutants[1]]
+        assert parallel.runs[-1][:2] == (mutants[1], parallel.path)
+        parallel.assert_repo_runs_were_alone()
+
+
+class TestWorkerCount:
+    @pytest.fixture(autouse=True)
+    def memory_readable(self, monkeypatch):
+        monkeypatch.setattr(mutation, "group_memory_readable", lambda: True)
+
+    @pytest.fixture(params=["linux", "darwin"])
+    def eight_gb_budget(self, request, monkeypatch):
+        """A budget of 8192 MB, found in the way that each platform needs."""
+        monkeypatch.setattr(mutation, "sys", SimpleNamespace(platform=request.param))
+        if request.param == "linux":
+            meminfo = f"MemTotal: 99999999 kB\nMemFree: 5 kB\nMemAvailable:   {32 * 1024**2 // 3 + 1} kB\n"
+            monkeypatch.setattr(Path, "read_text", lambda path: meminfo)
+            monkeypatch.setattr(os, "sysconf", lambda name: pytest.fail("used sysconf"))
+        else:
+            sizes = {"SC_PAGE_SIZE": 16384, "SC_PHYS_PAGES": 1024**2}
+            monkeypatch.setattr(Path, "read_text", lambda path: pytest.fail("used /proc"))
+            monkeypatch.setattr(os, "sysconf", sizes.__getitem__)
+
+    @pytest.mark.parametrize(
+        ("workers", "mutants", "memory_limit", "count", "reason"),
+        [
+            (3, 20, 1024, 3, ""),
+            (8, 20, 1024, 8, ""),
+            (4, 7, 1024, 3, "at least 2 mutants, and 7 will run"),
+            (4, 1, 1024, 1, "at least 2 mutants, and 1 will run"),
+            (9, 20, 1024, 8, "together may use 8192 MB"),
+            (4, 20, 4096, 2, "each one may use 4096 MB"),
+            (4, 20, 4097, 1, "each one may use 4097 MB"),
+            (4, 20, 9000, 1, "each one may use 9000 MB"),
+            (2, 20, 0, 1, "`mutation.memory_limit` is off"),
+        ],
+    )
+    def test_smallest_cap_applies(
+        self, eight_gb_budget, workers, mutants, memory_limit, count, reason
+    ):
+        config = AutoLoopConfig(mutation_workers=workers, mutation_memory_limit=memory_limit)
+        actual, why = mutation._worker_count(mutants, config)
+        assert actual == count
+        assert reason in why
+        assert bool(why) is (count < workers)
+
+    @pytest.mark.parametrize("platform", ["linux", "darwin"])
+    @pytest.mark.parametrize("problem", ["missing", "error"])
+    def test_unknown_memory(self, monkeypatch, platform, problem):
+        def read(result):
+            def fake(*args):
+                if problem == "error":
+                    raise OSError("no")
+                return result
+
+            return fake
+
+        monkeypatch.setattr(mutation, "sys", SimpleNamespace(platform=platform))
+        monkeypatch.setattr(Path, "read_text", read("MemTotal: 5 kB\n"))
+        monkeypatch.setattr(os, "sysconf", read(-1))
+        assert mutation._memory_budget_mb() is None
+
+    def test_real_memory_budget(self):
+        assert mutation._memory_budget_mb() > 0
+
+    @pytest.mark.parametrize(
+        ("name", "value", "mutants", "reason"),
+        [
+            ("_memory_budget_mb", 1999, 4, "all workers together may use 1999 MB"),
+            ("_memory_budget_mb", None, 4, "the available memory can't be found"),
+            ("group_memory_readable", False, 4, "memory of a process group can't be read"),
+            ("group_memory_readable", True, 3, "each worker needs at least 2 mutants, and 3"),
+        ],
+    )
+    def test_one_worker_is_explained(
+        self, parallel, monkeypatch, capsys, name, value, mutants, reason
+    ):
+        monkeypatch.setattr(mutation, name, lambda: value)
+        monkeypatch.setattr(mutation, "mutation_copies", lambda *args: pytest.fail("copied"))
+        parallel.set_up(VALUE_CHECK)
+        result = parallel.run(_value_mutants(2, 3, 4, 0)[:mutants])
+        assert result.killed == 2
+        out = capsys.readouterr().out
+        assert out.startswith("Using 1 mutation worker instead of 2: ")
+        assert reason in out
+        assert parallel.directories() == {parallel.path}
+
+    def test_fewer_workers_are_explained(self, parallel, capsys):
+        parallel.set_up(VALUE_CHECK)
+        parallel.run([*_value_mutants(2, 3, 4, 0), *_value_mutants(9)], workers=4)
+        assert capsys.readouterr().out == (
+            "Using 2 mutation workers instead of 4: "
+            "each worker needs at least 2 mutants, and 5 will run\n"
+        )
+        assert len(parallel.directories()) == 2
+
+    def test_only_mutants_within_max_mutants_count(self, parallel, capsys):
+        parallel.set_up(VALUE_CHECK)
+        parallel.run(_value_mutants(2, 3, 4, 0, 5, 6), mutation_max_mutants=3)
+        assert "and 3 will run" in capsys.readouterr().out
+
+
+class TestControls:
+    def test_files_loaded_from_the_original_repo(self, parallel, capsys):
+        """An editable install makes the tests in every copy import the original."""
+        parallel.set_up(f"import sys\nsys.path.insert(0, {str(parallel.path)!r})\n{VALUE_CHECK}")
+        mutants = _value_mutants(2, 3, 4, 0)
+        result = parallel.run(mutants)
+        out = capsys.readouterr().out
+        assert out.startswith("Using 1 mutation worker instead of 2: ")
+        assert "don't load the mutated files from their own copy: mod.py\n" in out
+        assert parallel.directories() == {parallel.path}
+        assert (result.killed, result.survived) == (2, 2)
+        assert result == parallel.run(mutants, workers=1)
+
+    def test_one_file_from_the_copy_and_one_from_the_original(self, parallel, capsys):
+        parallel.set_up(
+            "import runpy, mod\n"
+            f"original = runpy.run_path({str(parallel.path / 'original.py')!r})\n"
+            "assert mod.VALUE < 3 and original['VALUE'] < 3\n",
+            mod="VALUE = 1\n",
+            original="VALUE = 1\n",
+        )
+        # Alternate, to check that the order of the mutants is kept.
+        pairs = zip(_value_mutants(2, 3, 0), _value_mutants(2, 3, 0, file="original.py"))
+        mutants = [mutant for pair in pairs for mutant in pair]
+        result = parallel.run(mutants)
+        assert capsys.readouterr().out == (
+            "Mutants in these files run one at a time, because the tests don't load the files "
+            "from their own copy: original.py\n"
+        )
+        assert parallel.path not in parallel.directories("mod.py")
+        assert parallel.directories("original.py") == {parallel.path}
+        parallel.assert_repo_runs_were_alone()
+        assert (result.killed, result.survived) == (2, 4)
+        assert result == parallel.run(mutants, workers=1)
+
+    def test_tests_that_need_the_same_lock(self, parallel, capsys, tmp_path):
+        """A lock file outlives a killed process, so no control run may be cut short either."""
+        lock = str(tmp_path / "lock")
+        parallel.set_up(
+            "import os, time\n"
+            f"os.close(os.open({lock!r}, os.O_CREAT | os.O_EXCL))\n"
+            f"time.sleep(1)\nos.unlink({lock!r})\nimport mod\n"
+        )
+        result = parallel.run(_value_mutants(2, 3, 4, 0))
+        out = capsys.readouterr().out
+        assert out.startswith("Using 1 mutation worker instead of 2: ")
+        assert "the unmutated tests don't pass side by side in separate copies: they fail" in out
+        assert (result.killed, result.survived) == (0, 4)
+        assert parallel.directories() == {parallel.path}
+
+    @pytest.mark.parametrize(
+        ("outcome", "reason"),
+        [
+            (FAIL, "they fail"),
+            (TIMEOUT, "they don't finish within 14 seconds, twice `mutation.timeout`"),
+            (OVER_MEMORY, "they use more than 512 MB (`mutation.memory_limit`)"),
+        ],
+        ids=["fails", "times-out", "over-memory"],
+    )
+    def test_failed_control_run(self, parallel, monkeypatch, capsys, outcome, reason):
+        parallel.set_up(VALUE_CHECK)
+        limits = []
+
+        def fake_run(command, cwd, timeout, memory_limit, **kwargs):
+            if cwd == parallel.path:
+                return PASS
+            limits.append((timeout, memory_limit))
+            if len(limits) == 1:
+                return PASS  # one failing copy is enough
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        monkeypatch.setattr(mutation, "run_shell", fake_run)
+        result = parallel.run(
+            _value_mutants(2, 3, 4, 0), mutation_timeout=7, mutation_memory_limit=512
+        )
+        assert limits == [(14, 512)] * 2
+        out = capsys.readouterr().out
+        assert out.startswith("Using 1 mutation worker instead of 2: ")
+        assert out.endswith(f"don't pass side by side in separate copies: {reason}\n")
+        assert parallel.directories() == {parallel.path}
+        assert result.survived == 4
+
+    def test_tests_that_pass_with_broken_files(self, parallel, capsys):
+        parallel.set_up("try:\n    import mod\nexcept Exception:\n    pass\n")
+        result = parallel.run(_value_mutants(2, 3, 4, 0))
+        assert capsys.readouterr().out == (
+            "Using 1 mutation worker instead of 2: the tests still pass in a copy whose mutated "
+            "files were broken on purpose\n"
+        )
+        assert parallel.directories() == {parallel.path}
+        assert result.survived == 4
+
+    def test_controls_leave_the_copies_unmutated(self, parallel, monkeypatch):
+        parallel.set_up(VALUE_CHECK)
+        seen = []
+        recording_run = mutation._run_mutant
+
+        def run(mutant, repo_dir, *args):
+            seen.append((repo_dir / "mod.py").read_text())
+            return recording_run(mutant, repo_dir, *args)
+
+        monkeypatch.setattr(mutation, "_run_mutant", run)
+        parallel.run(_value_mutants(2, 3, 4, 0))
+        assert seen == ["VALUE = 1\n"] * 4
+
+    def test_repo_that_cannot_be_copied(self, parallel, capsys):
+        """A repo without a commit has nothing to base a worktree on."""
+        _write(parallel.path, "check.py", VALUE_CHECK)
+        _write(parallel.path, "mod.py", "VALUE = 1\n")
+        result = parallel.run(_value_mutants(2, 3, 4, 0))
+        assert "instead of 2: the repo can't be copied (git " in capsys.readouterr().out
+        assert (result.killed, result.survived) == (2, 2)
+
+    def test_no_mutant_can_be_applied(self, parallel, capsys):
+        parallel.set_up(VALUE_CHECK)
+        mutants = _value_mutants(2, 3, 4, 0, file="missing.py")
+        assert parallel.run(mutants).errored == mutants
+        assert "none of the mutants can be applied" in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        ("source", "before"),
+        [
+            ("x = 1\n", ""),
+            ("# comment\n\nx = 1", "# comment\n\n"),
+            ('"""Doc."""\nfrom __future__ import annotations\nx = 1\n', None),
+            ("'''Doc\nstring'''\n\n@decorate\ndef f(): ...\n", "'''Doc\nstring'''\n\n"),
+            ("'''Only a docstring'''", "'''Only a docstring'''"),
+            ("# coding: latin-1\nx = 1\r\ny = 2\r\n", "# coding: latin-1\n"),
+            ("", ""),
+        ],
+    )
+    def test_break_source(self, source, before):
+        if before is None:
+            before = source.removesuffix("x = 1\n")
+        broken = mutation._break_source(source.encode()).decode()
+        statement = "\nraise RuntimeError('broken on purpose by autoloop')\n"
+        assert broken == before + statement + source.removeprefix(before)
+        with pytest.raises(RuntimeError, match="broken on purpose"):
+            exec(compile(broken, "broken", "exec"), {})
+
+
+class TestParallelCleanup:
+    @pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+    @pytest.mark.parametrize("stage", ["control", "mutants"])
+    def test_interrupt_kills_the_tests_and_removes_the_copies(
+        self, parallel, orphan_probe, error, stage
+    ):
+        condition = "True" if stage == "control" else "mod.VALUE == 7"
+        parallel.set_up(
+            "import os, time, mod\n"
+            f"if os.getcwd() != {str(parallel.path.resolve())!r} and {condition}:\n"
+            f"    with open({str(orphan_probe.pid_file)!r}, 'a') as f:\n"
+            "        f.write(f'{os.getpid()} ')\n"
+            "    time.sleep(60)\n"
+        )
+
+        def interrupt_when_both_run():
+            deadline = time.monotonic() + 30
+            while len(orphan_probe.pids()) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            os.kill(os.getpid(), signal.SIGINT)
+
+        def handler(signum, frame):
+            raise error("stop")
+
+        # Set even for KeyboardInterrupt: a shell's background job starts with SIGINT ignored.
+        previous = signal.signal(signal.SIGINT, handler)
+        thread = threading.Thread(target=interrupt_when_both_run)
+        thread.start()
+        started = time.monotonic()
+        try:
+            with pytest.raises(error, match="stop"):
+                parallel.run(_value_mutants(7, 7, 7, 7), mutation_timeout=50)
+        finally:
+            thread.join()
+            signal.signal(signal.SIGINT, previous)
+        assert time.monotonic() - started < 40
+        assert len(orphan_probe.pids()) == 2
+        assert orphan_probe.alive() == []
+
+    def test_exception_in_a_worker_propagates(self, parallel, monkeypatch):
+        parallel.set_up(VALUE_CHECK)
+
+        def fail(*args):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(mutation, "_run_mutant", fail)
+        with pytest.raises(RuntimeError, match="boom"):
+            parallel.run(_value_mutants(2, 3, 4, 0))
+
+    def test_copy_of_a_dead_process_is_removed(self, parallel):
+        parallel.set_up(VALUE_CHECK)
+        script = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "from autoloop.mutation_copies import mutation_copies\n"
+            "with mutation_copies(Path(sys.argv[1]), 1):\n"
+            "    os._exit(0)\n"
+        )
+        subprocess.run([sys.executable, "-c", script, str(parallel.path)], check=True)
+        assert len(list(parallel.temp.iterdir())) == 1
+        parallel.run(_value_mutants(2, 3, 4, 0))  # checks that no copy is left
+
+    def test_side_by_side_keeps_the_order(self):
+        def task(item, stop):
+            time.sleep(0.05 * (3 - item))
+            return item * 10
+
+        assert mutation._run_side_by_side(task, [0, 1, 2], 3) == [0, 10, 20]
+
+    def test_side_by_side_stops_the_others_after_an_exception(self):
+        stopped = []
+
+        def task(item, stop):
+            if item == 0:
+                raise ValueError("boom")
+            stopped.append(stop.wait(10))
+
+        with pytest.raises(ValueError, match="boom"):
+            mutation._run_side_by_side(task, [1, 0, *[2] * 20], 2)
+        assert stopped and all(stopped)
+        assert len(stopped) < 21  # items that had not started were dropped
+
+    def test_replaced_files_are_restored_after_an_exception(self, tmp_path):
+        path = tmp_path / "f.py"
+        path.write_bytes(b"old\r\n")
+        with pytest.raises(ValueError):
+            with mutation._replaced_files({path: b"new"}):
+                assert path.read_bytes() == b"new"
+                raise ValueError
+        assert path.read_bytes() == b"old\r\n"
