@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.29.0
+
+`autoloop setup` adds AutoLoop to a repo with one command. It reads the default branch, finds the repo, the test and lint commands and the test files, and asks only about what it can't work out. It shows what agents will be allowed to do before it asks, and after a yes it opens one pull request. Your checkout and the default branch stay as they are.
+
+### Setup
+- feat: add `autoloop setup`, with `--dry-run`, `--yes` for scripts and a flag for each value it detects; it keeps existing labels and settings, pins the cleanup workflow to the installed version, and ends with `autoloop doctor`'s checks (#672, PR #716) (written by hand, $2.05 review)
+- fix: `autoloop init --dry-run` no longer writes files, and quotes in `--verify-cmd` or `--test-pattern` give a valid `autoloop.toml` (#672, PR #716)
+- fix: `&&`, `||` and `;` inside quotes no longer split a command into broken permission rules, and a `.gitignore` with CRLF line endings keeps them (PR #716)
+
+### Reports
+- chore: update the eval report (#717) and the Jev report (#718)
+
+### Docs
+- docs: the README quick start uses `autoloop setup`, and says when to use `autoloop init` instead.
+- docs: README install examples and the `templates/autoloop-cleanup.yml` pin point at v0.29.0.
+
+Total: 1 PR, $2.05 (written by hand; the cost is its review), plus 2 automatic report updates
+
 ## v0.28.0
 
 Fewer needless splits, and test checks that are faster and more honest. Triage now sizes an issue by its source lines and keeps issues whole that fit in one pull request. `mutation.workers` tests several mutants at once, each worker in its own copy of the repo. A mutant whose tests time out no longer counts as caught. The test guard compares the tests themselves instead of diff lines, and says on the pull request what it found and why.

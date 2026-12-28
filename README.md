@@ -17,7 +17,7 @@ Config-driven AI pipeline that triages GitHub issues, implements them via Claude
 ## TLDR: First PR in 5 Minutes
 
 ```bash
-uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.28.0
+uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.29.0
 cd your-repo
 autoloop setup                            # finds what it needs, asks, opens a PR
 # Merge that PR, then:
@@ -99,7 +99,7 @@ Most users start local. Graduate to unattended when you trust it.
 
 ### As a CLI tool (recommended)
 
-Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.28.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
+Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.29.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
 
 ```bash
 uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@<tag>
@@ -191,6 +191,11 @@ skip = ["git-rm-rule"]
 The command exits 0 whether or not there is anything to do. It exits non-zero if GitHub can't be reached, `autoloop.toml` is missing or invalid, or a change fails. If GitHub refuses the push because your token can't change workflow files, run `gh auth refresh -s workflow` and try again.
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
+
+**Upgrading to v0.29.0 from an earlier release:** install it, then run `autoloop upgrade` in each repo. It raises the version pins, and nothing else changes in a repo that already uses autoloop.
+
+- **To add autoloop to a new repo, use `autoloop setup`** instead of `autoloop init`. It finds the repo and the test command, asks about anything unclear and opens a pull request. See [Set up your repo](#1-set-up-your-repo).
+- **`autoloop init` stays**, for a folder that isn't on GitHub yet and for scripts. Four fixes change what it does: `--dry-run` no longer writes files; quotes in `--verify-cmd` and `--test-pattern` give a valid `autoloop.toml`; `&&`, `||` and `;` inside quotes no longer split a command into broken permission rules; and a `.gitignore` with Windows line endings keeps them. `init` doesn't rewrite existing files. If you ran it with quotes in a command, check the rules in `.claude/settings.json`.
 
 **Upgrading to v0.28.0 from an earlier release:** install it, then run `autoloop upgrade` in each repo. It raises the version pins. Two settings are worth changing by hand:
 
