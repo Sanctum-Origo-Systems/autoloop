@@ -148,7 +148,7 @@ Issue #{number}: {title}
 Respond with JSON only:
 {{
   "files_to_modify": [
-    {{"path": "src/patina/example.py", "reason": "main"}},
+    {{"path": "src/fox/example.py", "reason": "main"}},
     {{"path": "tests/test_example.py", "reason": "test coverage"}}
   ]
 }}
@@ -1727,11 +1727,11 @@ def triage_issue(
     return results
 
 
-def main(ctx=None, issue=None, drain=False, max_rounds=None):
+def main(ctx=None, issue=None, drain=False, max_rounds=None, cfg=None):
     from autoloop.config import RepoContext, load_config
     from autoloop.implement_issue import detect_active_claude_session
 
-    cfg = load_config()
+    cfg = cfg or load_config()
     if ctx is None:
         ctx = RepoContext(repo_dir=Path.cwd())
 

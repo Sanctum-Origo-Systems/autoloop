@@ -164,6 +164,7 @@ def world(tmp_path, monkeypatch) -> World:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.delenv("GIT_SSH_COMMAND", raising=False)
     monkeypatch.delenv("AUTOLOOP_REPO", raising=False)
+    monkeypatch.delenv("JEV_MODE", raising=False)
     temp = tmp_path / "temp"
     temp.mkdir()
     monkeypatch.setattr(tempfile, "tempdir", str(temp))

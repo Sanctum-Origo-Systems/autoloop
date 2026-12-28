@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from autoloop import __version__
+from autoloop.config import exit_on_repo_error
 
 if TYPE_CHECKING:
     from autoloop.config import RepoContext
@@ -278,6 +279,7 @@ def build_parser():
     return parser
 
 
+@exit_on_repo_error()
 def main():
     parser = build_parser()
     args = parser.parse_args()
@@ -290,10 +292,16 @@ def main():
         print(f"autoloop {__version__}")
         return
 
-    from autoloop.config import RepoContext
+    if args.command == "implement" and args.ignore_open_prs and args.issue is None:
+        parser.error("--ignore-open-prs requires --issue")
+
+    from autoloop.config import RepoContext, load_config
 
     # setup and upgrade don't use it here, and creating a RepoContext can copy history files.
     needs_ctx = args.command not in ("init", "setup", "status", "upgrade")
+    # Loaded before the RepoContext, which runs git, so that a config without a valid repo stops
+    # the command before anything else happens. doctor reports that as a failed check instead.
+    cfg = load_config() if needs_ctx and args.command != "doctor" else None
     ctx = RepoContext(repo_dir=Path.cwd()) if needs_ctx else None
 
     if args.command == "init":
@@ -310,11 +318,9 @@ def main():
         )
 
     elif args.command == "plan":
-        from autoloop.config import load_config
         from autoloop.create_issue import create_issues_from_spec
         from autoloop.implement_issue import detect_active_claude_session
 
-        cfg = load_config()
         session_detected = detect_active_claude_session(cfg.project_dir)
         if session_detected is True:
             print(
@@ -327,16 +333,11 @@ def main():
     elif args.command == "triage":
         from autoloop.triage_issues import main as triage_main
 
-        triage_main(ctx, issue=args.issue, drain=args.drain, max_rounds=args.max_rounds)
+        triage_main(ctx, issue=args.issue, drain=args.drain, max_rounds=args.max_rounds, cfg=cfg)
 
     elif args.command == "implement":
-        if args.ignore_open_prs and args.issue is None:
-            parser.error("--ignore-open-prs requires --issue")
-
         import autoloop.implement_issue as impl
-        from autoloop.config import load_config
 
-        cfg = load_config()
         if args.max_pr_review_rounds is not None:
             cfg.max_pr_review_rounds = args.max_pr_review_rounds
         impl.cfg = cfg
@@ -353,7 +354,6 @@ def main():
         _show_status()
 
     elif args.command == "fix-pr":
-        from autoloop.config import load_config
         from autoloop.implement_issue import detect_active_claude_session
 
         findings = None
@@ -364,7 +364,6 @@ def main():
                 print(f"Could not read findings file {args.findings_file}: {exc}", file=sys.stderr)
                 sys.exit(1)
 
-        cfg = load_config()
         if cfg.implement_isolation != "worktree":
             session_detected = detect_active_claude_session(cfg.project_dir)
             if session_detected is True:
@@ -380,10 +379,8 @@ def main():
             sys.exit(1)
 
     elif args.command == "review-pr":
-        from autoloop.config import load_config
         from autoloop.implement_issue import detect_active_claude_session
 
-        cfg = load_config()
         if cfg.implement_isolation != "worktree":
             session_detected = detect_active_claude_session(cfg.project_dir)
             if session_detected is True:
@@ -429,9 +426,7 @@ def main():
 
     elif args.command == "auto-close-parent":
         from autoloop.auto_close_parent import check_and_close_parent
-        from autoloop.config import load_config
 
-        cfg = load_config()
         result = check_and_close_parent(ctx, args.pr_number, cfg=cfg)
         if result:
             print(f"Closed parent issue #{result}")
@@ -439,17 +434,13 @@ def main():
             print("No parent issue to close.")
 
     elif args.command == "review-queue":
-        from autoloop.config import load_config
         from autoloop.review_queue import refresh_review_queue
 
-        cfg = load_config()
         refresh_review_queue(cfg)
 
     elif args.command == "eval":
-        from autoloop.config import load_config
         from autoloop.eval import main as eval_main
 
-        cfg = load_config()
         eval_main(
             compare=args.compare,
             trend=args.trend,
@@ -471,10 +462,8 @@ def main():
         )
 
     elif args.command == "jev-report":
-        from autoloop.config import load_config
         from autoloop.jev_report import main as jev_report_main
 
-        cfg = load_config()
         jev_report_main(
             ctx=ctx,
             publish=args.publish,
@@ -494,10 +483,8 @@ def main():
             sys.exit(1)
 
     elif args.command == "preflight":
-        from autoloop.config import load_config
         from autoloop.preflight import check_ready_issue_sizes, run_preflight
 
-        cfg = load_config()
         results = run_preflight(cfg, ctx)
         size_warning = check_ready_issue_sizes(cfg)
         if size_warning:
@@ -515,10 +502,8 @@ def main():
         sys.exit(1 if any_failed else 0)
 
     elif args.command == "prune":
-        from autoloop.config import load_config
         from autoloop.prune import main as prune_main
 
-        cfg = load_config()
         sys.exit(prune_main(ctx, cfg, dry_run=args.dry_run))
 
     elif args.command == "setup":

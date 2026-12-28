@@ -5626,7 +5626,9 @@ def test_main_publish_passes_configured_module_prefixes(tmp_path, monkeypatch, c
 
 
 def test_cli_eval_passes_configured_module_prefixes(tmp_path, monkeypatch):
-    (tmp_path / "autoloop.toml").write_text('[eval]\nmodule_prefixes = ["api/", "worker/"]\n')
+    (tmp_path / "autoloop.toml").write_text(
+        'repo = "acme-corp/widget"\n[eval]\nmodule_prefixes = ["api/", "worker/"]\n'
+    )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("sys.argv", ["autoloop", "eval"])
     monkeypatch.setattr("autoloop.config.RepoContext", lambda **kw: "fake_ctx")

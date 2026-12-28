@@ -141,6 +141,44 @@ def test_check_autoloop_toml_invalid_syntax(repo_ctx):
     assert "invalid" in msg
 
 
+@pytest.mark.parametrize(
+    ("repo_line", "message"),
+    [("", "repo is not set in autoloop.toml."), ('repo = "fox"\n', "sets it to 'fox'")],
+    ids=["missing", "invalid"],
+)
+def test_bad_repo_fails_one_check_and_the_others_still_run(
+    repo_ctx, monkeypatch, capsys, repo_line, message
+):
+    """The other checks use the values in the file, not the defaults (#725)."""
+    from autoloop.cli import main
+
+    for var in ("AUTOLOOP_REPO", "JEV_MODE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("FOX_KEY", "test")
+    (repo_ctx.repo_dir / "autoloop.toml").write_text(
+        f'{repo_line}verify_cmd = "echo fox"\ntest_pattern = "fox/*.py"\ndefault_branch = "trunk"\n'
+        '[jev]\nmode = "shadow"\napi_key_env = "FOX_KEY"\n[implement]\nisolation = "worktree"\n'
+    )
+    monkeypatch.setattr("sys.argv", ["autoloop", "doctor"])
+    with (
+        patch("autoloop.config.RepoContext", return_value=repo_ctx),
+        patch("autoloop.doctor.subprocess.run", return_value=_completed("--settings")),
+        pytest.raises(SystemExit) as exc,
+    ):
+        main()
+
+    assert exc.value.code == 1
+    lines = capsys.readouterr().out.splitlines()
+    (failed,) = [line for line in lines if "✗" in line and "autoloop.toml:" in line]
+    assert message in failed
+    passed = "\n".join(line for line in lines if "✓" in line)
+    assert 'verify_cmd passes ("echo fox"' in passed
+    assert 'test_pattern = "fox/*.py"' in passed
+    assert "Jev: shadow mode, API key set" in passed
+    assert "default branch trunk" in passed
+    assert "Worktree isolation: enabled" in passed
+
+
 # --- .claude/settings.json check ---
 
 

@@ -9,10 +9,13 @@ from unittest.mock import patch
 import pytest
 from autoloop.config import (
     AutoLoopConfig,
+    RepoConfigError,
     RepoContext,
     default_branch_name,
     default_branch_ref,
+    exit_on_repo_error,
     load_config,
+    repo_problem,
     touches_protected_path,
     verify_implementation,
 )
@@ -74,7 +77,7 @@ def test_partial_toml_keeps_defaults(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('triage_model = "haiku"\n')
+    toml_path.write_text('repo = "acme-corp/widget"\ntriage_model = "haiku"\n')
 
     config = load_config(toml_path)
 
@@ -139,6 +142,89 @@ def test_missing_toml_error_includes_path(tmp_path):
     missing = tmp_path / "absent.toml"
     with pytest.raises(FileNotFoundError, match=str(missing)):
         load_config(missing)
+
+
+# --- repo is required ---
+
+REPO_NOT_SET = 'repo is not set in autoloop.toml. Add repo = "owner/name", or run autoloop setup.'
+
+
+def test_defaults_name_no_repo_or_person():
+    config = AutoLoopConfig()
+    assert config.repo == ""
+    assert config.pr_reviewer == ""
+
+
+@pytest.mark.parametrize("toml", ['verify_cmd = "true"\n', 'repo = ""\n'], ids=["missing", "empty"])
+def test_config_without_repo_is_refused(tmp_path, monkeypatch, toml):
+    monkeypatch.delenv("AUTOLOOP_REPO", raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(toml)
+    with pytest.raises(RepoConfigError) as exc:
+        load_config(toml_path)
+    assert str(exc.value) == REPO_NOT_SET
+
+
+@pytest.mark.parametrize(
+    ("toml_value", "shown"),
+    [
+        ('"fox"', "'fox'"),
+        ('"über — fox/app"', "'über — fox/app'"),
+        ('"über/app"', "'über/app'"),
+        ('"example/fox/app"', "'example/fox/app'"),
+        ('"https://github.com/example/fox"', "'https://github.com/example/fox'"),
+        ('"example/"', "'example/'"),
+        ('"example/fox\\n"', r"'example/fox\n'"),
+        ("5", "5"),
+    ],
+)
+def test_repo_in_another_form_is_refused(tmp_path, monkeypatch, toml_value, shown):
+    monkeypatch.delenv("AUTOLOOP_REPO", raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(f"repo = {toml_value}\n", encoding="utf-8")
+    with pytest.raises(RepoConfigError) as exc:
+        load_config(toml_path)
+    assert 'repo must be "owner/name"' in str(exc.value)
+    assert shown in str(exc.value)
+
+
+@pytest.mark.parametrize("toml", ["", 'repo = ""\n', 'repo = "fox"\n', 'repo = "über — fox/app"\n'])
+def test_env_var_supplies_the_repo(tmp_path, monkeypatch, toml):
+    monkeypatch.setenv("AUTOLOOP_REPO", "example/fox")
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(toml, encoding="utf-8")
+    assert load_config(toml_path).repo == "example/fox"
+
+
+def test_invalid_env_var_is_refused(autoloop_toml, monkeypatch):
+    monkeypatch.setenv("AUTOLOOP_REPO", "fox")
+    with pytest.raises(RepoConfigError, match="AUTOLOOP_REPO sets it to 'fox'"):
+        load_config(autoloop_toml)
+
+
+def test_repo_is_not_checked_on_request(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOLOOP_REPO", raising=False)
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('verify_cmd = "true"\n')
+    config = load_config(toml_path, require_repo=False)
+    assert (config.repo, config.verify_cmd) == ("", "true")
+
+
+@pytest.mark.parametrize("repo", ["example/fox", "Example-1/fox_app.js", "e/.github"])
+def test_repo_problem_accepts_owner_name(repo):
+    assert repo_problem(repo) == ""
+
+
+def test_exit_on_repo_error_prints_only_the_message(capsys):
+    with pytest.raises(SystemExit) as exc, exit_on_repo_error():
+        raise RepoConfigError(REPO_NOT_SET)
+    assert exc.value.code == 1
+    assert capsys.readouterr() == ("", f"{REPO_NOT_SET}\n")
+
+
+def test_exit_on_repo_error_leaves_other_errors_alone():
+    with pytest.raises(ValueError, match="something else"), exit_on_repo_error():
+        raise ValueError("something else")
 
 
 def test_verify_implementation_passing_command():
@@ -221,7 +307,7 @@ def test_test_pattern_loaded_from_toml(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('test_pattern = "src/**/*.test.ts"\n')
+    toml_path.write_text('repo = "acme-corp/widget"\ntest_pattern = "src/**/*.test.ts"\n')
     config = load_config(toml_path)
     assert config.test_pattern == "src/**/*.test.ts"
 
@@ -235,7 +321,7 @@ def test_test_pattern_empty_from_toml(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('test_pattern = ""\n')
+    toml_path.write_text('repo = "acme-corp/widget"\ntest_pattern = ""\n')
     config = load_config(toml_path)
     assert config.test_pattern == ""
 
@@ -249,7 +335,7 @@ def test_review_model_defaults_to_impl_model(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('impl_model = "claude-sonnet-4-6"\n')
+    toml_path.write_text('repo = "acme-corp/widget"\nimpl_model = "claude-sonnet-4-6"\n')
     config = load_config(toml_path)
     assert config.review_model == "claude-sonnet-4-6"
 
@@ -263,7 +349,9 @@ def test_review_model_explicit_value_preserved(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('impl_model = "opus"\nreview_model = "sonnet"\n')
+    toml_path.write_text(
+        'repo = "acme-corp/widget"\nimpl_model = "opus"\nreview_model = "sonnet"\n'
+    )
     config = load_config(toml_path)
     assert config.review_model == "sonnet"
     assert config.impl_model == "opus"
@@ -298,7 +386,7 @@ def test_test_gate_skip_types_custom_from_toml(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('test_gate_skip_types = ["docs"]\n')
+    toml_path.write_text('repo = "acme-corp/widget"\ntest_gate_skip_types = ["docs"]\n')
     config = load_config(toml_path)
     assert config.test_gate_skip_types == ["docs"]
 
@@ -317,7 +405,7 @@ def test_test_integrity_guard_from_toml(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text("test_integrity_guard = true\n")
+    toml_path.write_text('repo = "acme-corp/widget"\ntest_integrity_guard = true\n')
     config = load_config(toml_path)
     assert config.test_integrity_guard is True
 
@@ -336,7 +424,7 @@ def test_test_integrity_patterns_from_toml(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('test_integrity_patterns = ["unittest.skip"]\n')
+    toml_path.write_text('repo = "acme-corp/widget"\ntest_integrity_patterns = ["unittest.skip"]\n')
     config = load_config(toml_path)
     assert config.test_integrity_patterns == ["unittest.skip"]
 
@@ -362,7 +450,7 @@ def test_implement_isolation_worktree_from_toml(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('[implement]\nisolation = "worktree"\n')
+    toml_path.write_text('repo = "acme-corp/widget"\n[implement]\nisolation = "worktree"\n')
     config = load_config(toml_path)
     assert config.implement_isolation == "worktree"
 
@@ -371,7 +459,7 @@ def test_implement_isolation_off_explicit(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('[implement]\nisolation = "off"\n')
+    toml_path.write_text('repo = "acme-corp/widget"\n[implement]\nisolation = "off"\n')
     config = load_config(toml_path)
     assert config.implement_isolation == "off"
 
@@ -417,6 +505,7 @@ def test_mutation_all_keys_from_toml(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
     toml_path.write_text(
+        'repo = "acme-corp/widget"\n'
         "[mutation]\n"
         'mode = "changed-lines"\n'
         'test_cmd = "pytest -x"\n'
@@ -436,7 +525,7 @@ def test_mutation_partial_table_keeps_other_defaults(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('[mutation]\nmode = "changed-lines"\n')
+    toml_path.write_text('repo = "acme-corp/widget"\n[mutation]\nmode = "changed-lines"\n')
     config = load_config(toml_path)
     defaults = AutoLoopConfig()
     assert config.mutation_mode == "changed-lines"
@@ -470,7 +559,7 @@ def test_mutation_invalid_mode_raises(tmp_path, monkeypatch):
 @pytest.mark.parametrize("limit", [0, 1, 512, 8192])
 def test_mutation_memory_limit_loads_unchanged(tmp_path, limit):
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text(f"[mutation]\nmemory_limit = {limit}\n")
+    toml_path.write_text(f'repo = "acme-corp/widget"\n[mutation]\nmemory_limit = {limit}\n')
     assert load_config(toml_path).mutation_memory_limit == limit
 
 
@@ -483,7 +572,7 @@ def test_mutation_negative_memory_limit_raises(tmp_path):
 
 @pytest.mark.parametrize(
     "toml",
-    ['repo = "acme-corp/widget"\n', "[mutation]\ntimeout = 30\n"],
+    ['repo = "acme-corp/widget"\n', 'repo = "acme-corp/widget"\n[mutation]\ntimeout = 30\n'],
     ids=["no-table", "table-without-workers"],
 )
 def test_mutation_workers_defaults_to_one(tmp_path, toml):
@@ -495,14 +584,14 @@ def test_mutation_workers_defaults_to_one(tmp_path, toml):
 @pytest.mark.parametrize("workers", [1, 4])
 def test_mutation_workers_loads_unchanged(tmp_path, workers):
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text(f"[mutation]\nworkers = {workers}\n")
+    toml_path.write_text(f'repo = "acme-corp/widget"\n[mutation]\nworkers = {workers}\n')
     assert load_config(toml_path).mutation_workers == workers
 
 
 @pytest.mark.parametrize("workers", ["0", "-1", '"4"', "2.0", "2.5", "true", "false"])
 def test_mutation_invalid_workers_raises(tmp_path, workers):
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text(f"[mutation]\nworkers = {workers}\n")
+    toml_path.write_text(f'repo = "acme-corp/widget"\n[mutation]\nworkers = {workers}\n')
     with pytest.raises(ValueError, match=r"mutation\.workers must be an integer of 1 or more"):
         load_config(toml_path)
 
@@ -518,7 +607,7 @@ def test_mutation_several_workers_need_a_memory_limit(tmp_path):
 
 def test_mutation_one_worker_loads_without_a_memory_limit(tmp_path):
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text("[mutation]\nworkers = 1\nmemory_limit = 0\n")
+    toml_path.write_text('repo = "acme-corp/widget"\n[mutation]\nworkers = 1\nmemory_limit = 0\n')
     config = load_config(toml_path)
     assert config.mutation_workers == 1
     assert config.mutation_memory_limit == 0
@@ -569,6 +658,7 @@ def test_context_fields_from_toml(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
     toml_path.write_text(
+        'repo = "acme-corp/widget"\n'
         'context_paths = ["docs/specs/*.md", "docs/adr/"]\ncontext_truncation = 1500\n'
     )
     config = load_config(toml_path)
@@ -588,7 +678,7 @@ def test_tree_paths_default_and_from_toml(tmp_path, monkeypatch):
     toml_path = tmp_path / "autoloop.toml"
     toml_path.write_text('repo = "acme-corp/widget"\n')
     assert load_config(toml_path).tree_paths == []
-    toml_path.write_text('tree_paths = ["app/", "lib/"]\n')
+    toml_path.write_text('repo = "acme-corp/widget"\ntree_paths = ["app/", "lib/"]\n')
     assert load_config(toml_path).tree_paths == ["app/", "lib/"]
 
 
@@ -623,7 +713,9 @@ def test_protected_paths_loaded_from_toml(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('protected_paths = ["autoloop/", "autoloop.toml", ".github/"]\n')
+    toml_path.write_text(
+        'repo = "acme-corp/widget"\nprotected_paths = ["autoloop/", "autoloop.toml", ".github/"]\n'
+    )
     config = load_config(toml_path)
     assert config.protected_paths == ["autoloop/", "autoloop.toml", ".github/"]
 
@@ -642,7 +734,7 @@ def test_max_pr_review_rounds_loaded_from_toml(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text("max_pr_review_rounds = 7\n")
+    toml_path.write_text('repo = "acme-corp/widget"\nmax_pr_review_rounds = 7\n')
     config = load_config(toml_path)
     assert config.max_pr_review_rounds == 7
 
@@ -657,7 +749,7 @@ def test_max_pr_review_rounds_below_one_refused(tmp_path, value):
 
 def test_max_pr_review_rounds_one_accepted(tmp_path):
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text("max_pr_review_rounds = 1\n")
+    toml_path.write_text('repo = "acme-corp/widget"\nmax_pr_review_rounds = 1\n')
     assert load_config(toml_path).max_pr_review_rounds == 1
 
 
@@ -764,7 +856,9 @@ def test_auto_merge_block_labels_default_empty(tmp_path):
 
 def test_auto_merge_block_labels_from_toml(tmp_path):
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('auto_merge_block_labels = ["needs-owner-review", "on-hold"]\n')
+    toml_path.write_text(
+        'repo = "acme-corp/widget"\nauto_merge_block_labels = ["needs-owner-review", "on-hold"]\n'
+    )
     assert load_config(toml_path).auto_merge_block_labels == ["needs-owner-review", "on-hold"]
 
 
@@ -789,7 +883,9 @@ def test_upgrade_skip_default_empty(tmp_path):
 def test_upgrade_skip_from_toml(tmp_path):
     """The names aren't checked here, so an unknown one doesn't break other commands."""
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('[upgrade]\nskip = ["git-rm-rule", "other-step"]\n')
+    toml_path.write_text(
+        'repo = "acme-corp/widget"\n[upgrade]\nskip = ["git-rm-rule", "other-step"]\n'
+    )
     assert load_config(toml_path).upgrade_skip == ["git-rm-rule", "other-step"]
 
 
@@ -835,7 +931,7 @@ def test_eval_min_n_from_toml(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text("eval_min_n = 5\n")
+    toml_path.write_text('repo = "acme-corp/widget"\neval_min_n = 5\n')
     config = load_config(toml_path)
     assert config.eval_min_n == 5
 
@@ -861,7 +957,10 @@ def test_fixup_fields_from_toml(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('[eval]\nfixup_window_days = 14\nfixup_ignore = ["docs/**", "*.lock"]\n')
+    toml_path.write_text(
+        'repo = "acme-corp/widget"\n'
+        '[eval]\nfixup_window_days = 14\nfixup_ignore = ["docs/**", "*.lock"]\n'
+    )
     config = load_config(toml_path)
     assert config.fixup_window_days == 14
     assert config.fixup_ignore == ["docs/**", "*.lock"]
@@ -883,7 +982,9 @@ def test_module_prefixes_default_empty():
 
 def test_module_prefixes_from_toml(tmp_path):
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('[eval]\nmodule_prefixes = ["api/", "worker/", "shared/"]\n')
+    toml_path.write_text(
+        'repo = "acme-corp/widget"\n[eval]\nmodule_prefixes = ["api/", "worker/", "shared/"]\n'
+    )
     config = load_config(toml_path)
     assert config.module_prefixes == ["api/", "worker/", "shared/"]
 
@@ -913,7 +1014,7 @@ def test_auto_merge_success_threshold_from_toml(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text("auto_merge_success_threshold = 0.95\n")
+    toml_path.write_text('repo = "acme-corp/widget"\nauto_merge_success_threshold = 0.95\n')
     config = load_config(toml_path)
     assert config.auto_merge_success_threshold == 0.95
 
@@ -922,7 +1023,7 @@ def test_auto_merge_volume_floor_from_toml(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text("auto_merge_volume_floor = 25\n")
+    toml_path.write_text('repo = "acme-corp/widget"\nauto_merge_volume_floor = 25\n')
     config = load_config(toml_path)
     assert config.auto_merge_volume_floor == 25
 
@@ -931,7 +1032,7 @@ def test_auto_merge_promotion_level_repo(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('auto_merge_promotion_level = "repo"\n')
+    toml_path.write_text('repo = "acme-corp/widget"\nauto_merge_promotion_level = "repo"\n')
     config = load_config(toml_path)
     assert config.auto_merge_promotion_level == "repo"
 
@@ -1111,7 +1212,7 @@ def test_jev_endpoint_toml_key_ignored(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT", "JEV_MODE"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('[jev]\nendpoint = "https://example.com/jev"\n')
+    toml_path.write_text('repo = "acme-corp/widget"\n[jev]\nendpoint = "https://example.com/jev"\n')
     config = load_config(toml_path)
     assert not hasattr(config, "jev_endpoint")
 
@@ -1120,7 +1221,7 @@ def test_jev_mode_gate_valid(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT", "JEV_MODE"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('[jev]\nmode = "gate"\n')
+    toml_path.write_text('repo = "acme-corp/widget"\n[jev]\nmode = "gate"\n')
     config = load_config(toml_path)
     assert config.jev_mode == "gate"
 
@@ -1148,7 +1249,7 @@ def test_jev_mode_env_var_override(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("JEV_MODE", "gate")
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('[jev]\nmode = "off"\n')
+    toml_path.write_text('repo = "acme-corp/widget"\n[jev]\nmode = "off"\n')
     config = load_config(toml_path)
     assert config.jev_mode == "gate"
 

@@ -1096,6 +1096,22 @@ def test_create_pr_uses_cfg_reviewer(monkeypatch):
     assert cmd[cmd.index("--assignee") + 1] == "review-bot"
 
 
+def test_create_pr_without_reviewer_assigns_nobody(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(pr_reviewer=""))
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    create_pr({"number": 42, "title": "Add feature", "body": "## Type\nfeature"}, "autoloop/42-x")
+
+    (cmd,) = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+    assert "--assignee" not in cmd
+    assert "" not in cmd
+
+
 def test_create_pr_uses_cfg_repo(monkeypatch):
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(repo="my-org/my-repo"))
     calls = []

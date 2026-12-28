@@ -24,6 +24,20 @@ def _make_context(repo_dir: str | None) -> RepoContext:
     return RepoContext(repo_dir or ".")
 
 
+def _check_config(repo_dir: str | None) -> None:
+    """Raise if the target repo's config can't be used, which the MCP client sees as an error.
+
+    A detached run would report it too, but only in its log file. That is still where a missing
+    autoloop.toml is reported.
+    """
+    from autoloop.config import load_config
+
+    try:
+        load_config(Path(repo_dir or ".") / "autoloop.toml")
+    except FileNotFoundError:
+        pass
+
+
 def _parse_last_json(stdout: str) -> dict:
     """Parse the last JSON object line in *stdout*, skipping any leading non-JSON output.
 
@@ -211,6 +225,7 @@ def main():
             return (
                 f"Not started: max_pr_review_rounds must be at least 1, got {max_pr_review_rounds}."
             )
+        _check_config(repo_dir)
 
         cmd = ["autoloop", "implement"]
         if issue is not None:
@@ -245,6 +260,8 @@ def main():
             issue: Specific issue number to triage.
             repo_dir: Target repository directory. Defaults to server's working directory.
         """
+        _check_config(repo_dir)
+
         cmd = ["autoloop", "triage"]
         if drain:
             cmd.append("--drain")
@@ -270,6 +287,7 @@ def main():
             pr_number: The PR number to fix.
             repo_dir: Target repository directory. Defaults to server's working directory.
         """
+        _check_config(repo_dir)
         log_path = _spawn(["autoloop", "fix-pr", str(pr_number)], cwd=repo_dir)
         return f"Started fix-pr for PR #{pr_number}. Log: {log_path}"
 
@@ -343,6 +361,7 @@ def main():
         Args:
             repo_dir: Target repository directory. Defaults to server's working directory.
         """
+        _check_config(repo_dir)
         log_path = _spawn(["autoloop", "preflight"], cwd=repo_dir)
         return f"Started preflight checks. Log: {log_path}"
 
