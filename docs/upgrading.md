@@ -83,6 +83,15 @@ The command exits 0 whether or not there is anything to do. It exits non-zero if
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
 
+### v0.30.1
+
+Install it, then run `autoloop upgrade` in each repo. It raises the version pins. There is no setting to change.
+
+- **A failed build keeps its code.** If the agent had committed something, the branch stays on the machine that ran the build, and a comment on the issue names the branch and the commit. Nothing is pushed. A new build of the same issue renames the old branch first. See [If a build fails](how-it-works.md#if-a-build-fails). Code from builds that failed before v0.30.1 isn't brought back.
+- **`autoloop prune` deletes such a branch** only when its issue is closed and its newest commit is more than 30 days old. If it can't check that, it keeps the branch.
+- **When the tests fail before the mutation check,** the log and the issue comment show the end of the test output and the command to repeat the run. See [When the tests pass normally but fail here](mutation-tests.md#when-the-tests-pass-normally-but-fail-here).
+- **Test output in comments is cleaned.** The values of environment variables that look like secrets, your home folder and the work folder are replaced. This is a safety net, not a guarantee: AutoLoop can't recognize every secret.
+
 ### v0.30.0
 
 Install it, then run `autoloop upgrade` in each repo. It raises the version pins. One setting is worth changing by hand:
