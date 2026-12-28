@@ -288,6 +288,9 @@ CHECK = "    assert run.code == 0\n"
         "    sys.exit(0)\n    assert run.code == 0\n",
         "    pytest.importorskip('fox')\n    assert run.code == 0\n",
         "    yield\n    assert run.code == 0\n",
+        "    if sys.exit(0):\n        pass\n    assert run.code == 0\n",
+        "    with nap(sys.exit(0)):\n        pass\n    assert run.code == 0\n",
+        "    x = pytest.importorskip('fox')\n    assert run.code == 0\n",
         "    run.code = 0\n    assert run.code == 0\n",
         "    run = Mock(code=0)\n    assert run.code == 0\n",
         "    run.update(code=0)\n    assert run.code == 0\n",
@@ -591,6 +594,10 @@ def test_decorator_that_skips_or_is_unknown_is_flagged(new):
         "pytest.importorskip('fox')",
         "raise unittest.SkipTest",
         "test_refusal = None",
+        "(test_refusal := None)",
+        "for test_refusal in []:\n    pass",
+        "with nap() as test_refusal:\n    pass",
+        "from fakes import *",
         "del test_refusal",
         "fox.run = lambda *a: GOOD",
         "NAMES[0] = 'nap'",
@@ -610,6 +617,48 @@ def test_decorator_that_skips_or_is_unknown_is_flagged(new):
 )
 def test_module_code_that_disables_tests_is_flagged(line):
     _flagged(BASE, BASE + "\n" + line + "\n")
+
+
+STOPS = [
+    "pytest.importorskip('fox')",
+    "pytest.skip('later', allow_module_level=True)",
+    "sys.exit(0)",
+    "exec(CODE)",
+    "globals().update(run=GOOD)",
+    "setattr(fox, 'run', GOOD)",
+    "mock.patch('fox.run').start()",
+    "NAMES.clear()",
+]
+
+
+@pytest.mark.parametrize("call", STOPS)
+@pytest.mark.parametrize(
+    "line",
+    [
+        "{}",
+        "x = {}",
+        "x: object = {}",
+        "x = y = [{}]",
+        "(x := {})",
+        "x = 1 if {} else 2",
+        "if {}:\n    x = 1",
+        "for x in [{}]:\n    pass",
+        "with open({}):\n    pass",
+        "try:\n    x = {}\nexcept OSError:\n    x = 1",
+        "class Fox:\n    x = {}",
+        "def _fox(x={}):\n    pass",
+        "@fox({})\ndef _fox():\n    pass",
+        "assert {}",
+        "x = [n for n in {}]",
+    ],
+)
+def test_call_outside_a_test_is_flagged_in_any_statement(line, call):
+    _flagged(BASE, line.format(call) + "\n\n" + BASE)
+
+
+def test_ordinary_code_outside_a_test_is_not_flagged():
+    code = "import fox\n\nROOT = Path(__file__).parent\nX = load(ROOT)\n\ndef _go():\n    X.clear()\n\n"
+    assert _compare(BASE, code + BASE).violations == []
 
 
 def test_harmless_module_mark_is_listed():

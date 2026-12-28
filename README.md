@@ -767,7 +767,7 @@ With `test_integrity_guard = true`, `implement` checks that a pull request doesn
 | Expected value replaced by a name or any other expression (`== 0` becomes `== want.code`), because the guard can't tell whether it holds the right value | violation |
 | `parametrize` case or fixture `params` value removed or changed | violation |
 | Test skipped, marked `xfail`, or given a decorator the guard doesn't know | violation |
-| The checked function patched, a name used in a check set differently, or `a.b = …` outside a test | violation |
+| The checked function patched, a name used in a check set differently, or code outside a test that changes an object or can stop the file | violation |
 | Test renamed, with every check kept | change |
 | Parameters, decorators or setup changed, with every check kept. This includes removing a whole `parametrize` mark whose values no check uses | change |
 | Expected dict that gained keys, with every old value kept | change |

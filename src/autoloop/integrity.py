@@ -277,13 +277,19 @@ class _File:
                 if not prefix:
                     self.bound.setdefault(stmt.name, []).append(("class", stmt))
                 self._collect(stmt.body, context, (*classes, stmt), name + ".")
-            elif isinstance(stmt, (ast.If, ast.Try, ast.With, ast.For, ast.While)):
-                for label, part in _blocks(stmt):
+            elif parts := _blocks(stmt):
+                for node in (stmt, *_header(stmt)):
+                    self._bind(node, prefix)
+                for label, part in parts:
                     self._collect(part, (*context, label), classes, prefix)
             else:
                 self.loose.append(stmt)
-                for name, kind, value in _bindings_of(stmt):
-                    self.bound.setdefault(prefix + name, []).append((kind, value))
+                for node in (stmt, *_own_nodes(stmt)):
+                    self._bind(node, prefix)
+
+    def _bind(self, node: ast.AST, prefix: str) -> None:
+        for name, kind, value in _bindings_of(node):
+            self.bound.setdefault(prefix + name, []).append((kind, value))
 
     def _mentions_skip(self, node: ast.AST | None) -> bool:
         return any(self.skip_mentions(node)) if node is not None else False
@@ -300,6 +306,33 @@ class _File:
                 if child.attr != "skip" or self.is_test_library(child.value):
                     found.append(child.attr)
         return found
+
+    def outside_calls(self) -> list[ast.Call]:
+        """Return every call that runs when the file is loaded, in any kind of statement."""
+        found: list[ast.Call] = []
+        todo: list[ast.AST] = [self.tree]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, ast.Call):
+                found.append(node)
+            if isinstance(node, _FUNCTIONS):
+                defaults = [*node.args.defaults, *filter(None, node.args.kw_defaults)]
+                todo += [*node.decorator_list, *defaults]
+            elif not isinstance(node, ast.Lambda):
+                todo += ast.iter_child_nodes(node)
+        return found
+
+    def stops_or_changes_tests(self, call: ast.Call) -> bool:
+        """Return True if *call* can skip the file, stop it, or change an object elsewhere."""
+        name = _dotted(call)
+        last = name.rsplit(".", 1)[-1]
+        if name in self.skip_names or _OPAQUE_CALL_RE.search(name):
+            return True
+        if _STOP_CALL_RE.search(name):
+            return not name.endswith("mark.skip") and not name.endswith("mark.xfail")
+        if last in ("start", "setattr", "setitem", "delattr"):
+            return last != "start" or bool(_REPLACE_RE.search(name.rsplit(".", 1)[0]))
+        return isinstance(call.func, ast.Attribute) and last in _MUTATORS
 
     def is_test_library(self, node: ast.AST) -> bool:
         if _dotted(node).rsplit(".", 1)[-1] in ("pytest", "unittest", "mark"):
@@ -330,6 +363,18 @@ def _blocks(stmt: ast.stmt) -> list[tuple[str, list[ast.stmt]]]:
     if isinstance(stmt, (ast.With, ast.AsyncWith)):
         return [("with", stmt.body)]
     return []
+
+
+def _header(stmt: ast.stmt) -> list[ast.AST]:
+    """Return every node of a compound statement that isn't in one of its blocks."""
+    inside = {id(s) for _, part in _blocks(stmt) for s in part}
+    found: list[ast.AST] = []
+    todo = [n for n in ast.iter_child_nodes(stmt) if id(n) not in inside]
+    while todo:
+        node = todo.pop()
+        found.append(node)
+        todo += [n for n in ast.iter_child_nodes(node) if id(n) not in inside]
+    return found
 
 
 def _targets(target: ast.AST, value: ast.AST | None, kind: str = "value"):
@@ -503,8 +548,8 @@ class _Body:
         text = ""
         if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
             text = _dump(stmt)
-        elif not _blocks(stmt):
-            own = [stmt, *_own_nodes(stmt)]
+        else:
+            own = _header(stmt) if _blocks(stmt) else [stmt, *_own_nodes(stmt)]
             if any(isinstance(n, (ast.Yield, ast.YieldFrom)) for n in own):
                 text = "yield"
             for node in own:
@@ -775,12 +820,20 @@ class _Comparison:
                     self.violation("", "skips tests with a mark", _code(stmt))
                 else:
                     self.change("", "mark for several tests changed", _code(stmt))
+            elif "*" in names:
+                self.violation("", "new star import can replace any name", _code(stmt))
             elif isinstance(stmt, ast.Raise):
                 self.violation("", "can stop the file from loading", _code(stmt))
             elif _sets_part_of_an_object(stmt):
                 self.violation("", "changes an object outside a test, effect unknown", _code(stmt))
             elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
                 self.violation("", "new call outside a test, effect unknown", _code(stmt))
+        calls = Counter(_dump(c) for c in old.outside_calls())
+        for call in new.outside_calls():
+            if calls[_dump(call)]:
+                calls[_dump(call)] -= 1
+            elif new.stops_or_changes_tests(call):
+                self.violation("", "new call outside a test can skip or change tests", _code(call))
         self._compare_definitions()
 
     def _compare_definitions(self) -> None:
