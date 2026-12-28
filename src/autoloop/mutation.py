@@ -3,23 +3,36 @@
 Mutant generation is read-only: files and diffs are read, the working tree is never
 modified. Each mutant carries the full mutated source text. `run_mutants` applies each
 mutant in place for its test run and restores the original bytes afterwards.
+
+With `mutation.workers` above 1, mutants run at the same time in temporary copies of the repo.
+Control runs first check that this gives the same results as running them one at a time.
+Mutants for which it might not are applied in the repo itself, one at a time.
 """
 
 from __future__ import annotations
 
 import ast
 import fnmatch
+import glob
 import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
+import threading
 import time
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from enum import Enum, auto
 from pathlib import Path
+from queue import SimpleQueue
 
 from autoloop.config import AutoLoopConfig, default_branch_ref
-from autoloop.shell import MemoryLimitExceeded, run_shell
+from autoloop.mutation_copies import MutationCopyError, mutation_copies, remove_leftover_copies
+from autoloop.shell import MemoryLimitExceeded, group_memory_readable, run_shell
 
 MODULE_PLACEHOLDER = "<module>"
 
@@ -314,14 +327,30 @@ def _mutant_target(repo_dir: Path, path: str) -> Path | None:
     return target
 
 
-def _test_run_failed(command: str, repo_dir: Path, timeout: int, memory_limit: int = 0) -> bool:
+def _test_command(config: AutoLoopConfig) -> str:
+    """Return the command that tests a mutant."""
+    return config.mutation_test_cmd or config.verify_cmd
+
+
+def _test_run_failed(
+    command: str,
+    repo_dir: Path,
+    timeout: int,
+    memory_limit: int = 0,
+    stop: threading.Event | None = None,
+    bytecode_dir: Path | None = None,
+) -> bool:
     """Run `command` with a fresh bytecode cache. Return True on non-zero exit.
 
-    Raises subprocess.TimeoutExpired if the run took longer than `timeout` seconds, and
-    MemoryLimitExceeded if it used more than `memory_limit` MB (0 = no limit).
+    With `bytecode_dir`, an empty directory, the bytecode of all imported files is kept there.
+    Raises subprocess.TimeoutExpired if the run took longer than `timeout` seconds,
+    MemoryLimitExceeded if it used more than `memory_limit` MB (0 = no limit), and
+    CommandStopped if `stop` was set.
     """
     with tempfile.TemporaryDirectory(prefix="autoloop-pycache-") as pycache:
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": pycache}
+        if bytecode_dir:
+            env |= {"PYTHONDONTWRITEBYTECODE": "", "PYTHONPYCACHEPREFIX": str(bytecode_dir)}
         result = run_shell(
             command,
             stdout=subprocess.DEVNULL,
@@ -330,34 +359,54 @@ def _test_run_failed(command: str, repo_dir: Path, timeout: int, memory_limit: i
             env=env,
             timeout=timeout,
             memory_limit=memory_limit,
+            stop=stop,
         )
     return result.returncode != 0
 
 
-def _run_mutant(
-    mutant: Mutant, repo_dir: Path, command: str, timeout: int, memory_limit: int
-) -> bool | None:
-    """Apply one mutant, run the tests, and restore the file.
+class _Outcome(Enum):
+    """What the test run of one mutant showed."""
 
-    Returns True if killed, False if survived, None if the mutant could not be applied.
-    Raises subprocess.TimeoutExpired or MemoryLimitExceeded, after restoring the file, if the
-    run went over `timeout` or `memory_limit`.
+    KILLED = auto()
+    OVER_MEMORY = auto()  # counts as killed
+    SURVIVED = auto()
+    TIMED_OUT = auto()
+    ERRORED = auto()  # the mutant could not be applied
+
+
+def _run_mutant(
+    mutant: Mutant, repo_dir: Path, config: AutoLoopConfig, stop: threading.Event | None = None
+) -> _Outcome:
+    """Apply one mutant in `repo_dir`, run the tests, and restore the file.
+
+    Raises CommandStopped, after restoring the file, if `stop` was set.
     """
     target = _mutant_target(repo_dir, mutant.file)
     if target is None:
-        return None
+        return _Outcome.ERRORED
     try:
         original = target.read_bytes()
     except OSError:
-        return None
+        return _Outcome.ERRORED
     try:
         try:
             target.write_text(mutant.source, encoding="utf-8")
         except OSError:
-            return None
-        return _test_run_failed(command, repo_dir, timeout, memory_limit)
+            return _Outcome.ERRORED
+        failed = _test_run_failed(
+            _test_command(config),
+            repo_dir,
+            config.mutation_timeout,
+            config.mutation_memory_limit,
+            stop,
+        )
+    except subprocess.TimeoutExpired:
+        return _Outcome.TIMED_OUT
+    except MemoryLimitExceeded:
+        return _Outcome.OVER_MEMORY
     finally:
         target.write_bytes(original)
+    return _Outcome.KILLED if failed else _Outcome.SURVIVED
 
 
 def _check_unmutated_run(
@@ -388,6 +437,268 @@ def _check_unmutated_run(
     )
 
 
+class _OneWorkerNeeded(Exception):
+    """Mutants can't safely run at the same time. The message says why."""
+
+
+def _memory_budget_mb() -> int | None:
+    """Return how many MB all workers together may use, or None if that can't be found.
+
+    This is 75% of the available memory on Linux. Elsewhere only the physical memory is
+    known, and the budget is 50% of that.
+    """
+    try:
+        if sys.platform == "linux":
+            meminfo = Path("/proc/meminfo").read_text()
+            match = re.search(r"^MemAvailable:\s+(\d+) kB$", meminfo, re.MULTILINE)
+            return int(match[1]) * 3 // 4 // 1024 if match else None
+        page_size, pages = os.sysconf("SC_PAGE_SIZE"), os.sysconf("SC_PHYS_PAGES")
+    except (OSError, ValueError):
+        return None
+    # sysconf returns -1 for a value the system doesn't define.
+    return page_size * pages // 2 // 1024**2 if page_size > 0 and pages > 0 else None
+
+
+def _worker_count(mutant_count: int, config: AutoLoopConfig) -> tuple[int, str]:
+    """Return how many workers to start, and why if that is fewer than `mutation.workers`."""
+    memory_limit = config.mutation_memory_limit
+    if memory_limit <= 0:
+        return 1, "`mutation.memory_limit` is off"
+    if not group_memory_readable():
+        return 1, "the memory of a process group can't be read, so no limit can be enforced"
+    budget = _memory_budget_mb()
+    if budget is None:
+        return 1, "the available memory can't be found"
+    count, reason = min(
+        (config.mutation_workers, ""),
+        (mutant_count // 2, f"each worker needs at least 2 mutants, and {mutant_count} will run"),
+        (
+            budget // memory_limit,
+            f"all workers together may use {budget} MB of memory, and each one may use "
+            f"{memory_limit} MB (`mutation.memory_limit`)",
+        ),
+        key=lambda cap: cap[0],
+    )
+    return max(count, 1), reason
+
+
+def _run_side_by_side[Item, Result](
+    task: Callable[[Item, threading.Event], Result], items: list[Item], workers: int
+) -> list[Result]:
+    """Call `task(item, stop)` for each item in `workers` threads; return results in order.
+
+    On an interrupt or the first exception from a task, `stop` is set and the remaining items
+    are dropped. The exception propagates once every thread has ended.
+    """
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            futures = [pool.submit(task, item, stop) for item in items]
+            for future in as_completed(futures):
+                future.result()
+        except BaseException:
+            stop.set()
+            pool.shutdown(wait=False, cancel_futures=True)  # leaving the `with` block waits
+            raise
+    return [future.result() for future in futures]
+
+
+@contextmanager
+def _replaced_files(contents: dict[Path, bytes]) -> Iterator[None]:
+    """Give each file its new content, and restore the original bytes on exit."""
+    originals = {path: path.read_bytes() for path in contents}
+    try:
+        for path, content in contents.items():
+            path.write_bytes(content)
+        yield
+    finally:
+        for path, original in originals.items():
+            path.write_bytes(original)
+
+
+def _break_source(source: bytes) -> bytes:
+    """Return Python source with a `raise` before its first executable line.
+
+    A docstring and `from __future__` imports stay first, so the file still compiles.
+    """
+    lines = source.splitlines(keepends=True)
+    index = len(lines)
+    for position, node in enumerate(ast.parse(source).body):
+        is_docstring = (
+            position == 0
+            and isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        )
+        if is_docstring or (isinstance(node, ast.ImportFrom) and node.module == "__future__"):
+            continue
+        # The line number of a decorated function or class is that of its `def` or `class`.
+        first = min([node, *getattr(node, "decorator_list", [])], key=lambda n: n.lineno)
+        index = first.lineno - 1
+        break
+    # The leading newline ends a last line that has none.
+    statement = b"\nraise RuntimeError('broken on purpose by autoloop')\n"
+    return b"".join([*lines[:index], statement, *lines[index:]])
+
+
+def _was_imported(path: Path, bytecode_dir: Path) -> bool:
+    """True if a run that kept its bytecode in `bytecode_dir` imported the file `path`."""
+    # Python repeats the source file's absolute path below the directory.
+    for source in {path.absolute(), path.resolve()}:
+        cache = bytecode_dir.joinpath(*source.parent.parts[1:])
+        if any(cache.glob(f"{glob.escape(source.stem)}.*.pyc")):
+            return True
+    return False
+
+
+def _find_proven_files(
+    files: list[str], repo_dir: Path, copies: list[Path], config: AutoLoopConfig
+) -> list[str]:
+    """Run the unmutated tests in all copies at once; return the files they load only from there.
+
+    A line added to each file creates a marker when the file is loaded. The marker belongs to
+    one file in one copy. A file is proven only if its markers from all copies exist, and if no
+    run also imported it from `repo_dir`: that part of the tests would never see a mutant.
+
+    Raises _OneWorkerNeeded unless the tests pass in every copy.
+    """
+    timeout, memory_limit = config.mutation_timeout * 2, config.mutation_memory_limit
+
+    def find_problem(copy_number: int, stop: threading.Event) -> str:
+        # Returned, not raised, so that the other runs can finish. Killing one could leave a
+        # lock file behind that makes all later runs fail.
+        try:
+            failed = _test_run_failed(
+                _test_command(config),
+                copies[copy_number],
+                timeout,
+                memory_limit,
+                stop,
+                bytecode_dirs[copy_number],
+            )
+        except subprocess.TimeoutExpired:
+            return f"they don't finish within {timeout} seconds, twice `mutation.timeout`"
+        except MemoryLimitExceeded:
+            return f"they use more than {memory_limit} MB (`mutation.memory_limit`)"
+        return "they fail" if failed else ""
+
+    with tempfile.TemporaryDirectory(prefix="autoloop-markers-") as directory:
+        bytecode_dirs = [Path(directory, f"bytecode{number}") for number in range(len(copies))]
+        markers: dict[str, list[Path]] = {file: [] for file in files}
+        contents: dict[Path, bytes] = {}
+        for file_number, file in enumerate(files):
+            for copy_number, copy in enumerate(copies):
+                marker = Path(directory, f"copy{copy_number}-file{file_number}")
+                markers[file].append(marker)
+                # A file that is missing from the copy, such as an ignored one, gets no marker.
+                if target := _mutant_target(copy, file):
+                    # Not plain `open`, which the file may have redefined.
+                    line = f"\n__import__('io').open({ascii(str(marker))}, 'w').close()\n"
+                    contents[target] = target.read_bytes() + line.encode()
+        with _replaced_files(contents):
+            problems = _run_side_by_side(find_problem, list(range(len(copies))), len(copies))
+        if problem := next(filter(None, problems), ""):
+            raise _OneWorkerNeeded(
+                f"the unmutated tests don't pass side by side in separate copies: {problem}"
+            )
+        return [
+            file
+            for file in files
+            if all(marker.exists() for marker in markers[file])
+            and not any(_was_imported(repo_dir / file, found) for found in bytecode_dirs)
+        ]
+
+
+def _check_tests_notice_break(files: list[str], copy: Path, config: AutoLoopConfig) -> None:
+    """Break `files` in `copy` and run the tests. Raise _OneWorkerNeeded if they still pass."""
+    targets = [target for file in files if (target := _mutant_target(copy, file))]
+    with _replaced_files({target: _break_source(target.read_bytes()) for target in targets}):
+        try:
+            failed = _test_run_failed(
+                _test_command(config), copy, config.mutation_timeout, config.mutation_memory_limit
+            )
+        except (subprocess.TimeoutExpired, MemoryLimitExceeded):
+            return  # They passed in this copy before, so they did notice.
+    if not failed:
+        raise _OneWorkerNeeded(
+            "the tests still pass in a copy whose mutated files were broken on purpose"
+        )
+
+
+def _run_in_copies(
+    mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig, workers: int
+) -> list[_Outcome | None]:
+    """Run mutants at the same time, each worker in a copy of the repo.
+
+    Returns one outcome per mutant, or None if the mutant must run alone in `repo_dir`: the
+    tests don't load its file only from the copies, or it timed out, perhaps only because other
+    tests were running. Raises _OneWorkerNeeded, before any mutant runs, if a control fails.
+    """
+    files = list(dict.fromkeys(m.file for m in mutants if _mutant_target(repo_dir, m.file)))
+    if not files:
+        raise _OneWorkerNeeded("none of the mutants can be applied")
+    with ExitStack() as stack:
+        try:
+            remove_leftover_copies(repo_dir)
+            copies = stack.enter_context(mutation_copies(repo_dir, workers))
+        except (MutationCopyError, OSError) as exc:
+            raise _OneWorkerNeeded(f"the repo can't be copied ({exc})") from exc
+
+        proven = _find_proven_files(files, repo_dir, copies, config)
+        unproven = ", ".join(file for file in files if file not in proven)
+        if not proven:
+            raise _OneWorkerNeeded(
+                f"the tests don't load the mutated files from their own copy only: {unproven}"
+            )
+        if unproven:
+            print(
+                "Mutants in these files run one at a time, because the tests don't load the "
+                f"files from their own copy only: {unproven}"
+            )
+        _check_tests_notice_break(proven, copies[0], config)
+
+        idle_copies: SimpleQueue[Path] = SimpleQueue()
+        for copy in copies:
+            idle_copies.put(copy)
+
+        def run(mutant: Mutant, stop: threading.Event) -> _Outcome:
+            copy = idle_copies.get()  # never waits: there are as many copies as threads
+            try:
+                return _run_mutant(mutant, copy, config, stop)
+            finally:
+                idle_copies.put(copy)
+
+        indexes = [index for index, mutant in enumerate(mutants) if mutant.file in proven]
+        results = _run_side_by_side(run, [mutants[index] for index in indexes], workers)
+
+    outcomes: list[_Outcome | None] = [None] * len(mutants)
+    for index, outcome in zip(indexes, results, strict=True):
+        if outcome is not _Outcome.TIMED_OUT:
+            outcomes[index] = outcome
+    return outcomes
+
+
+def _run_parallel_part(
+    mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig
+) -> list[_Outcome | None]:
+    """Run the mutants that can safely run at the same time; print why if workers are left out.
+
+    Returns one outcome per mutant, or None if the mutant must still run alone in `repo_dir`.
+    """
+    requested = config.mutation_workers
+    if requested > 1 and mutants:
+        workers, reason = _worker_count(len(mutants), config)
+        if reason:
+            unit = "worker" if workers == 1 else "workers"
+            print(f"Using {workers} mutation {unit} instead of {requested}: {reason}")
+        if workers > 1:
+            try:
+                return _run_in_copies(mutants, repo_dir, config, workers)
+            except _OneWorkerNeeded as exc:
+                print(f"Using 1 mutation worker instead of {requested}: {exc}")
+    return [None] * len(mutants)
+
+
 def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -> MutationResult:
     """Run `mutation.test_cmd` (or `verify_cmd`) against each mutant and score the results.
 
@@ -397,19 +708,22 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
     puts the mutant in `timed_out`: it is neither killed nor survived.
     Only the first `mutation.max_mutants` mutants run; the rest are reported as skipped.
 
+    With `mutation.workers` above 1, several mutants run at the same time in copies of the
+    repo, if control runs show that this is safe. The result is the same as with one worker.
+
     The result is not scored if the unmutated run did not pass, or if at least 2 mutants
     and more than a quarter of those that ran timed out. `passed` is False only when
     `mutation.threshold` > 0 and the result is not scored or its kill rate, as a percent,
     is below the threshold.
     """
-    command = config.mutation_test_cmd or config.verify_cmd
-    timeout = config.mutation_timeout
     memory_limit = config.mutation_memory_limit
     budget = max(config.mutation_max_mutants, 0)
     to_run = mutants[:budget]
     not_scored = warning = ""
     if to_run:
-        not_scored, warning = _check_unmutated_run(command, repo_dir, timeout, memory_limit)
+        not_scored, warning = _check_unmutated_run(
+            _test_command(config), repo_dir, config.mutation_timeout, memory_limit
+        )
     if not_scored:
         to_run = []
     if warning:
@@ -418,24 +732,23 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
     survivors: list[Survivor] = []
     errored: list[Mutant] = []
     timed_out: list[Mutant] = []
-    for mutant in to_run:
-        try:
-            outcome = _run_mutant(mutant, repo_dir, command, timeout, memory_limit)
-        except subprocess.TimeoutExpired:
-            timed_out.append(mutant)
-            continue
-        except MemoryLimitExceeded:
-            outcome = True
+    parallel_outcomes = _run_parallel_part(to_run, repo_dir, config)
+    for mutant, outcome in zip(to_run, parallel_outcomes, strict=True):
+        if outcome is None:
+            outcome = _run_mutant(mutant, repo_dir, config)
+        if outcome is _Outcome.OVER_MEMORY:
             print(
                 f"Mutant stopped for memory (over {memory_limit} MB): "
                 f"{mutant.file}:{mutant.line} in {mutant.function}: {mutant.description}"
             )
-        if outcome is None:
+        if outcome is _Outcome.ERRORED:
             errored.append(mutant)
-        elif outcome:
-            killed += 1
-        else:
+        elif outcome is _Outcome.TIMED_OUT:
+            timed_out.append(mutant)
+        elif outcome is _Outcome.SURVIVED:
             survivors.append(Survivor(mutant.file, mutant.function, mutant.description))
+        else:
+            killed += 1
     tested = killed + len(survivors)
     ran = tested + len(timed_out)
     if len(timed_out) >= 2 and len(timed_out) * 4 > ran:

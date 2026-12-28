@@ -356,7 +356,13 @@ class TestGroupRss:
 
     def test_reads_real_ps(self, capsys):
         assert shell._group_rss_kb(os.getpgrp()) > 1024
+        assert shell.group_memory_readable()
         assert capsys.readouterr().err == ""
+
+    @pytest.mark.parametrize("script", ["exit 1", "echo '0 5000'"], ids=["broken", "not-listed"])
+    def test_group_memory_is_not_readable(self, fake_ps, script):
+        fake_ps(script)
+        assert not shell.group_memory_readable()
 
 
 @pytest.fixture()
