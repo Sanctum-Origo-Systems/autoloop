@@ -51,7 +51,7 @@ verify_cmd = "{verify_cmd}"
 test_pattern = "{test_pattern}"  # glob pattern matching test files — inferred from verify_cmd
 
 # Decomposition threshold — issues above this trigger sub-issue creation
-max_story_points = 3
+max_story_points = 5
 
 # Retry / truncation limits
 max_retries = 3
