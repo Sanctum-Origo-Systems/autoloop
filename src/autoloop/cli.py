@@ -596,6 +596,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
     import autoloop.implement_issue as impl
     from autoloop.claude_runner import run_claude
     from autoloop.config import RepoContext
+    from autoloop.redact import code_block
 
     _zero_result = {
         "success": False,
@@ -787,7 +788,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
 
         findings = []
         if not gate_passed:
-            findings.append(f"**Mutation gate failed:**\n```\n{gate_errors}\n```")
+            findings.append(f"**Mutation gate failed:**\n{code_block(gate_errors)}")
         if not review_passed:
             findings.append(f"**Semantic review failed:**\n{review_feedback}")
 

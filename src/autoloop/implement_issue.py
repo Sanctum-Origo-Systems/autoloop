@@ -46,6 +46,7 @@ from autoloop.mutation import (
     run_mutants,
 )
 from autoloop.prune import delete_branch, format_report, prune, remove_worktree
+from autoloop.redact import clean_output, code_block
 from autoloop.review_queue import (
     parse_dependency_numbers,
     refresh_review_queue,
@@ -1064,7 +1065,7 @@ def post_timeout_failure(number: int, attempt: int, timeout_seconds: int):
 
 def post_attempt_failure(number: int, attempt: int, errors: str):
     """Post verification failure as a comment on the issue."""
-    comment = f"**AutoLoop Attempt {attempt} failed:**\n\n```\n{errors[-2000:]}\n```"
+    comment = f"**AutoLoop Attempt {attempt} failed:**\n\n{code_block(errors[-2000:])}"
     subprocess.run(
         ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", comment],
     )
@@ -1079,7 +1080,7 @@ def implement(
         prompt += (
             f"\n\n## Previous Attempt Failed\n\n"
             f"The last implementation attempt failed verification with these errors:\n"
-            f"```\n{previous_errors[-2000:]}\n```\n\n"
+            f"{code_block(previous_errors[-2000:])}\n\n"
             f"Fix these specific issues. Do not start from scratch"
             f" — build on what's already there.\n"
         )
@@ -1103,11 +1104,19 @@ class MutationReport:
     """Outcome of the changed-lines mutation stage.
 
     `skipped_files` lists changed files the mutator could not handle, such as non-Python
-    files. They never count toward the kill rate.
+    files. They never count toward the kill rate. `test_output` and `hint` are those of
+    `result`, cleaned and shortened so that they can be published.
     """
 
     result: MutationResult
     skipped_files: list[str] = field(default_factory=list)
+    test_output: str = ""
+    hint: str = ""
+
+
+# The log gets the end of the unmutated tests' output as it is, a comment a shorter, cleaned one.
+LOG_OUTPUT_LINES = 40
+COMMENT_OUTPUT_CHARS = 1500
 
 
 class MutationGateError(RuntimeError):
@@ -1119,6 +1128,10 @@ class MutationGateError(RuntimeError):
             # The reason goes last: the issue comment keeps only the end of a long message.
             lines = [f"mutation.threshold is {threshold}%, but the mutants were not scored."]
             lines += [f"- timed out: {describe_mutant(m)}" for m in result.timed_out]
+            if report.test_output:
+                lines += ["End of the test output:", "", report.test_output, ""]
+            if report.hint:
+                lines += [report.hint, ""]
             lines.append(f"Reason: {result.not_scored}")
         else:
             lines = [
@@ -1160,7 +1173,17 @@ def run_changed_lines_stage(branch: str, repo_dir: Path | None = None) -> Mutati
     print(f"  Changed-lines mutation: {summarize_mutation_result(result)}")
     for mutant in result.timed_out:
         print(f"  Mutant timed out: {describe_mutant(mutant)}")
-    return MutationReport(result, skipped_files)
+    if result.test_output:
+        log_lines = result.test_output.splitlines()[-LOG_OUTPUT_LINES:]
+        print("  End of the output of the unmutated tests:\n" + "\n".join(log_lines))
+    if result.hint:
+        print(f"  {result.hint}")
+    return MutationReport(
+        result,
+        skipped_files,
+        test_output=clean_output(result.test_output, base)[-COMMENT_OUTPUT_CHARS:],
+        hint=clean_output(result.hint, base),
+    )
 
 
 def build_mutation_review_section(report: MutationReport | None) -> str:
@@ -1181,6 +1204,11 @@ def build_mutation_review_section(report: MutationReport | None) -> str:
     ):
         return ""
     lines = [f"**Changed-lines mutation:** {summarize_mutation_result(result)}"]
+    if report.test_output:
+        lines += ["", "End of the test output:", "", code_block(report.test_output)]
+    if report.hint:
+        explanation, _, command = report.hint.partition("\n")
+        lines += ["", explanation, "", code_block(command)]
     if result.warning:
         lines += ["", f"Warning: {result.warning}"]
     if result.survivors:
@@ -1522,7 +1550,7 @@ def verify_implementation(
     errors = collect_verification_errors(
         ahead_count=ahead.stdout if ahead.returncode == 0 else "",
         test_rc=tests.returncode,
-        test_out=tests.stdout,
+        test_out=clean_output(tests.stdout, cwd),
         lint_rc=lint_rc,
         changed_files=changed,
         test_pattern=cfg.test_pattern,
@@ -2165,7 +2193,7 @@ def run_auto_fix_loop(
         findings = _get_last_review_comment(pr_number, cfg.repo).replace(REVIEW_FAILURE_MARKER, "")
         findings = findings.strip()
     if findings:
-        body = f"```\n{findings[-2000:]}\n```"
+        body = code_block(findings[-2000:])
     else:
         body = "No review findings available."
     if no_change_round is not None:
@@ -2506,8 +2534,12 @@ def implement_single_issue(
                 )
             except (RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as e:
                 gate_msg = f"Mutation gate error: {e}"
-                print(f"  {gate_msg}")
                 gate_report = getattr(e, "report", None)
+                if gate_report is not None and (gate_report.test_output or gate_report.hint):
+                    # run_changed_lines_stage printed the details, with more of the output.
+                    print(f"  Mutation gate error: {gate_report.result.not_scored}")
+                else:
+                    print(f"  {gate_msg}")
                 last_errors = gate_msg + build_mutation_fix_section(gate_report, auto_fix)
                 post_attempt_failure(issue["number"], attempt, gate_msg)
                 if gate_report is not None and gate_report.result.not_scored:

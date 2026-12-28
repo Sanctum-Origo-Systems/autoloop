@@ -5452,6 +5452,118 @@ def test_mutation_gate_zero_threshold_reports_why_not_scored(monkeypatch, tmp_pa
         assert "%" not in text
 
 
+# Fails unless Python keeps its bytecode next to the source, as it does in a normal run.
+PYCACHE_CHECK = """\
+import sys
+sys.path.insert(0, 'src')
+import calc
+from importlib.util import cache_from_source
+if not cache_from_source('src/calc.py').startswith('src/__pycache__'):
+    print('FAILED tests/check_calc.py::test_bytecode_of_the_quick_fox')
+    sys.exit(1)
+assert calc.add(1, 2) == 3
+"""
+
+
+def _attempt_comment(monkeypatch, error) -> str:
+    """Return the issue comment that a failed attempt with this error posts."""
+    calls = []
+    with monkeypatch.context() as patched:
+        patched.setattr(implement_issue.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+        implement_issue.post_attempt_failure(42, 1, str(error))
+    return calls[0][-1]
+
+
+@pytest.fixture
+def pycache_repo(monkeypatch, tmp_path):
+    """A repo whose tests pass, but not under the variables that the mutation check sets."""
+    for name in ("PYTHONDONTWRITEBYTECODE", "PYTHONPYCACHEPREFIX"):
+        monkeypatch.delenv(name, raising=False)
+    return _calc_repo(tmp_path, monkeypatch, PYCACHE_CHECK)
+
+
+def _assert_explains_pycache_failure(text: str) -> None:
+    assert "test_bytecode_of_the_quick_fox" in text
+    assert 'PYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX="$(mktemp -d)" ' in text
+    assert "tests/check_calc.py" in text
+    assert "the unmutated tests fail" in text
+
+
+def test_unmutated_failure_names_the_test_and_the_variables(monkeypatch, pycache_repo, capsys):
+    """Regression (#732): tests that pass in the normal run failed here without any detail."""
+    monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg(mutation_threshold=50))
+    assert implement_issue.verify_implementation("feature", repo_dir=pycache_repo) == (True, "")
+
+    with pytest.raises(implement_issue.MutationGateError) as excinfo:
+        mutation_gate("feature", "feature", pycache_repo)
+
+    _assert_explains_pycache_failure(capsys.readouterr().out)
+    comment = _attempt_comment(monkeypatch, excinfo.value)
+    _assert_explains_pycache_failure(comment)
+    assert comment.endswith("Reason: the unmutated tests fail\n```")
+
+
+def test_unmutated_failure_with_zero_threshold_is_explained_on_the_pr(
+    monkeypatch, pycache_repo, capsys
+):
+    monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg())
+
+    report = mutation_gate("feature", "feature", pycache_repo)
+
+    assert report.result.passed is True
+    _assert_explains_pycache_failure(capsys.readouterr().out)
+    _assert_explains_pycache_failure(implement_issue.build_mutation_review_section(report))
+
+
+NOISY_CHECK = """\
+import os, sys
+sys.path.insert(0, 'src')
+import calc
+if os.environ.get('PYTHONPYCACHEPREFIX') or 'ALWAYS' in os.environ:
+    print('START')
+    print('fox\\n' * 1_300_000)
+    print('```')
+    print('key', os.environ['EXAMPLE_API_KEY'], 'home', os.environ['HOME'] + '/x')
+    print('in', os.getcwd() + '/tests/a.py', file=sys.stderr)
+    print('in', os.getcwd() + '/tests/b.py')
+    sys.exit(1)
+assert calc.add(1, 2) == 3
+"""
+
+
+@pytest.mark.parametrize("stage", ["tests", "mutation"])
+def test_long_private_output_is_safe_in_the_issue_comment(monkeypatch, tmp_path, capsys, stage):
+    repo = _calc_repo(tmp_path, monkeypatch, NOISY_CHECK)
+    monkeypatch.delenv("PYTHONPYCACHEPREFIX", raising=False)
+    monkeypatch.setenv("EXAMPLE_API_KEY", "quick/brown+fox==")
+    monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg(mutation_threshold=50))
+    if stage == "tests":
+        monkeypatch.setenv("ALWAYS", "1")
+        valid, error = implement_issue.verify_implementation("feature", repo_dir=repo)
+        assert not valid
+        reason = "fox"  # the comment keeps the last 500 characters of the output
+    else:
+        with pytest.raises(implement_issue.MutationGateError) as excinfo:
+            mutation_gate("feature", "feature", repo)
+        error = excinfo.value
+        reason = "Reason: the unmutated tests fail"
+        log = capsys.readouterr().out
+        assert log.count("\nfox") < implement_issue.LOG_OUTPUT_LINES
+
+    comment = _attempt_comment(monkeypatch, error)
+
+    assert reason in comment
+    assert "key *** home ~/x" in comment
+    assert "in ./tests/b.py" in comment
+    for private in ("quick/brown+fox==", os.environ["HOME"], str(repo), "START"):
+        assert private not in comment
+    assert len(comment) < 2100
+    title, _, block = comment.partition("\n\n")
+    assert block.startswith("````\n")
+    assert block.endswith("\n````")
+    assert "\n```\n" in block
+
+
 def test_run_changed_lines_stage_prints_counts_and_timed_out_mutants(monkeypatch, capsys):
     report = _report(survivors=[_survivor()], killed=3, timed_out=[_mutant()])
     monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg())
