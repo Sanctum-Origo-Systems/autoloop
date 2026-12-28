@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.30.1
+
+A failed build no longer loses its code. Until now, AutoLoop deleted the branch of every failed build, also when the agent had already committed its work. Now the branch stays, and a comment on the issue says where it is. When the tests fail before the mutation check, the log and the comment show what they printed. Thanks to another team's report.
+
+### Implement
+- fix: keep the local branch of a failed build that has commits, name it and its last commit on the issue, and rename it when the issue is built again; `autoloop prune` deletes it once the issue is closed and the newest commit is more than 30 days old (#733, PR #736) (written by hand)
+
+### Mutation check
+- fix: when the unmutated tests fail, time out or run out of memory, show the end of their output, and for a failure also how that run differs from the normal one and the command to repeat it (#732, PR #735) (written by hand)
+
+### Privacy
+- fix: test output in issue comments no longer shows the values of environment variables that look like secrets, or the work and home folders; backticks in it can't end the code block (#732, PR #735)
+
+### CI
+- chore: AutoLoop's own cleanup workflow uses v0.30.0 (#729) (made by `autoloop upgrade`)
+
+### Docs
+- docs: say where the code of a failed build is, and why tests can pass normally but fail before the mutation check (PR #735, PR #736)
+- docs: install examples and the `templates/autoloop-cleanup.yml` pin point at v0.30.1.
+
+Total: 3 PRs, $0.00 (2 written by hand, 1 made by `autoloop upgrade`)
+
 ## v0.30.0
 
 Easier to start with. The README is now one page that leads from installing AutoLoop to merging a first pull request, and the details moved to short pages in `docs/`. Builds get 30 minutes instead of 15, because issues are split less since v0.28.0. A missing `autoloop.toml` or `repo` now gives a message that says what to do, and pull requests are no longer assigned to AutoLoop's maintainer when nobody is set.
