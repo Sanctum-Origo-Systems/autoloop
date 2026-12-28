@@ -112,7 +112,7 @@ Summary: {summary}
 
 Respond with JSON only:
 {{
-  "files": ["src/patina/example.py", "tests/test_example.py"],
+  "files": ["src/fox/example.py", "tests/test_example.py"],
   "current_behavior": "what happens now (only if type is bug, else empty string)",
   "expected_behavior": "specific, testable description of correct behavior",
   "acceptance_criteria": ["criterion 1", "criterion 2"],
@@ -654,7 +654,7 @@ def build_issue(
             else:
                 print("claude CLI not found. Using manual entry.\n")
 
-        files = prompt_multiline("Files to Modify", "one per line, e.g. src/patina/store.py")
+        files = prompt_multiline("Files to Modify", "one per line, e.g. src/fox/example.py")
 
         current_behavior = ""
         if issue_type == "bug":
@@ -694,10 +694,7 @@ def build_issue(
 
 def main():
     from autoloop import __version__
-    from autoloop.config import RepoContext, load_config
-
-    cfg = load_config()
-    ctx = RepoContext(repo_dir=Path.cwd())
+    from autoloop.config import RepoContext, exit_on_repo_error, load_config
 
     parser = argparse.ArgumentParser(description="Create or edit a GitHub issue")
     parser.add_argument(
@@ -741,6 +738,11 @@ def main():
         help="Task numbers to skip when using --from-spec (e.g. --skip 1,2)",
     )
     args = parser.parse_args()
+
+    # After parsing, so that --help and --version work without a valid config.
+    with exit_on_repo_error():
+        cfg = load_config()
+    ctx = RepoContext(repo_dir=Path.cwd())
 
     if args.from_spec:
         create_issues_from_spec(ctx, args.from_spec, skip=args.skip, cfg=cfg, dry_run=args.dry_run)

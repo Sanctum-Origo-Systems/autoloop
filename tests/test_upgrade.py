@@ -1438,6 +1438,55 @@ def test_second_run_after_the_merge_finds_nothing(repo, commands, monkeypatch, c
     commands.assert_nothing_published()
 
 
+# --- A config without a valid repo (#725) ---
+
+NO_REPO = pytest.mark.parametrize(
+    ("toml", "shown", "problem"),
+    [
+        ('verify_cmd = "true"\n', "(not set)", "repo is not set in autoloop.toml."),
+        ('repo = "fox"\n', "fox", "sets it to 'fox'"),
+    ],
+    ids=["missing", "invalid"],
+)
+
+
+@NO_REPO
+def test_preview_works_without_a_valid_repo(
+    repo, commands, monkeypatch, capsys, toml, shown, problem
+):
+    _publish(repo, _settings(), toml, workflow=None)
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert f"Repo: {shown}\n" in out
+    assert "add to permissions.allow: Bash(git rm *)" in out
+    needs_a_person = out.partition("Needs a person:")[2]
+    assert problem in needs_a_person
+    assert '\n    repo = "owner/name"\n' in needs_a_person
+    assert "\n    autoloop init --repo owner/name\n" in needs_a_person
+    assert not [cmd for cmd in commands.calls if cmd[0] == "gh"]
+
+
+@NO_REPO
+def test_no_pull_request_without_a_valid_repo(
+    repo, commands, monkeypatch, capsys, toml, shown, problem
+):
+    _publish(repo, _settings(), toml)
+    assert _run_cli(monkeypatch, "--yes") == 1
+    captured = capsys.readouterr()
+    assert "Will change:" in captured.out
+    assert captured.err.startswith("Error: can't open a pull request: repo ")
+    assert problem in captured.err
+    commands.assert_nothing_published()
+    assert not [cmd for cmd in commands.calls if cmd[0] == "gh"]
+
+
+def test_without_a_repo_and_nothing_to_change(repo, commands, monkeypatch, capsys):
+    _publish(repo, UP_TO_DATE, 'verify_cmd = "true"\n')
+    assert _run_cli(monkeypatch, "--yes") == 0
+    assert "repo is not set in autoloop.toml." in capsys.readouterr().out
+    assert not [cmd for cmd in commands.calls if cmd[0] == "gh"]
+
+
 def test_docs_list_every_step():
     page = (Path(__file__).parent.parent / "docs" / "upgrading.md").read_text()
     documented = [name for name in upgrade.STEPS if f"| `{name}` | " in page]

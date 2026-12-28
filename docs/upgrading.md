@@ -56,7 +56,7 @@ Create the label "external" on GitHub now, and open a pull request with the rest
 - **Your checkout is not touched.** The command reads the files from the default branch on GitHub, so local edits and unmerged branches don't count. It commits in a temporary worktree and pushes the branch `chore/autoloop-upgrade`. If a pull request from that branch is already open, it prints its URL and stops.
 - **New permissions are shown first**, in the preview and in the pull request, whose description then starts with a `Permission changes` section. Merging it is what gives agents that access.
 - **It only adds what is missing**, and keeps your comments and formatting. `Left alone` lists the models and the `max_story_points` you set that differ from the defaults, and an `impl_timeout` below the default. They are never changed.
-- **`Needs a person`** lists what it won't edit by itself, with the text to paste: a file in a layout it doesn't recognise, a rule that would block something you allowed, or a missing `review-queue` job.
+- **`Needs a person`** lists what it won't edit by itself, with the text to paste: a file in a layout it doesn't recognise, a rule that would block something you allowed, a missing `review-queue` job, or a missing `repo` in `autoloop.toml`. Without a valid `repo` it can't check labels or open a pull request.
 - **Missing labels are created right away**, because they aren't part of a pull request. An existing label keeps its colour and description.
 
 ### The steps

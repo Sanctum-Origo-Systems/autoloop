@@ -198,7 +198,7 @@ def test_timer_prefix_loaded_from_toml(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
-    toml_path.write_text('timer_prefix = "patina"\n')
+    toml_path.write_text('repo = "owner/repo"\ntimer_prefix = "patina"\n')
 
     from autoloop.config import load_config
 

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
+from autoloop import create_issue
 from autoloop.config import RepoContext
 from autoloop.create_issue import (
     DEFAULT_ACCEPTANCE,
@@ -920,6 +921,47 @@ def test_build_issue_bug_prompts_current_behavior(monkeypatch, ctx):
     monkeypatch.setattr("builtins.input", lambda prompt="": next(inputs))
     title, body = build_issue(ctx, cfg)
     assert "## Current Behavior\nIt crashes with IndexError" in body
+
+
+def test_example_paths_use_a_neutral_project_name(monkeypatch, ctx):
+    monkeypatch.setattr("shutil.which", lambda cmd: None)
+    hints = {}
+
+    def fake_multiline(label, hint=""):
+        hints[label] = hint
+        return ""
+
+    monkeypatch.setattr(create_issue, "prompt_multiline", fake_multiline)
+    monkeypatch.setattr("builtins.input", lambda prompt="": "Add verbose flag")
+    build_issue(ctx, _cfg(), issue_type="feature")
+    assert hints["Files to Modify"] == "one per line, e.g. src/fox/example.py"
+    assert '"files": ["src/fox/example.py", ' in create_issue.SUGGEST_PROMPT
+
+
+# --- main: a config without a valid repo (#725) ---
+
+
+def test_main_without_repo_prints_the_message_and_starts_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("AUTOLOOP_REPO", raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "autoloop.toml").write_text('verify_cmd = "true"\n')
+    monkeypatch.setattr("sys.argv", ["create_issue"])
+    with patch("subprocess.run") as run, pytest.raises(SystemExit) as exc:
+        create_issue.main()
+    assert exc.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert err.startswith("repo is not set in autoloop.toml.") and err.count("\n") == 1
+    run.assert_not_called()
+
+
+def test_main_help_needs_no_config(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("sys.argv", ["create_issue", "--help"])
+    with pytest.raises(SystemExit) as exc:
+        create_issue.main()
+    assert exc.value.code == 0
+    assert "--from-spec" in capsys.readouterr().out
 
 
 # --- Backward compatibility: ## Enhancement still works ---

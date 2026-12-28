@@ -870,8 +870,11 @@ def test_eval_snapshot_no_history(mcp_tools, tmp_path):
 @pytest.mark.parametrize(
     ("toml", "expected"),
     [
-        ('[eval]\nmodule_prefixes = ["api/", "worker/"]\n', ["api/", "worker/"]),
-        ("[eval]\n", None),
+        (
+            'repo = "acme-corp/widget"\n[eval]\nmodule_prefixes = ["api/", "worker/"]\n',
+            ["api/", "worker/"],
+        ),
+        ('repo = "acme-corp/widget"\n[eval]\n', None),
         (None, None),
     ],
 )
@@ -887,6 +890,7 @@ def test_eval_passes_module_prefixes(mcp_tools, tmp_path, toml, expected):
 
     with (
         patch("autoloop.mcp_server.RepoContext", side_effect=_make_ctx),
+        patch("autoloop.eval.fetch_pr_data", return_value=[]),
         patch("autoloop.eval.compute_snapshot", side_effect=fake_compute),
         patch("autoloop.eval.format_snapshot", return_value="snapshot"),
     ):

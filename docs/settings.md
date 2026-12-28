@@ -27,13 +27,13 @@ mode = "changed-lines"
 
 | Setting | Default | What it does |
 |---|---|---|
-| `repo` | (required) | GitHub `owner/repo` (required) |
+| `repo` | (required) | GitHub repo as `owner/name`. If it is missing, empty or in another form, commands stop with a message, unless `AUTOLOOP_REPO` sets it |
 | `default_branch` | `""` (auto-detect) | Branch that PRs target and worktrees branch from (e.g. `"trunk"`). Empty (default) auto-detects it from `origin/HEAD` (`git symbolic-ref refs/remotes/origin/HEAD`), and falls back to `main` when that is unset or git fails. Run `git remote set-head origin --auto` if detection picks the wrong branch |
 | `verify_cmd` | `uv run pytest` | Command to validate implementation |
 | `lint_command` | `""` (none) | Lint check command, e.g. `ruff check && ruff format --check`. Empty skips linting. `autoloop setup` fills it in if it finds one |
 | `test_pattern` | `"tests/*.py"` | Glob that matches your test files. `*` also matches `/`, so `"*/tests/*"` matches tests in any top-level folder. Empty turns off the check that a change adds tests, and the mutation tests. `autoloop setup` fills it in |
 | `protected_paths` | `["autoloop/"]` | Paths the bot must never modify. `autoloop setup` and `init` write `["autoloop.toml"]` |
-| `pr_reviewer` | (none) | GitHub username assigned to PRs |
+| `pr_reviewer` | (none) | GitHub username assigned to PRs. Without it, PRs have no assignee |
 | `timer_prefix` | `autoloop` | Systemd timer prefix for status detection (use your app name, e.g. `myapp`) |
 
 ## Models and time limits

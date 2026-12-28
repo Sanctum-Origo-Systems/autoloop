@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -13,8 +14,8 @@ from unittest.mock import patch
 
 import pytest
 
-from autoloop.config import RepoContext
-from autoloop.mcp_server import _make_context, _read_last_runs
+from autoloop.config import RepoConfigError, RepoContext
+from autoloop.mcp_server import _check_config, _make_context, _read_last_runs
 
 
 # --- Fake FastMCP for testing tool registration ---
@@ -139,6 +140,58 @@ def test_status_per_repo_isolation(mcp_tools, tmp_path, monkeypatch):
 
     assert len(contexts) == 2
     assert contexts[0].data_dir != contexts[1].data_dir
+
+
+# --- A config without a valid repo (#725) ---
+
+
+@pytest.mark.parametrize(
+    ("toml", "message"),
+    [('verify_cmd = "true"\n', "repo is not set"), ('repo = "fox"\n', "sets it to 'fox'")],
+    ids=["missing", "invalid"],
+)
+@pytest.mark.parametrize(
+    ("tool", "kwargs"),
+    [
+        ("autoloop_implement", {}),
+        ("autoloop_triage", {}),
+        ("autoloop_fix_pr", {"pr_number": 7}),
+        ("autoloop_review_pr", {"pr_number": 7}),
+        ("autoloop_preflight", {}),
+        ("autoloop_status", {}),
+        ("autoloop_eval", {}),
+    ],
+)
+def test_tool_reports_a_bad_repo(mcp_tools, tmp_path, monkeypatch, tool, kwargs, toml, message):
+    """The error reaches the client, and nothing but the git lookup of the data dir is started."""
+    monkeypatch.delenv("AUTOLOOP_REPO", raising=False)
+    (tmp_path / "autoloop.toml").write_text(toml)
+    started = []
+
+    def fake_run(cmd, **kwargs):
+        started.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, "", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_run)
+
+    with pytest.raises(RepoConfigError, match=message):
+        result = mcp_tools[tool](repo_dir=str(tmp_path), **kwargs)
+        if asyncio.iscoroutine(result):
+            asyncio.run(result)
+
+    assert [cmd for cmd in started if cmd[:3] != ["git", "remote", "get-url"]] == []
+
+
+def test_check_config_uses_cwd_and_leaves_a_missing_file_to_the_run(tmp_path, monkeypatch):
+    monkeypatch.delenv("AUTOLOOP_REPO", raising=False)
+    monkeypatch.chdir(tmp_path)
+    _check_config(None)
+    (tmp_path / "autoloop.toml").write_text('repo = ""\n')
+    with pytest.raises(RepoConfigError):
+        _check_config(None)
+    (tmp_path / "autoloop.toml").write_text('repo = "example/fox"\n')
+    _check_config(None)
 
 
 # --- _spawn: reaping, logging, non-blocking ---

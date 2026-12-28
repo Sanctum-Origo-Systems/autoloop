@@ -56,13 +56,15 @@ class Result:
 
 def check_autoloop_toml(ctx: RepoContext) -> tuple[bool, str]:
     """Validate that autoloop.toml exists and parses without error."""
-    from autoloop.config import load_config
+    from autoloop.config import RepoConfigError, load_config
 
     config_path = ctx.repo_dir / "autoloop.toml"
     try:
         load_config(config_path)
     except FileNotFoundError:
         return False, "autoloop.toml not found"
+    except RepoConfigError as exc:
+        return False, str(exc)
     except Exception as exc:
         return False, f"autoloop.toml invalid: {exc}"
     return True, "autoloop.toml found and valid"
@@ -89,11 +91,14 @@ def check_claude_cli_installed() -> tuple[bool, str]:
 
 
 def _load_cfg(ctx: RepoContext) -> AutoLoopConfig:
-    """Load ctx's autoloop.toml, or return defaults rooted at ctx.repo_dir if that fails."""
+    """Load ctx's autoloop.toml, or return defaults rooted at ctx.repo_dir if that fails.
+
+    Like the checks below, it doesn't need a valid `repo`: only check_autoloop_toml reports that.
+    """
     from autoloop.config import load_config
 
     try:
-        return load_config(ctx.repo_dir / "autoloop.toml")
+        return load_config(ctx.repo_dir / "autoloop.toml", require_repo=False)
     except Exception:
         return AutoLoopConfig(project_dir=str(ctx.repo_dir))
 
@@ -289,7 +294,7 @@ def check_jev(ctx: RepoContext) -> tuple[bool, str]:
 
     config_path = ctx.repo_dir / "autoloop.toml"
     try:
-        cfg = load_config(config_path)
+        cfg = load_config(config_path, require_repo=False)
     except Exception:
         return False, "could not load autoloop.toml to read jev config"
 
@@ -315,7 +320,7 @@ def check_worktree_isolation(ctx: RepoContext) -> tuple[bool, str]:
 
     config_path = ctx.repo_dir / "autoloop.toml"
     try:
-        cfg = load_config(config_path)
+        cfg = load_config(config_path, require_repo=False)
     except Exception:
         return False, "could not load autoloop.toml to read isolation config"
 
@@ -343,7 +348,7 @@ def check_verify_cmd(ctx: RepoContext, cfg: AutoLoopConfig | None = None) -> tup
 
     if cfg is None:
         try:
-            cfg = load_config(ctx.repo_dir / "autoloop.toml")
+            cfg = load_config(ctx.repo_dir / "autoloop.toml", require_repo=False)
         except Exception:
             return False, "could not load autoloop.toml to read verify_cmd"
 
@@ -382,7 +387,7 @@ def check_test_pattern(ctx: RepoContext) -> tuple[bool | Literal["warn"], str]:
 
     config_path = ctx.repo_dir / "autoloop.toml"
     try:
-        cfg = load_config(config_path)
+        cfg = load_config(config_path, require_repo=False)
     except Exception:
         return False, "could not load autoloop.toml to read test_pattern"
 

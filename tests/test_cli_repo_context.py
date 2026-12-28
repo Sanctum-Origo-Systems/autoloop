@@ -156,6 +156,117 @@ class TestCliPassesCtxToPrune:
         assert mock_prune.call_args.kwargs == {"dry_run": expected}
 
 
+class TestConfigWithoutValidRepo:
+    """Such a config must never reach gh or claude (#725)."""
+
+    NOT_SET = 'repo is not set in autoloop.toml. Add repo = "owner/name", or run autoloop setup.\n'
+
+    @pytest.fixture()
+    def commands(self, monkeypatch, tmp_path):
+        """Record every command that is started from a folder with an autoloop.toml."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.delenv("AUTOLOOP_REPO", raising=False)
+        started = []
+
+        def record(cmd, *args, **kwargs):
+            started.append(cmd)
+            raise AssertionError(f"started {cmd}")
+
+        monkeypatch.setattr("subprocess.run", record)
+        monkeypatch.setattr("subprocess.Popen", record)
+        return started
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["triage"],
+            ["implement"],
+            ["status"],
+            ["plan", "--from-spec", "spec.md"],
+            ["fix-pr", "7"],
+            ["review-pr", "7"],
+            ["auto-close-parent", "7"],
+            ["review-queue"],
+            ["eval"],
+            ["jev-report"],
+            ["preflight"],
+            ["prune"],
+        ],
+        ids=lambda argv: argv[0],
+    )
+    def test_command_stops_with_the_message(self, monkeypatch, tmp_path, capsys, commands, argv):
+        (tmp_path / "autoloop.toml").write_text('verify_cmd = "true"\n')
+        monkeypatch.setattr("sys.argv", ["autoloop", *argv])
+
+        with pytest.raises(SystemExit) as exc:
+            main()
+
+        assert exc.value.code == 1
+        assert capsys.readouterr() == ("", self.NOT_SET)
+        assert commands == []
+
+    @pytest.mark.parametrize("command", ["triage", "implement", "status"])
+    @pytest.mark.parametrize("repo", ["", "fox", "über — fox/app"])
+    def test_invalid_value_stops_the_command(
+        self, monkeypatch, tmp_path, capsys, commands, command, repo
+    ):
+        (tmp_path / "autoloop.toml").write_text(f'repo = "{repo}"\n', encoding="utf-8")
+        monkeypatch.setattr("sys.argv", ["autoloop", command])
+
+        with pytest.raises(SystemExit) as exc:
+            main()
+
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert err.count("\n") == 1
+        assert repr(repo) in err if repo else err == self.NOT_SET
+        assert commands == []
+
+    @pytest.mark.parametrize("argv", [["version"], ["--version"], ["--help"], ["triage", "--help"]])
+    def test_commands_that_need_no_repo_still_work(
+        self, monkeypatch, tmp_path, capsys, commands, argv
+    ):
+        (tmp_path / "autoloop.toml").write_text('verify_cmd = "true"\n')
+        monkeypatch.setattr("sys.argv", ["autoloop", *argv])
+        try:
+            main()
+        except SystemExit as exc:
+            assert exc.code == 0
+        assert "autoloop" in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        ("argv", "target"),
+        [
+            (["init", "--repo", "example/fox"], "autoloop.init.run_init"),
+            (["setup"], "autoloop.setup_repo.run_setup"),
+            (["upgrade"], "autoloop.upgrade.run_upgrade"),
+        ],
+        ids=["init", "setup", "upgrade"],
+    )
+    def test_setup_commands_still_start(self, monkeypatch, tmp_path, commands, argv, target):
+        (tmp_path / "autoloop.toml").write_text('verify_cmd = "true"\n')
+        monkeypatch.setattr("sys.argv", ["autoloop", *argv])
+        with patch(target, return_value=0) as run:
+            try:
+                main()
+            except SystemExit as exc:
+                assert exc.code == 0
+        run.assert_called_once()
+
+    def test_triage_gets_the_config_that_was_checked(self, monkeypatch, tmp_path):
+        monkeypatch.setattr("sys.argv", ["autoloop", "triage"])
+        cfg = _cfg()
+        with (
+            patch("autoloop.config.RepoContext", return_value=_mock_ctx(repo_dir=tmp_path)),
+            patch("autoloop.config.load_config", return_value=cfg) as load,
+            patch("autoloop.triage_issues.main") as triage,
+        ):
+            main()
+        assert triage.call_args.kwargs["cfg"] is cfg
+        load.assert_called_once()
+
+
 class TestRepoContextUsesRepoDirNotCwd:
     def test_pipeline_uses_ctx_repo_dir_not_cwd(self, tmp_path, monkeypatch):
         """Verify ctx.repo_dir is used for file ops, not process cwd."""

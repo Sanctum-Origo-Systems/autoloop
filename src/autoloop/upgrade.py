@@ -24,6 +24,7 @@ from autoloop.config import (
     default_branch_name,
     default_branch_ref,
     parse_upgrade_skip,
+    repo_problem,
 )
 from autoloop.init import DENY_LIST, LABELS
 from autoloop.repo_pr import RepoPRError, _find_open_pr, _run, open_repo_pr
@@ -433,7 +434,9 @@ def external_label(state: RepoState) -> list[Result]:
         except ValueError as exc:
             message = f"can't be edited automatically: {exc}. Add this to {LABELS_KEY}:"
             results.append(Message(CONFIG_PATH, message, json.dumps(EXTERNAL_LABEL)))
-    results += [label for label in missing_labels(state.cfg) if label.name == EXTERNAL_LABEL]
+    # Without a valid repo there is nowhere to look. run_upgrade() reports that.
+    if not repo_problem(state.cfg.repo):
+        results += [label for label in missing_labels(state.cfg) if label.name == EXTERNAL_LABEL]
     return results
 
 
@@ -497,7 +500,8 @@ def review_queue_job(state: RepoState) -> Result:
     text = _workflow(state)
     if text is None:
         advice = "is missing on the default branch. This creates it and keeps your existing files:"
-        return Message(WORKFLOW_PATH, advice, f"autoloop init --repo {state.cfg.repo}")
+        repo = "owner/name" if repo_problem(state.cfg.repo) else state.cfg.repo
+        return Message(WORKFLOW_PATH, advice, f"autoloop init --repo {repo}")
     if runs_review_queue(text):
         return None
     advice = (
@@ -725,7 +729,7 @@ def format_preview(cfg: AutoLoopConfig, results: list[Result]) -> str:
     messages = [r for r in results if isinstance(r, Message)]
     lines = [
         f"autoloop {__version__}",
-        f"Repo: {cfg.repo}",
+        f"Repo: {cfg.repo or '(not set)'}",
         f"Default branch: {default_branch_name(cfg)}",
         "",
     ]
@@ -820,10 +824,16 @@ def run_upgrade(repo_dir: Path, *, dry_run: bool = False, yes: bool = False) -> 
     A missing label is created first. If that fails, no pull request is opened; if the pull
     request fails, the label stays. *yes* skips the question. *dry_run* stops after the preview,
     even with *yes*. Returns the exit code.
+
+    Without a valid `repo` in autoloop.toml, the preview says so and leaves out GitHub's labels,
+    and a pull request that is needed can't be opened.
     """
     try:
         state = load_state(repo_dir)
         results = _run_steps(state)
+        if problem := repo_problem(state.cfg.repo):
+            advice = f"needs a valid repo. Its labels were not checked. {problem}"
+            results.append(Message(CONFIG_PATH, advice, 'repo = "owner/name"'))
         print(format_preview(state.cfg, results))
         if dry_run:
             if any(results):
@@ -833,6 +843,8 @@ def run_upgrade(repo_dir: Path, *, dry_run: bool = False, yes: bool = False) -> 
         labels = [r for r in results if isinstance(r, NewLabel)]
         if not files and not labels:
             return 0
+        if problem:
+            raise UpgradeError(f"can't open a pull request: {problem}")
         if files and (url := _find_open_pr(state.cfg, UPGRADE_BRANCH, repo_dir)):
             print(f"An upgrade pull request is already open: {url}")
             return 0

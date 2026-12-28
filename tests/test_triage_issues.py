@@ -10,6 +10,7 @@ import pytest
 
 from autoloop.claude_runner import ClaudeResult
 from autoloop.triage_issues import (
+    FILE_DISCOVERY_PROMPT,
     REWRITE_PROMPT,
     SUB_ISSUE_PROMPT,
     _extract_dependency_notes,
@@ -4570,6 +4571,27 @@ def test_create_sub_issues_regression_bare_dep_two_steps(monkeypatch):
 
 
 # --- Session detection in triage main ---
+
+
+def test_file_discovery_prompt_uses_a_neutral_project_name():
+    assert '"path": "src/fox/example.py"' in FILE_DISCOVERY_PROMPT
+
+
+def test_triage_main_uses_the_given_config():
+    cfg = _cfg(project_dir="/fox")
+    with (
+        patch("autoloop.config.load_config") as load,
+        patch(
+            "autoloop.implement_issue.detect_active_claude_session", return_value=False
+        ) as detect,
+        patch("autoloop.triage_issues.list_untriaged_issues", return_value=[]) as listed,
+    ):
+        from autoloop.triage_issues import main as triage_main
+
+        triage_main(ctx=_mock_ctx(), cfg=cfg)
+    load.assert_not_called()
+    detect.assert_called_once_with("/fox")
+    listed.assert_called_once_with(cfg)
 
 
 def test_triage_main_aborts_when_active_session_detected(capsys):

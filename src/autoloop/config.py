@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -71,7 +74,8 @@ class RepoContext:
 
 @dataclass
 class AutoLoopConfig:
-    repo: str = "Sanctum-Origo-Systems/patina"
+    # Has no usable default: load_config() refuses a config that doesn't name a repo.
+    repo: str = ""
     triage_model: str = "sonnet"
     impl_model: str = "claude-opus-5-6"
     review_model: str = ""
@@ -215,10 +219,34 @@ _ENV_MAP: dict[str, tuple[str, type]] = {
 }
 
 
-def load_config(path: Path | None = None) -> AutoLoopConfig:
+class RepoConfigError(ValueError):
+    """`repo` is missing or isn't owner/name. The message tells the user what to do."""
+
+
+def repo_problem(repo: object) -> str:
+    """Return what is wrong with *repo* as the config's `repo`, or "" if it is owner/name."""
+    if repo is None or repo == "":
+        return 'repo is not set in autoloop.toml. Add repo = "owner/name", or run autoloop setup.'
+    if not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII):
+        return f'repo must be "owner/name", but autoloop.toml or AUTOLOOP_REPO sets it to {repo!r}.'
+    return ""
+
+
+@contextmanager
+def exit_on_repo_error() -> Iterator[None]:
+    """End the command with exit code 1 and only the message if `repo` can't be used."""
+    try:
+        yield
+    except RepoConfigError as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)
+
+
+def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoLoopConfig:
     """Load config with precedence: env vars > TOML file > dataclass defaults.
 
-    Raises FileNotFoundError when the resolved config path does not exist.
+    Raises FileNotFoundError when the resolved config path does not exist, and RepoConfigError
+    when `repo` isn't owner/name. With require_repo=False, `repo` isn't checked.
     """
     config_path = path or Path.cwd() / "autoloop.toml"
     if not config_path.exists():
@@ -412,6 +440,9 @@ def load_config(path: Path | None = None) -> AutoLoopConfig:
 
     if not config.review_model:
         config.review_model = config.impl_model
+
+    if require_repo and (problem := repo_problem(config.repo)):
+        raise RepoConfigError(problem)
 
     return config
 

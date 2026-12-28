@@ -66,8 +66,8 @@ protected_paths = ["autoloop.toml"]
 
 # Scheduling: autoloop uses systemd user timers for scheduled runs.
 # The timer_prefix controls which timers `autoloop status` looks for.
-# E.g. if your timers are named patina-triage.timer / patina-implement.timer,
-# set timer_prefix = "patina".
+# E.g. if your timers are named fox-triage.timer / fox-implement.timer,
+# set timer_prefix = "fox".
 # timer_prefix = "autoloop"
 
 # Labels that indicate an issue has already been triaged.
