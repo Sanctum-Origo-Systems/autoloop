@@ -1,0 +1,99 @@
+# How it works
+
+You write a GitHub issue. autoloop builds it and opens a pull request (PR). You review the PR and merge it.
+
+```
+Issue --> Triage --> Implement --> Review PR
+                                      |
+                                 Pass? --> PR ready for human merge
+                                 Fail? --> Fix PR --> Review again (up to 3 rounds)
+                                              |
+                                 Exhausted? --> needs-human label
+```
+
+## Triage
+
+Triage reads each new issue and decides whether it's clear enough and small enough to build. It puts a [label](review-queue.md#labels) on the issue, and splits one that's too big.
+
+```bash
+autoloop triage                         # triage all untriaged issues (single pass)
+autoloop triage --drain                 # loop until all sub-issues are triaged
+autoloop triage --drain --max-rounds 3  # custom safety limit (default: 5)
+autoloop triage --issue 42              # triage a specific issue
+```
+
+By default, triage runs a single pass over untriaged issues. Use `--drain` to loop until no untriaged issues remain — this is useful when decomposition creates new sub-issues that themselves need triage. The `--max-rounds` flag sets a safety limit on drain iterations (default 5).
+
+## Implement
+
+```bash
+autoloop implement              # implements the top ready issue
+autoloop implement --issue 42   # implements a specific issue
+autoloop implement --issue 42 --ignore-open-prs  # even if an open PR already closes it
+autoloop implement --max-issues 5  # attempts up to 5 issues in sequence, each once
+```
+
+For each issue, autoloop:
+1. Creates a feature branch
+2. Runs Claude to implement the changes
+3. Runs your `verify_cmd` and lint checks
+4. Reviews the implementation for quality
+5. Retries on failure (up to `max_retries`)
+6. Opens a PR with run stats (duration, cost, tokens)
+7. Rebuilds the [Review Queue issue](review-queue.md), whether or not a PR was opened
+
+### If someone else is already on it
+
+Just before building an issue, implement asks GitHub whether an open PR already closes it, for example with `Fixes #42` in the PR description. Autoloop's own PR, from an `autoloop/42-…` branch in the same repo, doesn't count. Any other PR does, whether it comes from a fork or from a branch in the repo. If there is one, or if GitHub can't be asked:
+
+- A batch run prints the reason and goes on to the next ready issue. The skipped issue keeps its labels and doesn't count toward `--max-issues` or as a failure.
+- `--issue N` prints the reason and stops without changing anything on GitHub. Add `--ignore-open-prs` to skip the check and build anyway. The flag only works with `--issue`.
+
+### Ask for a design first
+
+Put the label `design-required` on an issue, or run `autoloop implement --require-design`. autoloop then writes a design as a comment on the issue, adds `needs-design` and stops. Read the design, remove `needs-design` if you agree, and the next run builds it.
+
+## On your machine, or on a server
+
+| | Local mode | Unattended mode |
+|---|---|---|
+| Where | Your machine | VPS / remote server |
+| Trigger | You run the command | systemd timer / cron |
+| Gate | You review + merge PRs | Same. You're still the human gate |
+| Best for | Evaluating autoloop, small projects | Trusted repos, overnight batch runs |
+
+Most people start on their own machine. Move to a server when you trust it: see [Running on a schedule](scheduling.md).
+
+## Other Claude Code sessions
+
+All commands that launch `claude -p` (implement,
+triage, review-pr, fix-pr, plan) check for active Claude Code sessions and
+exit with a clear message if one is detected. To avoid conflicts, launch your
+interactive Claude Code session from the parent folder, or enable
+[worktree isolation](#worktree-isolation) to run autoloop in a separate working tree.
+
+## Worktree isolation
+
+By default, autoloop runs in your project directory. When worktree isolation is enabled, implement, review-pr, and fix-pr operate in a persistent git worktree at `~/.autoloop/<id>/worktrees/<branch>`, leaving your working tree untouched.
+
+```toml
+[implement]
+isolation = "worktree"
+```
+
+Benefits:
+- No session conflicts — autoloop and your interactive Claude Code session can run simultaneously
+- Untracked local files (e.g. `CLAUDE.local.md`) don't leak into the builder's context
+- Dependencies (`.venv`, `node_modules`) persist across runs — no reinstall per issue
+
+The worktree is reset to a clean branch from `origin/main` before each issue. Session detection is skipped for commands that use the worktree since they never touch your tree.
+
+With isolation on, implement's agent, verification, push and PR creation all run in the worktree, and the main checkout stays on `main` for the whole run. (It is still reset to a clean, up-to-date `main` at the start of each issue, so local `main` matches `origin/main` for branch comparisons.) `autoloop doctor` does a dry-run resolution of implement's working directory and fails if it is not under the worktree directory.
+
+Start with `isolation = "off"` (default). Enable on one repo to validate, then default on once first-attempt rates hold.
+
+## Where autoloop keeps its data
+
+Operational data (`run_history.jsonl`, `jev_decisions.jsonl`) is stored outside the repo tree in `~/.autoloop/<id>/`, keyed by git remote URL. This keeps operational data out of your working tree and supports multiple repos on the same machine.
+
+Published reports are explained under [Track your results](commands.md#track-your-results).

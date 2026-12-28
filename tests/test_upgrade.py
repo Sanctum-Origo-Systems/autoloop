@@ -1487,9 +1487,9 @@ def test_without_a_repo_and_nothing_to_change(repo, commands, monkeypatch, capsy
     assert not [cmd for cmd in commands.calls if cmd[0] == "gh"]
 
 
-def test_readme_lists_every_step():
-    readme = (Path(__file__).parent.parent / "README.md").read_text()
-    documented = [name for name in upgrade.STEPS if f"| `{name}` | " in readme]
+def test_docs_list_every_step():
+    page = (Path(__file__).parent.parent / "docs" / "upgrading.md").read_text()
+    documented = [name for name in upgrade.STEPS if f"| `{name}` | " in page]
     assert documented == list(upgrade.STEPS)
 
 

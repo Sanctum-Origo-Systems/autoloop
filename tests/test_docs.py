@@ -1,0 +1,136 @@
+"""Checks on README.md and docs/: links, settings, commands, and a README that stays short."""
+
+from __future__ import annotations
+
+import dataclasses
+import re
+from pathlib import Path
+
+import pytest
+
+from autoloop import config
+from autoloop.cli import main
+
+ROOT = Path(__file__).resolve().parent.parent
+README = (ROOT / "README.md").read_text(encoding="utf-8")
+DOCS = sorted((ROOT / "docs").glob("*.md"))
+PAGES = [ROOT / "README.md", ROOT / "CONTRIBUTING.md", *DOCS]
+
+_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+
+
+def _without_code(text: str) -> str:
+    return re.sub(r"^ *```.*?^ *```$", "", text, flags=re.M | re.S)
+
+
+def _anchors(page: Path) -> set[str]:
+    """The anchors GitHub gives the headings of *page*."""
+    headings = re.findall(r"^#+ (.+)$", _without_code(page.read_text(encoding="utf-8")), re.M)
+    return {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in headings}
+
+
+def _section(title: str, following: str) -> str:
+    """The README text between two headings. An issue example contains headings of its own."""
+    return README.split(f"\n## {title}\n", 1)[1].split(f"\n## {following}\n", 1)[0]
+
+
+FIRST_STEPS = _section("Get your first pull request", "What it costs")
+
+
+@pytest.mark.parametrize("page", PAGES, ids=lambda p: p.name)
+def test_links_between_pages_work(page):
+    broken = []
+    for link in _LINK_RE.findall(_without_code(page.read_text(encoding="utf-8"))):
+        if re.match(r"[a-z]+:", link):
+            continue
+        path, _, anchor = link.partition("#")
+        target = (page.parent / path).resolve() if path else page
+        if not target.exists() or (anchor and anchor not in _anchors(target)):
+            broken.append(link)
+    assert broken == []
+
+
+def test_readme_links_to_every_page():
+    assert [p.name for p in DOCS if f"(docs/{p.name}" not in README] == []
+
+
+def test_readme_stays_short():
+    """The Prerequisites section doesn't count: it lists versions that need explaining."""
+    lines = len(README.splitlines()) - len(
+        _section("Prerequisites", "Get your first pull request").splitlines()
+    )
+    assert lines <= 120, "Move details to the page under docs/ they belong to"
+
+
+def test_readme_shows_the_first_steps_in_order():
+    commands = ["uv tool install", "setup", "doctor", "triage", "implement --auto-fix"]
+    found = [FIRST_STEPS.index(c if c.startswith("uv") else f"\nautoloop {c}") for c in commands]
+    assert found == sorted(found)
+    assert "autoloop init" not in README
+
+
+def test_readme_installs_a_released_version():
+    assert re.search(r"autoloop@v\d+\.\d+\.\d+\n", FIRST_STEPS)
+    assert "@main" not in README
+
+
+def _setting_names() -> list[str]:
+    """Every setting as it is written in autoloop.toml, from the config dataclass."""
+    names = []
+    for field in dataclasses.fields(config.AutoLoopConfig):
+        name = field.name
+        if name.startswith("_") or name == "project_dir" or name.startswith("jev_"):
+            continue
+        if name.startswith("mutation_"):
+            name = name.replace("_", ".", 1)
+        elif name in ("implement_isolation", "upgrade_skip"):
+            name = name.replace("_", ".", 1)
+        elif name in ("fixup_window_days", "fixup_ignore", "module_prefixes"):
+            name = f"eval.{name}"
+        names.append(name)
+    return names
+
+
+def test_every_setting_is_listed_once():
+    page = (ROOT / "docs" / "settings.md").read_text(encoding="utf-8")
+    listed = re.findall(r"^\| `([^`]+)` \| (?!`)|^\| `([^`]+)` \| `", page, re.M)
+    names = [a or b for a, b in listed if not (a or b).startswith(("AUTOLOOP_", "JEV_"))]
+    assert sorted(names) == sorted(_setting_names())
+
+
+def test_every_environment_variable_is_listed():
+    page = (ROOT / "docs" / "settings.md").read_text(encoding="utf-8")
+    rows = dict(re.findall(r"^\| `((?:AUTOLOOP|JEV)_\w+)` \| `([\w.]+)` \|$", page, re.M))
+    expected = {name: setting for name, (setting, _) in config._ENV_MAP.items()}
+    assert rows == {**expected, "JEV_MODE": "jev.mode"}
+
+
+def test_every_jev_setting_is_listed():
+    page = (ROOT / "docs" / "jev.md").read_text(encoding="utf-8")
+    fields = [f.name for f in dataclasses.fields(config.AutoLoopConfig)]
+    names = [n.removeprefix("jev_") for n in fields if n.startswith("jev_") and n != "jev_bands"]
+    assert [n for n in names if f"| `{n}` |" not in page] == []
+    assert "[jev.bands." in page
+
+
+def _help(monkeypatch, capsys, *args: str) -> str:
+    monkeypatch.setattr("sys.argv", ["autoloop", *args, "--help"])
+    with pytest.raises(SystemExit):
+        main()
+    return capsys.readouterr().out
+
+
+def test_every_command_and_flag_is_documented(monkeypatch, capsys):
+    commands = re.search(r"\{([\w,-]+)\}", _help(monkeypatch, capsys))[1].split(",")
+    page = (ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+    assert [c for c in commands if f"| `autoloop {c}` |" not in page] == []
+
+    everything = README + "".join(p.read_text(encoding="utf-8") for p in DOCS)
+    missing = []
+    for command in commands:
+        for flag in set(re.findall(r"--[a-z][a-z-]*[a-z]", _help(monkeypatch, capsys, command))) - {
+            "--help"
+        }:
+            if not re.search(rf"{flag}(?![\w-])", everything):
+                missing.append(f"{command} {flag}")
+    assert sorted(missing) == []

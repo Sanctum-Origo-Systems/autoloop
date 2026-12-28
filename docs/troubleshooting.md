@@ -1,0 +1,19 @@
+# Troubleshooting
+
+**Start with `autoloop doctor`.** It checks your tools, your logins and your settings, and says how to fix what's wrong. `autoloop status` shows the last run and how many issues are ready.
+
+| What you see | What to do |
+|---|---|
+| Triage says `rejected` | The issue is missing something, usually testable acceptance criteria. Read its comment, edit the issue, remove the label and run triage again. See [Writing good issues](writing-issues.md) |
+| `No more ready issues` | Run `autoloop triage`. If an issue is `ready` but skipped, look for a second label, an open PR that closes it, or a `Depends on:` line. See [If someone else is already on it](how-it-works.md#if-someone-else-is-already-on-it) and [Put issues in order](writing-issues.md#put-issues-in-order) |
+| `needs-human` on an issue or PR | autoloop stopped and needs you. The last comment says why. Fix that, remove the label and run it again |
+| It says a Claude Code session is active | Close it, open it from the parent folder, or turn on [worktree isolation](how-it-works.md#worktree-isolation) |
+| The build is stopped at the time limit | Raise `impl_timeout`, or `test_timeout` if your tests are the slow part. See [Models and time limits](settings.md#models-and-time-limits) |
+| The build fails right away with a model error | Your `claude` is probably too old for that model. See [Prerequisites](../README.md#prerequisites) |
+| Agents can't edit files or run commands | The rules in `.claude/settings.json` must be on the default branch on GitHub. Merge them, then run `autoloop doctor` |
+| GitHub refuses the push of a workflow file | Run `gh auth refresh -s workflow`, then try again |
+| `autoloop-mcp` doesn't start after an update | Install again with the `mcp` extra. See [Using autoloop from Claude](mcp.md#set-it-up) |
+| A PR has conflicts or failing checks | Run `autoloop fix-pr <number>`. See [Fix one PR](pull-requests.md#fix-one-pr) |
+| Something changed after an update | Read [what changed in each version](upgrading.md#what-changed-in-each-version) |
+
+**Still stuck?** [Open an issue](https://github.com/Sanctum-Origo-Systems/autoloop/issues) with the output of `autoloop version` and `autoloop doctor`. Remove any keys or private text first.

@@ -1096,8 +1096,9 @@ def test_create_pr_uses_cfg_reviewer(monkeypatch):
     assert cmd[cmd.index("--assignee") + 1] == "review-bot"
 
 
-def test_create_pr_without_reviewer_assigns_nobody(monkeypatch):
-    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(pr_reviewer=""))
+def test_create_pr_assigns_nobody_without_reviewer(monkeypatch):
+    """Regression: with no reviewer set, PRs were assigned to autoloop's own maintainer."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg(pr_reviewer=AutoLoopConfig().pr_reviewer))
     calls = []
 
     def fake_run(cmd, **kwargs):
@@ -1107,9 +1108,10 @@ def test_create_pr_without_reviewer_assigns_nobody(monkeypatch):
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     create_pr({"number": 42, "title": "Add feature", "body": "## Type\nfeature"}, "autoloop/42-x")
 
-    (cmd,) = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
-    assert "--assignee" not in cmd
-    assert "" not in cmd
+    pr_calls = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+    assert len(pr_calls) == 1
+    assert "--assignee" not in pr_calls[0]
+    assert "" not in pr_calls[0]
 
 
 def test_create_pr_uses_cfg_repo(monkeypatch):
