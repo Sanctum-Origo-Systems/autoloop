@@ -209,8 +209,9 @@ def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
     """Fetch *branch*, updating only origin/<branch>, and read autoloop.toml from it.
 
     The returned state's cfg only has the fields that name the repo (repo, project_dir and
-    default_branch), the models and upgrade_skip. default_branch is what autoloop.toml sets, or
-    *branch* if it sets none. The models ignore environment variables.
+    default_branch), the models, max_story_points and upgrade_skip. default_branch is what
+    autoloop.toml sets, or *branch* if it sets none. The models and max_story_points ignore
+    environment variables.
     """
     # The explicit refspec updates origin/<branch> even in a single-branch clone.
     _git(
@@ -240,6 +241,10 @@ def _fetch_state(repo_dir: Path, branch: str) -> RepoState:
         raise UpgradeError(f"{CONFIG_PATH} on {default_branch_ref(cfg)}: {exc}") from exc
     for key in MODEL_KEYS:
         setattr(cfg, key, data.get(key, getattr(cfg, key)))
+    points = data.get("max_story_points", cfg.max_story_points)
+    if type(points) is not int:
+        raise UpgradeError(f"max_story_points in {CONFIG_PATH} must be a whole number")
+    cfg.max_story_points = points
     # The same precedence as load_config().
     cfg.repo = os.environ.get("AUTOLOOP_REPO") or data.get("repo", cfg.repo)
     cfg.default_branch = data.get("default_branch") or branch
@@ -668,8 +673,8 @@ def _add_to_json_list(text: str, key: str, rules: tuple[str, ...]) -> str:
 # --- Preview ---
 
 
-def _custom_models(cfg: AutoLoopConfig) -> list[str]:
-    """Return a line for each model that autoloop.toml sets to something other than the default."""
+def _custom_settings(cfg: AutoLoopConfig) -> list[str]:
+    """Return a line for each model or size limit in autoloop.toml that differs from the default."""
     defaults = AutoLoopConfig()
     lines = []
     for key in MODEL_KEYS:
@@ -679,6 +684,12 @@ def _custom_models(cfg: AutoLoopConfig) -> list[str]:
         if value not in (getattr(defaults, key), default):
             quoted = json.dumps(value, ensure_ascii=False)
             lines.append(f"{key} = {quoted} (the default is now {default})")
+    # `autoloop init` used to write 3, which can't be told apart from a value someone chose.
+    if cfg.max_story_points != defaults.max_story_points:
+        lines.append(
+            f"max_story_points = {cfg.max_story_points}"
+            f" (the default is now {defaults.max_story_points}; triage splits larger issues)"
+        )
     return lines
 
 
@@ -711,8 +722,8 @@ def format_preview(cfg: AutoLoopConfig, results: list[Result]) -> str:
             lines.append(f"  {message.path} {message.text}")
             lines += [f"    {line}" for line in message.paste.splitlines()]
         lines.append("")
-    if models := _custom_models(cfg):
-        lines += ["Left alone:", f"  {CONFIG_PATH}", *(f"    {model}" for model in models), ""]
+    if settings := _custom_settings(cfg):
+        lines += ["Left alone:", f"  {CONFIG_PATH}", *(f"    {line}" for line in settings), ""]
     if not changes and not messages:
         lines.append("Nothing to do.")
     return "\n".join(lines)

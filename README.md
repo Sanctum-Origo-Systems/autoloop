@@ -167,7 +167,7 @@ Create the label "external" on GitHub now, and open a pull request with the rest
 - **Nothing changes without a yes.** Any answer but `y` or `yes` changes nothing. `--yes` shows the same preview but doesn't ask. `--dry-run` only shows it, even with `--yes`.
 - **Your checkout is not touched.** The command reads the files from the default branch on GitHub, so local edits and unmerged branches don't count. It commits in a temporary worktree and pushes the branch `chore/autoloop-upgrade`. If a pull request from that branch is already open, it prints its URL and stops.
 - **New permissions are shown first**, in the preview and in the pull request, whose description then starts with a `Permission changes` section. Merging it is what gives agents that access.
-- **It only adds what is missing**, and keeps your comments and formatting. `Left alone` lists models you set that differ from the defaults. They are never changed.
+- **It only adds what is missing**, and keeps your comments and formatting. `Left alone` lists the models and the `max_story_points` you set that differ from the defaults. They are never changed.
 - **`Needs a person`** lists what it won't edit by itself, with the text to paste: a file in a layout it doesn't recognise, a rule that would block something you allowed, or a missing `review-queue` job.
 - **Missing labels are created right away**, because they aren't part of a pull request. An existing label keeps its colour and description.
 
@@ -190,6 +190,8 @@ skip = ["git-rm-rule"]
 The command exits 0 whether or not there is anything to do. It exits non-zero if GitHub can't be reached, `autoloop.toml` is missing or invalid, or a change fails. If GitHub refuses the push because your token can't change workflow files, run `gh auth refresh -s workflow` and try again.
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
+
+**Upgrading to v0.28.0 from an earlier release:** triage splits fewer issues. It now counts source lines only, not tests or docs, and the default `max_story_points` is 5 instead of 3. `autoloop init` used to write `max_story_points = 3` in `autoloop.toml`, and a value there still wins. `autoloop upgrade` lists it under `Left alone` but doesn't change it, because it can't tell init's value from your own choice. Change it to 5 or remove the line to get the new behaviour.
 
 **Upgrading to v0.27.0 from an earlier release:** install it, then run `autoloop upgrade` in each repo. This is the first release with that command, and v0.27.0 needs no other change by hand. It also does the manual steps of v0.21.0 to v0.26.0 below, so you can skip releases. Read the behaviour changes of each release you skip, because the command doesn't change settings for you, such as models or limits. It raises version pins only once the installed version is released, and it can't add a missing `review-queue` job: it prints the text to paste.
 
@@ -351,7 +353,7 @@ Make the CLI better. It should show more stuff.
 
 You don't need to list which files to modify. Triage identifies the relevant files automatically from the issue description and codebase. Including file paths is helpful if you know them, but not required.
 
-Issues can be any size. If an issue is too large, triage automatically decomposes it into ordered sub-issues with dependency tracking. Each sub-issue keeps the parent's `Spec:` lines and its labels, except labels that describe triage state (`triage_labels`, `review-queue`, and `p0` to `p3`).
+Issues can be any size. Triage estimates the source lines a change needs, without its tests and docs, and gives it points: 1 (under 50 lines), 2 (up to 100), 3 (up to 200), 5 (up to 400 in one coherent change) or 8 (more than that, or several changes that are each useful alone). If an issue scores above `max_story_points`, triage automatically decomposes it into ordered sub-issues with dependency tracking. Each sub-issue keeps the parent's `Spec:` lines and its labels, except labels that describe triage state (`triage_labels`, `review-queue`, and `p0` to `p3`). A sub-issue of up to 5 points is never split again.
 
 To order issues yourself, add a `Depends on:` line to the issue body, e.g. `Depends on: #12, #15`. Write it as plain text: a line in a code block or inline code is treated as an example and ignored. Implement skips the issue until every listed issue is closed. If a dependency's state can't be read, the issue counts as blocked. A hand-written PR can carry the same line in its body, and the [Review Queue](#the-review-queue-issue) lists it as `blocked` until the dependency closes.
 
@@ -654,8 +656,8 @@ Example workflow from your phone:
 | `pr_reviewer` | (none) | GitHub username assigned to PRs |
 | `default_branch` | `""` (auto-detect) | Branch that PRs target and worktrees branch from (e.g. `"trunk"`). Empty (default) auto-detects it from `origin/HEAD` (`git symbolic-ref refs/remotes/origin/HEAD`), and falls back to `main` when that is unset or git fails. Run `git remote set-head origin --auto` if detection picks the wrong branch |
 | `max_retries` | `3` | Retry attempts per issue |
-| `max_story_points` | `3` | Issues above this are decomposed |
-| `max_decomposition_depth` | `2` | Max nesting depth before decomposition is blocked (`needs-human`) |
+| `max_story_points` | `5` | Issues above this are decomposed. Only source lines count towards the size, not tests or docs. Sub-issues of up to 5 points are accepted even if this is lower |
+| `max_decomposition_depth` | `2` | Max nesting depth before decomposition is blocked. A sub-issue at this depth that is still too large gets `needs-human` |
 | `verify_cmd` | `uv run pytest` | Command to validate implementation |
 | `lint_command` | `uv run ruff check && uv run ruff format --check` | Lint check command |
 | `timer_prefix` | `autoloop` | Systemd timer prefix for status detection (use your app name, e.g. `myapp`) |

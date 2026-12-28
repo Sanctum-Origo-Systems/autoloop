@@ -750,6 +750,27 @@ def test_custom_model_is_left_alone(repo, monkeypatch, capsys):
     )
 
 
+@pytest.mark.parametrize(("points", "listed"), [(3, True), (8, True), (5, False)])
+def test_own_max_story_points_is_left_alone(repo, monkeypatch, capsys, points, listed):
+    """init used to write 3, which looks the same as a value someone chose."""
+    monkeypatch.setenv("AUTOLOOP_MAX_STORY_POINTS", "2")
+    _publish(repo, _settings([GIT_RM_RULE]), TOML + f"max_story_points = {points}\n")
+
+    assert _run_cli(monkeypatch, "--dry-run") == 0
+
+    out = capsys.readouterr().out
+    line = f"    max_story_points = {points} (the default is now 5; triage splits larger issues)"
+    assert (line in out.splitlines()) is listed
+    assert out.endswith("Nothing to do.\n")
+
+
+def test_max_story_points_must_be_a_whole_number(repo, monkeypatch, capsys):
+    _publish(repo, _settings([GIT_RM_RULE]), TOML + 'max_story_points = "3"\n')
+
+    assert _run_cli(monkeypatch, "--dry-run") == 1
+    assert "max_story_points in autoloop.toml must be a whole number" in capsys.readouterr().err
+
+
 def test_review_and_triage_models_are_left_alone(repo, monkeypatch, capsys):
     toml = TOML + 'review_model = "claude-old-1"\ntriage_model = "claude-old-2"\n'
     _publish(repo, _settings(), toml)

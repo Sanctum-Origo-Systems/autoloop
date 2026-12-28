@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1299,12 +1300,33 @@ def test_build_triage_prompt_includes_decomposition_constraints():
     assert "2 story points" in prompt
 
 
-def test_build_triage_prompt_includes_size_calibration():
-    cfg = _cfg()
-    prompt = build_triage_prompt(cfg)
-    assert "Sub-issue size calibration" in prompt
-    assert "Too small" in prompt
-    assert "Minimum viable" in prompt
+def test_build_triage_prompt_has_one_size_scale_without_tests():
+    prompt = build_triage_prompt(_cfg(max_story_points=5))
+    assert "Count only new or changed source lines. Tests, fixtures and docs do not add" in prompt
+    assert "number of acceptance criteria or test cases is not a measure of size" in prompt
+    for points in (1, 2, 3, 5, 8):
+        lines = [
+            line for line in prompt.splitlines() if re.match(rf"- {points}\+? points?\b", line)
+        ]
+        assert len(lines) == 1, points
+    assert "150 lines" not in prompt
+    assert "only split if clearly separable" not in prompt
+
+
+@pytest.mark.parametrize(
+    ("max_points", "depth", "limit"), [(5, 0, 5), (3, 0, 3), (8, 0, 8), (3, 1, 5), (8, 2, 8)]
+)
+def test_build_triage_prompt_never_asks_to_split_at_or_below_the_limit(max_points, depth, limit):
+    prompt = build_triage_prompt(_cfg(max_story_points=max_points), depth)
+    assert set(re.findall(r"≤(\d+) points", prompt)) == {str(limit)}
+    assert set(re.findall(r"BUT >(\d+) points", prompt)) == {str(limit)}
+
+
+def test_build_triage_prompt_states_depth_only_for_a_sub_issue():
+    cfg = _cfg(max_story_points=5)
+    assert "already one part of a larger issue" not in build_triage_prompt(cfg)
+    assert "larger issue that was split (depth 2)" in build_triage_prompt(cfg, 2)
+    assert "do that only above 5 points" in build_triage_prompt(cfg, 2)
 
 
 def test_build_triage_prompt_includes_self_check():
@@ -1660,6 +1682,85 @@ def test_triage_issue_caps_depth_1_small_points_routes_to_ready(monkeypatch):
     comment_bodies = [c[c.index("--body") + 1] for c in calls if "comment" in c]
     assert any("approved at depth 1" in b.lower() for b in comment_bodies)
     assert any("sub-issue size limit is 5 points" in b for b in comment_bodies)
+
+
+def _triage_with_verdict(monkeypatch, points, body, parents=None, **cfg_kwargs):
+    """Triage an issue the model wants to split. Return its labels, comments, sub-issues, prompt."""
+    monkeypatch.setattr(
+        "autoloop.triage_issues.load_project_context", lambda *_a, **_k: ("", "# CLAUDE.md")
+    )
+    prompts = []
+    verdict = {"verdict": "needs-decomposition", "priority": "p1", "reason": "medium — über"}
+    if points is not None:
+        verdict["points"] = points
+
+    def fake_run_claude(prompt, *_a, **_k):
+        prompts.append(prompt)
+        return ClaudeResult(json.dumps(verdict), 0.01, 100, 50, 0, 0, True)
+
+    monkeypatch.setattr("autoloop.triage_issues.run_claude", fake_run_claude)
+    monkeypatch.setattr(
+        "autoloop.triage_issues.fetch_issue_body", lambda n, _cfg: (parents or {}).get(int(n), "")
+    )
+    split = []
+    monkeypatch.setattr("autoloop.triage_issues.decompose_issue", lambda *a, **k: split.append(a))
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    from autoloop.triage_issues import triage_issue
+
+    with patch("autoloop.triage_issues.subprocess.run", side_effect=fake_run):
+        triage_issue(_mock_ctx(), {"number": 9, "title": "Jump", "body": body}, _cfg(**cfg_kwargs))
+    labels = [c[c.index("--add-label") + 1] for c in calls if "--add-label" in c]
+    comments = [c[c.index("--body") + 1] for c in calls if "comment" in c]
+    return labels, comments, split, prompts[0]
+
+
+@pytest.mark.parametrize(
+    ("depth", "parents"),
+    [
+        (1, {}),
+        (2, {8: "Sub-issue of #7."}),
+        (3, {8: "Sub-issue of #7.", 7: "Parent issue: #6"}),
+    ],
+)
+def test_five_point_sub_issue_is_approved_at_any_depth(monkeypatch, depth, parents):
+    """Regression (#702): at the depth limit, 5 points went to needs-human instead of ready."""
+    body = "Sub-issue of #8.\n\nThe quick brown fox — über."
+    labels, comments, split, prompt = _triage_with_verdict(monkeypatch, 5, body, parents)
+
+    assert any("ready" in label for label in labels)
+    assert not any("needs-human" in label for label in labels)
+    assert any(f"Approved at depth {depth}" in c for c in comments)
+    assert split == []
+    assert f"larger issue that was split (depth {depth})" in prompt
+
+
+@pytest.mark.parametrize("points", [8, None])
+def test_large_or_unsized_sub_issue_at_the_depth_limit_needs_a_human(monkeypatch, points):
+    parents = {8: "Sub-issue of #7."}
+    labels, comments, split, _ = _triage_with_verdict(
+        monkeypatch, points, "Sub-issue of #8.", parents
+    )
+
+    assert any("needs-human" in label for label in labels)
+    assert not any("ready" in label for label in labels)
+    assert any("decomposition depth 2 >= max 2" in c for c in comments)
+    assert split == []
+
+
+def test_root_issue_keeps_the_limit_from_its_own_config(monkeypatch):
+    labels, _, split, prompt = _triage_with_verdict(
+        monkeypatch, 5, "The quick brown fox.", max_story_points=3
+    )
+
+    assert len(split) == 1
+    assert labels == []
+    assert "≤3 points" in prompt
+    assert "already one part of a larger issue" not in prompt
 
 
 def test_triage_issue_allows_decomposition_depth_0(monkeypatch):

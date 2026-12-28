@@ -29,9 +29,30 @@ from autoloop.review_queue import (
 
 PRIORITY_LABELS = ("p0", "p1", "p2", "p3")
 
+# Largest sub-issue that validate_decomposition will build by merging, and the largest
+# needs-decomposition verdict a sub-issue (depth >= 1) is approved at instead of re-split.
+SUB_ISSUE_MAX_POINTS = 5
 
-def build_triage_prompt(cfg: AutoLoopConfig) -> str:
-    """Build the triage prompt with config-supplied thresholds and commands."""
+
+def size_limit(cfg: AutoLoopConfig, depth: int) -> int:
+    """Return the most story points that triage accepts as one issue at this split depth."""
+    if depth:
+        return max(cfg.max_story_points, SUB_ISSUE_MAX_POINTS)
+    return cfg.max_story_points
+
+
+def build_triage_prompt(cfg: AutoLoopConfig, depth: int = 0) -> str:
+    """Build the triage prompt with config-supplied thresholds and commands.
+
+    *depth* is how many times the work was already split: 0 for a root issue.
+    """
+    limit = size_limit(cfg, depth)
+    already_split = ""
+    if depth:
+        already_split = f"""
+This issue is already one part of a larger issue that was split (depth {depth}). Splitting it
+again costs another review and merge round, so do that only above {limit} points.
+"""
     return f"""\
 Evaluate this GitHub issue for implementation readiness.
 
@@ -61,39 +82,40 @@ REJECTION GUIDANCE:
 - The goal is to tell the submitter WHAT to fix, not HOW to implement it.
 
 SIZE ESTIMATION:
-- 1 point: single file change, <50 lines
-- 2 points: 1-3 files, new function + tests, <150 lines
-- 3+ points: 4+ files, schema changes, new module, >150 lines
-
+Count only new or changed source lines. Tests, fixtures and docs do not add points:
+a normal change has two to three times as many test lines as source lines.
+- 1 point: one source file, under 50 source lines
+- 2 points: up to 100 source lines
+- 3 points: up to 200 source lines
+- 5 points: up to 400 source lines that form one coherent change, including one new module
+- 8 points: more than 400 source lines, or several changes that are each useful alone
+The number of acceptance criteria or test cases is not a measure of size.
+{already_split}
 PROJECT COMMANDS:
 - Test: {cfg.verify_cmd}
 - Lint: {cfg.lint_command}
 
 DECOMPOSITION CONSTRAINTS (for "needs-decomposition" verdict):
 1. Decompose by LOGICAL UNIT OF CHANGE, not by individual acceptance criterion.
-   Group related criteria that form a coherent PR (50-200 lines of change).
+   Group related criteria that form a coherent PR.
 2. Group acceptance criteria that modify the same file(s) into ONE sub-issue.
 3. Test files, fixtures, and related test helpers belong in ONE sub-issue.
-4. Never create a sub-issue smaller than 2 story points (~50 lines of code).
+4. Never create a sub-issue smaller than 2 story points.
    Merge anything smaller with a related sub-issue.
 5. Never produce more than 12 sub-issues from a single parent issue.
 6. If multiple criteria are trivial (< 10 lines each), group them by module or theme.
 
-Sub-issue size calibration:
-- 1 point (< 30 lines): Too small — MUST be merged with another sub-issue
-- 2 points (30-80 lines): Minimum viable sub-issue
-- 3 points (80-150 lines): Standard sub-issue
-- 5 points (150-300 lines): Large — only split if clearly separable
-- 8+ points (300+ lines): Must be further decomposed
+Size sub-issues on the same scale. Aim for 3 to {SUB_ISSUE_MAX_POINTS} points each.
 
 Before returning a decomposition, self-check:
 - Any sub-issue < 2 points? → merge it with a related neighbor
+- Any sub-issue > {SUB_ISSUE_MAX_POINTS} points? → divide it further in this decomposition
 - Multiple sub-issues targeting the same file? → merge them
 - More than 12 sub-issues? → re-decompose at a higher abstraction level
 
 VERDICT:
-- "ready" if template complete AND estimated ≤{cfg.max_story_points} points
-- "needs-decomposition" if template complete BUT >{cfg.max_story_points} points
+- "ready" if template complete AND estimated ≤{limit} points
+- "needs-decomposition" if template complete BUT >{limit} points
 - "rejected" if template incomplete or vague
 
 Respond with JSON only:
@@ -524,11 +546,6 @@ def parse_rewritten_body(stdout: str) -> str | None:
     return text
 
 
-# Largest sub-issue that validate_decomposition will build by merging, and the largest
-# needs-decomposition verdict a sub-issue (depth >= 1) is approved at instead of re-split.
-SUB_ISSUE_MAX_POINTS = 5
-
-
 def _merge_steps(a: dict, b: dict) -> dict:
     """Merge two decomposition steps into one consolidated step."""
     files_a = a.get("files", [])
@@ -917,10 +934,11 @@ def build_evaluation_prompt(
     tree: str,
     claude_md: str,
     comments_text: str,
+    depth: int = 0,
 ) -> str:
     """Assemble the full triage prompt for one issue, with any referenced spec sections."""
     prompt = (
-        build_triage_prompt(cfg)
+        build_triage_prompt(cfg, depth)
         + "\n\nPROJECT STRUCTURE:\n"
         + truncate_tree(tree, cfg.tree_truncation)
         + "\n\nCLAUDE.md:\n"
@@ -935,13 +953,15 @@ def build_evaluation_prompt(
     return prompt
 
 
-def evaluate_issue(issue: dict, cfg: AutoLoopConfig, repo_dir: Path) -> tuple[dict, ClaudeResult]:
-    """Run Claude to evaluate an issue against the triage prompt."""
+def evaluate_issue(
+    issue: dict, cfg: AutoLoopConfig, repo_dir: Path, depth: int = 0
+) -> tuple[dict, ClaudeResult]:
+    """Run Claude to evaluate an issue at split *depth* against the triage prompt."""
     flag_oversized_body(issue, cfg)
     tree, claude_md = load_project_context(repo_dir, cfg.tree_paths)
     comments = fetch_issue_comments(issue["number"], cfg)
     comments_text = format_comments_for_prompt(comments, max_chars=cfg.comment_truncation)
-    prompt = build_evaluation_prompt(issue, cfg, repo_dir, tree, claude_md, comments_text)
+    prompt = build_evaluation_prompt(issue, cfg, repo_dir, tree, claude_md, comments_text, depth)
     result = run_claude(prompt, cfg.triage_model, cfg.triage_timeout, repo_dir=repo_dir)
     if not result.success:
         verdict = {
@@ -1519,7 +1539,8 @@ def triage_issue(
 ) -> list[ClaudeResult]:
     """Evaluate a single issue and apply the appropriate label."""
     results: list[ClaudeResult] = []
-    verdict, eval_result = evaluate_issue(issue, cfg, ctx.repo_dir)
+    depth = get_decomposition_depth(issue, cfg)
+    verdict, eval_result = evaluate_issue(issue, cfg, ctx.repo_dir, depth)
     results.append(eval_result)
 
     if cfg.jev_mode == "shadow":
@@ -1651,9 +1672,17 @@ def triage_issue(
             reason += "\n\n" + "\n".join(overlap_notes)
         approve_issue(issue["number"], verdict["priority"], reason, cfg)
     elif verdict["verdict"] == "needs-decomposition":
-        depth = get_decomposition_depth(issue, cfg)
-        points = verdict.get("points", 0)
-        if depth >= cfg.max_decomposition_depth:
+        points = verdict.get("points") or 0
+        limit = size_limit(cfg, depth)
+        # Checked before the depth stop: a sub-issue this small doesn't need a person.
+        if depth >= 1 and 0 < points <= limit:
+            reason = (
+                f"Approved at depth {depth}: sub-issue size limit is {limit}"
+                f" points, so this {points}-point sub-issue is not split further despite a"
+                f" needs-decomposition verdict. Model's note: {verdict['reason']}"
+            )
+            approve_issue(issue["number"], verdict["priority"], reason, cfg)
+        elif depth >= cfg.max_decomposition_depth:
             print(
                 f"  #{issue['number']}: depth {depth} >= max {cfg.max_decomposition_depth},"
                 " routing to needs-human"
@@ -1683,13 +1712,6 @@ def triage_issue(
                     f" >= max {cfg.max_decomposition_depth}. Requires manual decomposition.",
                 ],
             )
-        elif depth >= 1 and points <= SUB_ISSUE_MAX_POINTS:
-            reason = (
-                f"Approved at depth {depth}: sub-issue size limit is {SUB_ISSUE_MAX_POINTS}"
-                f" points, so this {points}-point sub-issue is not split further despite a"
-                f" needs-decomposition verdict. Model's note: {verdict['reason']}"
-            )
-            approve_issue(issue["number"], verdict["priority"], reason, cfg)
         else:
             decompose_issue(
                 issue["number"],
