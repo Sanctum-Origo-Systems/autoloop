@@ -596,6 +596,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
     import autoloop.implement_issue as impl
     from autoloop.claude_runner import run_claude
     from autoloop.config import RepoContext
+    from autoloop.prune import clear_local_branch, pr_commits
     from autoloop.redact import code_block
 
     _zero_result = {
@@ -621,17 +622,18 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         cwd=cwd,
     ).stdout.strip()
 
-    # Clean up any stale local branch before checkout to avoid conflicts
+    # Clear any stale local branch before checkout to avoid conflicts
     # when the local branch exists with different commits than the remote.
     pr_head = subprocess.run(
-        ["gh", "pr", "view", str(pr_number), "--repo", cfg.repo, "--json", "headRefName"],
+        ["gh", "pr", "view", str(pr_number), "--repo", cfg.repo]
+        + ["--json", "headRefName,headRefOid,commits"],
         capture_output=True,
         text=True,
     )
     if pr_head.returncode == 0:
         try:
-            branch_name = json.loads(pr_head.stdout)["headRefName"]
-            subprocess.run(["git", "branch", "-D", branch_name], capture_output=True, cwd=cwd)
+            pr = json.loads(pr_head.stdout)
+            clear_local_branch(pr["headRefName"], pr_commits(pr), ctx, cfg)
         except (json.JSONDecodeError, KeyError):
             pass
     subprocess.run(["git", "fetch", "origin"], capture_output=True, cwd=cwd)

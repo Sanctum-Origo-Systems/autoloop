@@ -1,7 +1,9 @@
 """Prune stale autoloop worktrees and local branches whose PRs are done.
 
-Never deletes anything it can't prove is safe: dirty worktrees, open PRs, failed PR
-lookups and branches with commits not on origin/<default branch> are always kept.
+Never deletes anything it can't prove is safe: dirty worktrees, open PRs, failed PR lookups
+and branches with commits that are neither in a merged PR nor on origin/<default branch> are
+always kept. "In a merged PR" means that the branch's last commit is one of the PR's commits:
+a merged PR alone says nothing about commits that were added later and never pushed.
 
 The one exception is a branch with the commits of a build that never got a PR. It is deleted
 when its issue is closed and its last commit is more than KEEP_FAILED_DAYS days old.
@@ -16,8 +18,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from autoloop.config import default_branch_ref
-from autoloop.unfinished import KEEP_FAILED_DAYS, get_unfinished_issue, has_no_own_commits
+from autoloop.config import default_branch_name, default_branch_ref
+from autoloop.unfinished import (
+    KEEP_FAILED_DAYS,
+    get_branch_commit,
+    get_unfinished_issue,
+    has_no_own_commits,
+    set_aside,
+)
 
 if TYPE_CHECKING:
     from autoloop.config import AutoLoopConfig, RepoContext
@@ -100,12 +108,27 @@ def list_autoloop_branches(ctx: RepoContext) -> list[str]:
     return [b for b in result.stdout.splitlines() if b.strip()]
 
 
-def get_pr_state(branch: str, cfg: AutoLoopConfig) -> str | None:
-    """Return MERGED, OPEN or CLOSED for *branch*'s PR, None if it has none, UNKNOWN on error.
+@dataclass(frozen=True)
+class BranchPRs:
+    """The PRs of one branch.
 
-    With several PRs for one branch, OPEN wins over MERGED over CLOSED so an open PR
-    always protects the branch.
+    `state` is None without a PR and UNKNOWN on error. With several PRs, OPEN wins over MERGED
+    over CLOSED, so an open PR always protects the branch. `merged_commits` holds the commits
+    of the merged PRs. GitHub lists at most 100 per PR, so it can be incomplete.
     """
+
+    state: str | None
+    merged_commits: frozenset[str] = frozenset()
+
+
+def pr_commits(pr: dict) -> set[str]:
+    """Return the commit IDs in a PR's `headRefOid` and `commits` fields, as far as gh gave them."""
+    oids = [pr.get("headRefOid"), *(c.get("oid") for c in pr.get("commits") or [])]
+    return {oid for oid in oids if oid}
+
+
+def find_prs(branch: str, cfg: AutoLoopConfig) -> BranchPRs:
+    """Look up the PRs of *branch* on GitHub."""
     try:
         result = subprocess.run(
             [
@@ -119,23 +142,25 @@ def get_pr_state(branch: str, cfg: AutoLoopConfig) -> str | None:
                 "--state",
                 "all",
                 "--json",
-                "state",
+                "state,headRefOid,commits",
             ],
             capture_output=True,
             text=True,
         )
     except (OSError, subprocess.SubprocessError):
-        return UNKNOWN
+        return BranchPRs(UNKNOWN)
     if result.returncode != 0:
-        return UNKNOWN
+        return BranchPRs(UNKNOWN)
     try:
-        states = {pr["state"] for pr in json.loads(result.stdout)}
-    except (json.JSONDecodeError, KeyError, TypeError):
-        return UNKNOWN
+        prs = json.loads(result.stdout)
+        states = {pr["state"] for pr in prs}
+        merged = frozenset().union(*(pr_commits(pr) for pr in prs if pr["state"] == "MERGED"))
+    except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+        return BranchPRs(UNKNOWN)
     for state in ("OPEN", "MERGED", "CLOSED"):
         if state in states:
-            return state
-    return UNKNOWN if states else None
+            return BranchPRs(state, merged)
+    return BranchPRs(UNKNOWN if states else None)
 
 
 def is_dirty(wt_path: Path) -> bool:
@@ -147,6 +172,23 @@ def is_dirty(wt_path: Path) -> bool:
 def is_fully_merged(branch: str, ctx: RepoContext, cfg: AutoLoopConfig) -> bool:
     """True if every commit on *branch* is reachable from origin/<default branch>."""
     return has_no_own_commits(branch, default_branch_ref(cfg), ctx.repo_dir)
+
+
+def is_in_merged_pr(branch: str, prs: BranchPRs, ctx: RepoContext) -> bool:
+    """True if the last commit on *branch*, and so every commit, is in a merged PR of it."""
+    return get_branch_commit(branch, ctx.repo_dir) in prs.merged_commits
+
+
+def describe_commits_not_in_pr(
+    branch: str, prs: BranchPRs, ctx: RepoContext, cfg: AutoLoopConfig
+) -> str:
+    """Say how many commits on *branch* are neither in a merged PR nor on the default branch."""
+    base_ref = default_branch_ref(cfg)
+    result = _git(["rev-list", f"{base_ref}..refs/heads/{branch}"], ctx.repo_dir)
+    count = len(set(result.stdout.split()) - prs.merged_commits)
+    if result.returncode != 0 or not count:
+        return "its last commit isn't in the PR"
+    return f"{count} commit{'s are' if count > 1 else ' is'} not in the PR or on {base_ref}"
 
 
 def _is_issue_closed(number: int, cfg: AutoLoopConfig) -> bool:
@@ -187,6 +229,34 @@ def remove_worktree(wt_path: Path, ctx: RepoContext) -> bool:
     return _git(["worktree", "remove", "--force", str(wt_path)], ctx.repo_dir).returncode == 0
 
 
+def clear_local_branch(
+    branch: str, commits: set[str], ctx: RepoContext, cfg: AutoLoopConfig
+) -> None:
+    """Make room for a fresh checkout of a PR's *branch*, without losing local commits.
+
+    The local branch is deleted if its last commit is one of the PR's *commits* or on the
+    default branch, and renamed otherwise. A branch that is checked out, and the default branch,
+    stay as they are.
+    """
+    commit = get_branch_commit(branch, ctx.repo_dir)
+    if not commit or branch == default_branch_name(cfg):
+        return
+    if branch in {checked_out for _, checked_out in list_worktrees(ctx)}:
+        return
+    if commit in commits or is_fully_merged(branch, ctx, cfg):
+        delete_branch(branch, ctx)
+        return
+    is_failed_build = get_unfinished_issue(branch, ctx.repo_dir) is not None
+    try:
+        name = set_aside(branch, "failed" if is_failed_build else "local", ctx.repo_dir)
+    except subprocess.CalledProcessError:
+        print(f"  Could not rename {branch}, which has commits that aren't in the PR. Kept it.")
+        return
+    print(f"  {branch} has local commits that aren't in the PR. Kept them as {name}.")
+    if get_branch_commit(branch, ctx.repo_dir) == commit:
+        delete_branch(branch, ctx)  # *name* already had this commit
+
+
 def _prune_worktree(
     wt_path: Path,
     name: str,
@@ -199,7 +269,8 @@ def _prune_worktree(
     if branch is None:
         return PruneItem("worktree", name, "kept (detached)", "no branch checked out"), False
 
-    state = get_pr_state(branch, cfg)
+    prs = find_prs(branch, cfg)
+    state = prs.state
     if state == UNKNOWN:
         return PruneItem("worktree", name, "kept (unknown PR state)", "gh lookup failed"), False
     if state == "OPEN":
@@ -214,8 +285,24 @@ def _prune_worktree(
         )
 
     # An unfinished build's commits are in no PR. A PR found by the branch name is an older one.
-    in_merged_pr = state == "MERGED" and get_unfinished_issue(branch, ctx.repo_dir) is None
+    in_merged_pr = (
+        state == "MERGED"
+        and get_unfinished_issue(branch, ctx.repo_dir) is None
+        and is_in_merged_pr(branch, prs, ctx)
+    )
     drop_branch = in_merged_pr or is_fully_merged(branch, ctx, cfg)
+    if state == "MERGED" and not drop_branch:
+        # Someone may be working here, so the worktree stays too.
+        return (
+            PruneItem(
+                "worktree",
+                name,
+                "kept (needs human review)",
+                f"PR {state}, {describe_commits_not_in_pr(branch, prs, ctx, cfg)}",
+                needs_review=True,
+            ),
+            True,
+        )
     if dry_run:
         outcome = "would remove" if drop_branch else "would remove worktree, keep branch"
         return PruneItem("worktree", name, outcome, f"PR {state}", would_remove=True), True
@@ -251,7 +338,8 @@ def _prune_worktree(
 
 def _prune_branch(branch: str, ctx: RepoContext, cfg: AutoLoopConfig, dry_run: bool) -> PruneItem:
     """Decide and apply the outcome for a local branch with no worktree."""
-    state = get_pr_state(branch, cfg)
+    prs = find_prs(branch, cfg)
+    state = prs.state
     if state == UNKNOWN:
         return PruneItem("branch", branch, "kept (unknown PR state)", "gh lookup failed")
     if state == "OPEN":
@@ -259,15 +347,21 @@ def _prune_branch(branch: str, ctx: RepoContext, cfg: AutoLoopConfig, dry_run: b
 
     pr_label = f"PR {state}" if state else "no PR"
     unfinished_issue = get_unfinished_issue(branch, ctx.repo_dir)
-    in_merged_pr = state == "MERGED" and unfinished_issue is None
+    in_merged_pr = (
+        state == "MERGED" and unfinished_issue is None and is_in_merged_pr(branch, prs, ctx)
+    )
     if not in_merged_pr and not is_fully_merged(branch, ctx, cfg):
         may_expire = unfinished_issue is not None and state != "CLOSED"
         if not may_expire or not is_expired(branch, unfinished_issue, ctx, cfg):
+            if state == "MERGED" and unfinished_issue is None:
+                why = describe_commits_not_in_pr(branch, prs, ctx, cfg)
+            else:
+                why = f"commits not on {default_branch_ref(cfg)}"
             return PruneItem(
                 "branch",
                 branch,
                 "kept (needs human review)",
-                f"{pr_label}, commits not on {default_branch_ref(cfg)}",
+                f"{pr_label}, {why}",
                 needs_review=True,
             )
         pr_label += (
