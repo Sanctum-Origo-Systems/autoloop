@@ -3,12 +3,14 @@ from __future__ import annotations
 import re
 import json
 import subprocess
+import tomllib
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from autoloop.init import (
+    BASE_ALLOWLIST,
     WORKFLOW_TEMPLATE,
     _extract_command_prefixes,
     build_settings_allowlist,
@@ -21,6 +23,7 @@ from autoloop.init import (
     run_init,
     update_gitignore,
     write_claude_settings,
+    write_toml,
     write_workflow,
 )
 
@@ -961,3 +964,72 @@ def test_toml_template_writes_the_default_max_story_points():
     fields = {name: "x" for name in re.findall(r"(?<!{){(\w+)}(?!})", TOML_TEMPLATE)}
     data = tomllib.loads(TOML_TEMPLATE.format(**fields))
     assert data["max_story_points"] == AutoLoopConfig().max_story_points == 5
+
+
+class TestTomlValues:
+    """Regression (#672): quotes in a value made an autoloop.toml that doesn't parse."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            'npm test -- --grep "fox"',
+            'npm test -- --grep "\u00fcber \u2014 fox"',
+            r"pytest -k 'a\b'",
+            "printf 'a\tb' {x}",
+            "a\x7fb\nc",
+        ],
+    )
+    def test_command_survives(self, tmp_path, command):
+        write_toml(tmp_path, "owner/target", "", command, test_pattern=command)
+        config = tomllib.loads((tmp_path / "autoloop.toml").read_bytes().decode())
+        assert (config["verify_cmd"], config["test_pattern"]) == (command, command)
+
+    def test_optional_values(self, tmp_path):
+        write_toml(tmp_path, "o/r", "", "pytest", lint_cmd='x "y"', default_branch="develop")
+        config = tomllib.loads((tmp_path / "autoloop.toml").read_text())
+        assert (config["lint_command"], config["default_branch"]) == ('x "y"', "develop")
+        assert config["jev"] == {"mode": "off"}
+
+
+class TestDryRunWritesNothing:
+    """Regression (#672): `init --dry-run` wrote every file when the checkout was valid."""
+
+    @pytest.mark.parametrize("force", [False, True])
+    @patch("autoloop.init.subprocess.run")
+    def test_valid_checkout(self, mock_run, tmp_path, monkeypatch, capsys, force):
+        with patch("autoloop.init.check_checkout", return_value=[]):
+            monkeypatch.chdir(tmp_path)
+            (tmp_path / "autoloop.toml").write_text("mine")
+            run_init("owner/target", verify_cmd="pytest", dry_run=True, force=force)
+        assert [path.name for path in tmp_path.iterdir()] == ["autoloop.toml"]
+        assert (tmp_path / "autoloop.toml").read_text() == "mine"
+        mock_run.assert_not_called()
+        out = capsys.readouterr().out
+        assert "[dry-run] keep the existing autoloop.toml" in out
+        assert "[dry-run] write .claude/settings.json" in out
+        assert "[dry-run] gh label create" in out
+
+
+@pytest.mark.parametrize(
+    ("command", "entries"),
+    [
+        ('npm test -- --grep "a && b; c"', ['Bash(npm test -- --grep "a && b; c"*)']),
+        (
+            "npm test -- --grep 'a || b' && make",
+            ["Bash(make*)", "Bash(npm test -- --grep 'a || b'*)"],
+        ),
+        (r"echo a\;b", [r"Bash(echo a\;b*)"]),
+        ("it's && b", ["Bash(b*)", "Bash(it's*)"]),
+    ],
+)
+def test_separators_inside_quotes_do_not_split_a_command(command, entries):
+    allow = build_settings_allowlist(command)["permissions"]["allow"]
+    assert allow[len(BASE_ALLOWLIST) :] == entries
+
+
+def test_gitignore_keeps_crlf_line_endings(tmp_path):
+    (tmp_path / ".gitignore").write_bytes(b"*.log\r\n# caf\xe9")
+    update_gitignore(tmp_path)
+    assert (tmp_path / ".gitignore").read_bytes() == (
+        b"*.log\r\n# caf\xe9\r\nautoloop/run_history.jsonl\r\n.autoloop.lock\r\n"
+    )
