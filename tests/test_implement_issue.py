@@ -86,6 +86,7 @@ from autoloop.implement_issue import (
     unblock_ready_issues,
     wait_for_ci,
 )
+from autoloop.integrity import Finding, IntegrityReport
 from autoloop.prune import PruneResult
 from autoloop.shell import run_shell
 
@@ -2100,7 +2101,7 @@ def test_implement_single_issue_dedupes_shortened_denials_across_attempts(monkey
     )
     monkeypatch.setattr(implement_issue, "verify_implementation", lambda *a, **kw: next(verdicts))
     monkeypatch.setattr(implement_issue, "mutation_gate", lambda *a, **kw: None)
-    monkeypatch.setattr(implement_issue, "check_test_integrity", lambda *a, **kw: [])
+    monkeypatch.setattr(implement_issue, "check_test_integrity", lambda *a, **kw: IntegrityReport())
     monkeypatch.setattr(implement_issue, "label_in_review", lambda n: None)
     monkeypatch.setattr(
         implement_issue,
@@ -7084,14 +7085,14 @@ def test_scan_multiple_violations():
 
 def test_check_test_integrity_disabled_returns_empty(monkeypatch):
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(test_integrity_guard=False))
-    assert check_test_integrity("some-branch") == []
+    assert check_test_integrity("some-branch") == IntegrityReport()
 
 
 def test_check_test_integrity_no_test_pattern_returns_empty(monkeypatch):
     monkeypatch.setattr(
         implement_issue, "cfg", _test_cfg(test_integrity_guard=True, test_pattern="")
     )
-    assert check_test_integrity("some-branch") == []
+    assert check_test_integrity("some-branch") == IntegrityReport()
 
 
 def test_check_test_integrity_no_test_files_changed_returns_empty(monkeypatch):
@@ -7100,46 +7101,21 @@ def test_check_test_integrity_no_test_files_changed_returns_empty(monkeypatch):
         "cfg",
         _test_cfg(test_integrity_guard=True, test_pattern="tests/*.py"),
     )
+    _record_subprocess(monkeypatch, stdout="M\0src/foo.py\0")
 
-    def fake_run(cmd, **kwargs):
-        if "--name-only" in cmd:
-            return type("R", (), {"returncode": 0, "stdout": "src/foo.py\n", "stderr": ""})()
-        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-
-    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
-    assert check_test_integrity("branch") == []
-
-
-def test_check_test_integrity_returns_violations(monkeypatch):
-    monkeypatch.setattr(
-        implement_issue,
-        "cfg",
-        _test_cfg(
-            test_integrity_guard=True,
-            test_pattern="tests/*.py",
-            test_integrity_patterns=["pytest.mark.skip"],
-        ),
-    )
-
-    def fake_run(cmd, **kwargs):
-        if "--name-only" in cmd:
-            return type("R", (), {"returncode": 0, "stdout": "tests/test_foo.py\n", "stderr": ""})()
-        return type(
-            "R",
-            (),
-            {
-                "returncode": 0,
-                "stdout": "-def test_old():\n+    @pytest.mark.skip\n",
-                "stderr": "",
-            },
-        )()
-
-    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
-    violations = check_test_integrity("branch")
-    assert len(violations) == 2
+    assert check_test_integrity("branch") == IntegrityReport()
 
 
 # --- test_integrity_guard integration in implement_single_issue ---
+
+_INTEGRITY_VIOLATION = IntegrityReport(
+    violations=[Finding("tests/test_x.py", "test_old", "test deleted, or renamed and changed")]
+)
+_INTEGRITY_CHANGE = IntegrityReport(
+    changes=[
+        Finding("tests/test_x.py", "test_b", "class decorators changed", "@pytest.mark.parametrize")
+    ]
+)
 
 
 def test_implement_single_issue_integrity_guard_labels_on_violation(monkeypatch, tmp_path):
@@ -7183,14 +7159,18 @@ def test_implement_single_issue_integrity_guard_labels_on_violation(monkeypatch,
     monkeypatch.setattr(
         implement_issue,
         "check_test_integrity",
-        lambda branch, repo_dir=None: ["Deleted test function: def test_old():"],
+        lambda branch, repo_dir=None: _INTEGRITY_VIOLATION,
     )
 
     result = implement_single_issue(_FAKE_ISSUE)
     assert result is True
 
     needs_human_calls = [c for c in gh_calls if "needs-human" in c and "--add-label" in c]
-    assert len(needs_human_calls) >= 1
+    assert [c[1:4] for c in needs_human_calls] == [["issue", "edit", "42"], ["pr", "edit", "99"]]
+    (comment,) = [c for c in gh_calls if c[1:3] == ["pr", "comment"]]
+    assert comment[3] == "99"
+    assert "`test_old`" in comment[-1]
+    assert "test deleted, or renamed and changed" in comment[-1]
 
 
 def test_implement_single_issue_integrity_guard_no_violation_no_label(monkeypatch, tmp_path):
@@ -7227,7 +7207,9 @@ def test_implement_single_issue_integrity_guard_no_violation_no_label(monkeypatc
         "review_implementation",
         lambda issue, branch, **kw: (True, "", _free_review()),
     )
-    monkeypatch.setattr(implement_issue, "check_test_integrity", lambda branch, repo_dir=None: [])
+    monkeypatch.setattr(
+        implement_issue, "check_test_integrity", lambda branch, repo_dir=None: IntegrityReport()
+    )
 
     result = implement_single_issue(_FAKE_ISSUE)
     assert result is True
@@ -7300,7 +7282,9 @@ def _setup_protected_diff_run(monkeypatch, tmp_path, diff_stdout, gh_calls):
         "review_implementation",
         lambda issue, branch, **kw: (True, "", _free_review()),
     )
-    monkeypatch.setattr(implement_issue, "check_test_integrity", lambda branch, repo_dir=None: [])
+    monkeypatch.setattr(
+        implement_issue, "check_test_integrity", lambda branch, repo_dir=None: IntegrityReport()
+    )
 
 
 def test_implement_single_issue_flags_unannounced_protected_change(monkeypatch, tmp_path):
@@ -7966,7 +7950,7 @@ def test_implement_single_issue_auto_merge_skipped_integrity(monkeypatch, tmp_pa
     monkeypatch.setattr(
         implement_issue,
         "check_test_integrity",
-        lambda branch, repo_dir=None: ["Deleted test function: def test_old():"],
+        lambda branch, repo_dir=None: _INTEGRITY_VIOLATION,
     )
 
     try_merge_called = []
@@ -7984,6 +7968,66 @@ def test_implement_single_issue_auto_merge_skipped_integrity(monkeypatch, tmp_pa
     log_path = _history_path(tmp_path)
     entry = json.loads(log_path.read_text().strip())
     assert entry["auto_merge"]["decision"] == "skipped-integrity"
+
+
+def test_implement_single_issue_integrity_changes_only_inform(monkeypatch, tmp_path, capsys):
+    """Changes are posted on the PR, but add no label and don't stop auto-merge (#681)."""
+    monkeypatch.setattr(
+        implement_issue,
+        "cfg",
+        _test_cfg(auto_merge=True, test_integrity_guard=True, test_pattern="tests/*.py"),
+    )
+    monkeypatch.chdir(tmp_path)
+    gh_calls = []
+
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[0] == "gh":
+            gh_calls.append(cmd)
+        if isinstance(cmd, list) and cmd[:3] == ["git", "rev-list", "--count"]:
+            return type("R", (), {"returncode": 0, "stdout": "1\n", "stderr": ""})()
+        if isinstance(cmd, str):
+            return type("R", (), {"returncode": 0, "stdout": "passed", "stderr": ""})()
+        if isinstance(cmd, list) and cmd[:3] == ["git", "diff", "--name-only"]:
+            return type("R", (), {"returncode": 0, "stdout": "tests/test_x.py\n", "stderr": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        implement_issue, "implement", lambda issue, previous_errors=None, **kw: _claude_result()
+    )
+    monkeypatch.setattr(
+        implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-feat"
+    )
+    monkeypatch.setattr(implement_issue, "create_pr", lambda *a, **kw: 99)
+    monkeypatch.setattr(implement_issue, "label_in_review", lambda n: None)
+    monkeypatch.setattr(
+        implement_issue,
+        "review_implementation",
+        lambda issue, branch, **kw: (True, "", _free_review()),
+    )
+    monkeypatch.setattr(
+        implement_issue,
+        "check_test_integrity",
+        lambda branch, repo_dir=None: _INTEGRITY_CHANGE,
+    )
+
+    merged = []
+    monkeypatch.setattr(
+        implement_issue,
+        "try_auto_merge",
+        lambda *a, **kw: merged.append(a) or ("merged", {}),
+    )
+
+    assert implement_single_issue(_FAKE_ISSUE) is True
+
+    assert len(merged) == 1
+    entry = json.loads(_history_path(tmp_path).read_text().strip())
+    assert entry["auto_merge"]["decision"] == "merged"
+    assert not [c for c in gh_calls if "needs-human" in c]
+    (comment,) = [c for c in gh_calls if c[1:3] == ["pr", "comment"]]
+    assert "`test_b`" in comment[-1]
+    assert "`@pytest.mark.parametrize`" in comment[-1]
+    assert "Test guard, changed: tests/test_x.py: test_b" in capsys.readouterr().out
 
 
 # --- auto-merge needs a passing review and no blocking label (#633) ---
@@ -8624,7 +8668,7 @@ def _patch_single_issue_steps(monkeypatch, ctx, wt_path, received, *, verify_ok=
 
     def fake_integrity(branch, repo_dir=None):
         received["integrity"] = repo_dir
-        return []
+        return IntegrityReport()
 
     def fake_create_pr(issue, branch, **kwargs):
         received["create_pr"] = kwargs.get("repo_dir")
@@ -9699,12 +9743,12 @@ def test_check_test_integrity_diffs_against_trunk(monkeypatch):
         "cfg",
         _test_cfg(default_branch="trunk", test_integrity_guard=True, test_pattern="tests/*.py"),
     )
-    calls = _record_subprocess(monkeypatch, stdout="tests/test_foo.py\n")
+    calls = _record_subprocess(monkeypatch, stdout="M\0tests/test_foo.py\0")
 
     check_test_integrity("fix/1-x")
 
-    assert ["git", "diff", "--name-only", "origin/trunk...fix/1-x"] in calls
-    assert ["git", "diff", "origin/trunk...fix/1-x", "--", "tests/test_foo.py"] in calls
+    assert ["git", "diff", "--name-status", "-M", "-z", "origin/trunk...fix/1-x"] in calls
+    assert ["git", "merge-base", "origin/trunk", "fix/1-x"] in calls
     assert not any("main" in arg for arg in _flat_args(calls))
 
 

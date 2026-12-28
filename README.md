@@ -667,8 +667,8 @@ Example workflow from your phone:
 | `diff_truncation` | `8000` (int) | Character limit for the diff in the semantic review prompt (`review-pr` and the review during `implement`). A longer diff is cut, and the prompt says so |
 | `tree_paths` | `[]` (list of strings) | Repo-relative folders or files (e.g. `["app/", "lib/"]`) that limit the project tree shown to triage. The tree lists tracked files from `git ls-files`, sorted, and is cut at `tree_truncation` characters with a "N more files not shown" line. Empty (default) lists the whole repo. Outside a git repo, triage falls back to the `.py` files under `src/` and `tests/` and ignores this setting |
 | `test_gate_skip_types` | `["refactor", "docs", "chore"]` | Issue types that skip the "must add test files" verification check |
-| `test_integrity_guard` | `false` | Opt-in guard that flags diffs weakening tests (deleted tests, skip markers, removed assertions) |
-| `test_integrity_patterns` | `["pytest.mark.skip", "pytest.mark.xfail"]` | Patterns to detect in added test lines that indicate weakening |
+| `test_integrity_guard` | `false` | Opt-in guard that flags pull requests that weaken tests. See [Test guard](#test-guard) |
+| `test_integrity_patterns` | `["pytest.mark.skip", "pytest.mark.xfail"]` | Text in added test lines that the [test guard](#test-guard) flags |
 | `auto_merge` | `false` | Opt-in unsupervised merging. When `true`, a PR is merged without human review if its last review passed, it passes the auto-merge gate and CI, and neither it nor its issue has a blocking label (`needs-human`, plus any in `auto_merge_block_labels`). See [Graduated Autonomy](#graduated-autonomy) |
 | `auto_merge_block_labels` | `[]` (list of strings) | Extra labels that block auto-merge when they are on the issue or the PR (e.g. `["needs-owner-review"]`). `needs-human` always blocks, even if it isn't listed here |
 | `auto_merge_edit_rate_threshold` | `0.05` | Maximum human edit rate for auto-merge eligibility (edit_rate must be strictly below this) |
@@ -775,6 +775,32 @@ auto_merge_volume_floor = 5
 auto_merge_edit_rate_threshold = 0.05
 auto_merge_promotion_level = "repo"
 ```
+
+### Test guard
+
+With `test_integrity_guard = true`, `implement` checks that a pull request doesn't make the tests weaker to get them to pass. It looks at every changed file that matches `test_pattern`, and always at `conftest.py`. Functions in changed Python test files are compared between the merge base and the branch using `ast`; nothing is run.
+
+**Violations** weaken a test, or may do so. The issue and the PR get `needs-human`, and auto-merge is skipped (`skipped-integrity` in the run log). **Changes** keep every check and block nothing. A PR comment lists up to 40 of each, with the test and the reason; the console log has all of them.
+
+| Edit | Result |
+|---|---|
+| Test deleted, or no longer collected because of its name, class or file | violation |
+| Assertion, `raises` block or `assert_…()` call removed, changed, or moved under a condition, loop, `try` or early `return` | violation |
+| Expected value replaced by a name or any other expression (`== 0` becomes `== want.code`), because the guard can't tell whether it holds the right value | violation |
+| `parametrize` case or fixture `params` value removed or changed | violation |
+| Test skipped, marked `xfail`, or given a decorator the guard doesn't know | violation |
+| The checked function patched, a name used in a check set differently, or code outside a test that changes an object or can stop the file | violation |
+| Test renamed, with every check kept | change |
+| Parameters, decorators or setup changed, with every check kept. This includes removing a whole `parametrize` mark whose values no check uses | change |
+| Expected dict that gained keys, with every old value kept | change |
+
+- **Same name:** every old assertion must still be there, in the same order and under the same conditions.
+- **Name gone:** it counts as a rename only if exactly one new test in the same file has the same parameters, decorators and body, apart from added assertions and expected dicts that gained keys. Otherwise it is a deletion.
+- **Helpers:** functions with assertions follow the same rules as tests.
+- **From the diff:** text from `test_integrity_patterns` and broad `except` handlers in added lines are always violations. Test files that aren't Python, or don't parse, get a line-based scan of their diff, and one that no longer parses is also a violation.
+- **In doubt, it flags.** Anything the guard can't decide is a violation.
+
+It can't judge whether changed setup still tests the right thing, such as an easier input or a fake built in another file. That's why those edits are listed: read them in the comment.
 
 ## Experimental: Decision Model (Jev)
 
