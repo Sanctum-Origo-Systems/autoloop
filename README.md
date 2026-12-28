@@ -17,7 +17,7 @@ Config-driven AI pipeline that triages GitHub issues, implements them via Claude
 ## TLDR: First PR in 5 Minutes
 
 ```bash
-uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.27.0
+uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.28.0
 cd your-repo
 autoloop init --repo your-org/your-repo --verify-cmd "npm test"
 autoloop doctor                           # verify environment
@@ -98,7 +98,7 @@ Most users start local. Graduate to unattended when you trust it.
 
 ### As a CLI tool (recommended)
 
-Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.27.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
+Replace `<tag>` with the latest version from the [tags page](https://github.com/Sanctum-Origo-Systems/autoloop/tags) (e.g. `v0.28.0`). Pinning a tag is recommended; `@main` tracks unreleased changes:
 
 ```bash
 uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@<tag>
@@ -191,7 +191,19 @@ The command exits 0 whether or not there is anything to do. It exits non-zero if
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
 
-**Upgrading to v0.28.0 from an earlier release:** triage splits fewer issues. It now counts source lines only, not tests or docs, and the default `max_story_points` is 5 instead of 3. `autoloop init` used to write `max_story_points = 3` in `autoloop.toml`, and a value there still wins. `autoloop upgrade` lists it under `Left alone` but doesn't change it, because it can't tell init's value from your own choice. Change it to 5 or remove the line to get the new behaviour.
+**Upgrading to v0.28.0 from an earlier release:** install it, then run `autoloop upgrade` in each repo. It raises the version pins. Two settings are worth changing by hand:
+
+- **`max_story_points`:** the default is now 5 instead of 3. `autoloop init` used to write `max_story_points = 3` in `autoloop.toml`, and a value there still wins. `autoloop upgrade` lists it under `Left alone` but doesn't change it, because it can't tell init's value from your own choice. Change it to 5 or remove the line to get fewer splits.
+- **`mutation.workers`:** if you use `[mutation] mode = "changed-lines"`, set this above 1 to test several mutants at once. Don't combine it with `pytest -n` in `mutation.test_cmd`, because the two multiply: 8 workers with `-n 8` start 64 test processes. See [Changed-Lines Mutation](#changed-lines-mutation).
+
+Four things change without any setting:
+
+- **Triage splits fewer issues.** It counts source lines only, not tests or docs, and accepts a sub-issue of up to 5 points at any depth. Expect fewer but larger pull requests.
+- **Timed-out mutants no longer count as killed,** so kill rates can drop. They are listed separately. If at least 2 mutants, and more than a quarter of those that ran, time out, the result is not scored, and with `mutation.threshold` above 0 that fails the gate.
+- **The tests run once on the unmutated code before any mutant.** If that run fails, times out or goes over the memory limit, nothing is scored. A warning says when it takes more than half of `mutation.timeout`.
+- **With `test_integrity_guard = true`, the guard compares tests instead of diff lines,** and a PR comment says what it found and why. A renamed test that keeps every check no longer needs a person. Some edits that went unnoticed now do, such as patching the checked function or skipping a whole file. See [Test guard](#test-guard).
+
+Known limits: `mutation.workers` can't detect tests that clash only now and then, and the test guard doesn't look at commits made by `--auto-fix` rounds or at pytest options in config files.
 
 **Upgrading to v0.27.0 from an earlier release:** install it, then run `autoloop upgrade` in each repo. This is the first release with that command, and v0.27.0 needs no other change by hand. It also does the manual steps of v0.21.0 to v0.26.0 below, so you can skip releases. Read the behaviour changes of each release you skip, because the command doesn't change settings for you, such as models or limits. It raises version pins only once the installed version is released, and it can't add a missing `review-queue` job: it prints the text to paste.
 
