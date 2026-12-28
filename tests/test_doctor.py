@@ -381,6 +381,30 @@ def test_check_verify_cmd_passes(repo_ctx):
     assert "exit 0" in msg
 
 
+def test_planned_config_replaces_the_missing_toml(repo_ctx):
+    """`autoloop setup` runs doctor before autoloop.toml is in the checkout."""
+    from autoloop.config import AutoLoopConfig
+
+    planned = AutoLoopConfig(verify_cmd="exit 3", default_branch="develop")
+    checks = {check.name: check for check in get_checks(repo_ctx, planned=planned)}
+    passed, msg = checks["verify_cmd"].fn()
+    assert not passed
+    assert '"exit 3"' in msg
+    assert "develop" in checks["default branch"].fn()[1]
+
+
+def test_checks_that_read_setup_files(repo_ctx):
+    """These can't pass before the setup pull request is merged."""
+    assert [check.name for check in get_checks(repo_ctx) if check.reads_setup_files] == [
+        "autoloop.toml",
+        ".claude/settings.json",
+        "test_pattern",
+        "Jev config",
+        ".autoloop.lock gitignored",
+        "default branch settings",
+    ]
+
+
 def test_check_verify_cmd_fails_with_output(repo_ctx):
     toml_file = repo_ctx.repo_dir / "autoloop.toml"
     toml_file.write_text(

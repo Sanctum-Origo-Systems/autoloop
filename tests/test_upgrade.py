@@ -908,7 +908,7 @@ def test_unreachable_origin(repo, monkeypatch, capsys):
 def test_missing_toml_on_default_branch(repo, monkeypatch, capsys):
     _publish(repo, _settings(), toml=None)
     (repo / "autoloop.toml").write_text(TOML)
-    _assert_fails(monkeypatch, capsys, "autoloop.toml not found on origin/main", "`autoloop init`")
+    _assert_fails(monkeypatch, capsys, "autoloop.toml not found on origin/main", "`autoloop setup`")
 
 
 @pytest.mark.parametrize(
@@ -1348,7 +1348,7 @@ def test_unreadable_label_list_is_an_error(monkeypatch, output):
     done = subprocess.CompletedProcess([], 0, output, "")
     monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: done)
     with pytest.raises(UpgradeError, match="could not read gh label list output"):
-        upgrade._label_exists(AutoLoopConfig(), "external")
+        upgrade.missing_labels(AutoLoopConfig())
 
 
 def test_failed_label_creation_opens_no_pull_request(repo, commands, monkeypatch, capsys):
