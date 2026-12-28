@@ -185,6 +185,9 @@ def test_every_candidate_is_returned():
         # `**/` needs a folder, so init's pattern misses src/a.test.ts.
         ("npm test", ["src/a.test.ts", "src/a/b.test.ts"], ("*.test.*", 2)),
         ("yarn test", ["src/a.spec.ts"], ("*.spec.*", 1)),
+        # A whole folder only counts if no file is named like a test.
+        ("npm test", ["test/a.test.js", "test/helper.js", "test/data.json"], ("*.test.*", 1)),
+        ("npm test", ["test/a.js", "test/helper.js"], ("test/*", 2)),
         ("go test ./...", ["a.go", "a_test.go"], ("*_test.go", 1)),
         ("make test", ["fox/tests/test_a.py"], ("*/tests/*.py", 1)),
         # None yet: init's pattern, or the usual one for the tool.

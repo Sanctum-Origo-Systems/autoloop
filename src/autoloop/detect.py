@@ -158,6 +158,8 @@ def find_lint_commands(read: Read) -> list[Command]:
 
 _PYTHON_TESTS = ("tests/*.py", "*/tests/*.py", "test/*.py", "*test_*.py", "*_test.py")
 _JS_TESTS = ("src/**/*.test.*", "*.test.*", "*.spec.*", "*__tests__/*", "test/*", "tests/*")
+# These also match helpers and fixtures, so they only count if no other pattern matches.
+_WHOLE_FOLDERS = ("*__tests__/*", "test/*", "tests/*")
 _GO_TESTS = ("*_test.go",)
 _RUST_TESTS = ("tests/*.rs", "*/tests/*.rs")
 # What a test command contains, with the patterns for its test files.
@@ -183,8 +185,10 @@ def find_test_pattern(test_command: str, files: Iterable[str]) -> tuple[str, int
     if inferred:
         candidates.insert(0, inferred)
     files = list(files)
-    counts = [sum(fnmatch.fnmatch(file, pattern) for file in files) for pattern in candidates]
-    best = max(counts)
-    if best:
-        return candidates[counts.index(best)], best
+    by_name = [pattern for pattern in candidates if pattern not in _WHOLE_FOLDERS]
+    for patterns in (by_name, _WHOLE_FOLDERS):
+        usable = [pattern for pattern in patterns if pattern in candidates]
+        counts = [sum(fnmatch.fnmatch(file, pattern) for file in files) for pattern in usable]
+        if best := max(counts, default=0):
+            return usable[counts.index(best)], best
     return (inferred or (known[0][0] if known else "")), 0

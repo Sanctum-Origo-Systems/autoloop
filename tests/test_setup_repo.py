@@ -732,6 +732,19 @@ def test_failing_tests_are_reported_and_setup_stays(world, run, capsys):
     assert SETUP_BRANCH in world.branches()
 
 
+def test_ctrl_c_during_the_tests_still_shows_the_next_steps(world, run, capsys, monkeypatch):
+    world.commit(NPM)
+
+    def interrupt(ctx, cfg):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("autoloop.doctor.check_verify_cmd", interrupt)
+    assert run("--yes") == 0
+    out = capsys.readouterr().out
+    assert "The setup itself is done." in out
+    assert f"Review and merge {PR_URL}" in out
+
+
 def test_upgrade_points_to_setup(world, run, capsys):
     world.commit(NPM)
     assert run(command="upgrade") == 1

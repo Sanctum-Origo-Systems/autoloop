@@ -623,7 +623,12 @@ def _set_up(cwd: Path, options: Options, has_terminal: bool) -> int:
             "again: it carries on from there."
         ) from exc
     print(f"Pull request: {url}")
-    print(_next_steps(url, _run_doctor(plan, root)))
+    try:
+        results = _run_doctor(plan, root)
+    except KeyboardInterrupt:
+        print("\nStopped checking. The setup itself is done.")
+        results = []
+    print(_next_steps(url, results))
     return 0
 
 
