@@ -75,7 +75,7 @@ class AutoLoopConfig:
     triage_model: str = "sonnet"
     impl_model: str = "claude-opus-5-6"
     review_model: str = ""
-    impl_timeout: int = 900
+    impl_timeout: int = 1800
     triage_timeout: int = 90
     test_timeout: int = 120
     pr_reviewer: str = "andywidjaja"

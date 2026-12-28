@@ -168,7 +168,7 @@ Create the label "external" on GitHub now, and open a pull request with the rest
 - **Nothing changes without a yes.** Any answer but `y` or `yes` changes nothing. `--yes` shows the same preview but doesn't ask. `--dry-run` only shows it, even with `--yes`.
 - **Your checkout is not touched.** The command reads the files from the default branch on GitHub, so local edits and unmerged branches don't count. It commits in a temporary worktree and pushes the branch `chore/autoloop-upgrade`. If a pull request from that branch is already open, it prints its URL and stops.
 - **New permissions are shown first**, in the preview and in the pull request, whose description then starts with a `Permission changes` section. Merging it is what gives agents that access.
-- **It only adds what is missing**, and keeps your comments and formatting. `Left alone` lists the models and the `max_story_points` you set that differ from the defaults. They are never changed.
+- **It only adds what is missing**, and keeps your comments and formatting. `Left alone` lists the models and the `max_story_points` you set that differ from the defaults, and an `impl_timeout` below the default. They are never changed.
 - **`Needs a person`** lists what it won't edit by itself, with the text to paste: a file in a layout it doesn't recognise, a rule that would block something you allowed, or a missing `review-queue` job.
 - **Missing labels are created right away**, because they aren't part of a pull request. An existing label keeps its colour and description.
 
@@ -593,7 +593,8 @@ WantedBy=timers.target
 Type=oneshot
 WorkingDirectory=/home/user/my-project
 ExecStart=/home/user/.local/bin/autoloop implement --max-issues 5
-TimeoutStartSec=7200
+# Must outlast the whole run: up to impl_timeout per attempt, plus tests and review, for each issue
+TimeoutStartSec=14400
 
 # ~/.config/systemd/user/myapp-implement.timer
 [Timer]
@@ -686,7 +687,7 @@ Example workflow from your phone:
 | `triage_model` | `sonnet` | Claude model for triage |
 | `impl_model` | `claude-opus-5-6` | Claude model for implementation. Must be supported by the installed `claude` CLI (Opus 5.6 is tested on v2.1.358) |
 | `review_model` | (defaults to `impl_model`) | Claude model for semantic review, both in `review-pr` and in the review during `implement`. Falls back to `impl_model` when omitted |
-| `impl_timeout` | `900` | Implementation timeout (seconds) |
+| `impl_timeout` | `1800` | Time limit in seconds for each run of Claude that writes, fixes or reviews code. It's a ceiling: a normal build doesn't take longer or cost more because of it |
 | `triage_timeout` | `90` | Triage timeout (seconds) |
 | `test_timeout` | `120` | Test command timeout (seconds) |
 | `pr_reviewer` | (none) | GitHub username assigned to PRs |
