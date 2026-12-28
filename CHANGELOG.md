@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.27.0
+
+`autoloop upgrade` brings a repo that already uses AutoLoop in line with the installed version. Until now each release listed steps to do by hand, because `init` never rewrites an existing file. The new command finds what is missing, shows it, and after a yes opens one pull request with the changes. New permissions for agents are always shown first. It never edits the default branch or your checkout, only adds what is missing, and leaves your own choices alone.
+
+### Upgrade
+- feat: preview what a repo needs, read from the default branch on GitHub, starting with the `git rm` permission; `--dry-run` only shows it (#682) ($1.98)
+- feat: apply the changes in a temporary worktree and open one pull request after a yes or with `--yes`; a second run finds nothing to do or prints the open pull request (#683, on the helper from #676) ($2.35 and $1.87)
+- feat: add the `permissions.deny` rules that `init` writes, except one that would block something you allowed or want to be asked about (#685) ($1.39)
+- feat: `[upgrade] skip` turns steps off for a repo, and `Left alone` lists models that differ from the defaults (#684, PR #688) ($1.49)
+- feat: create the `external` label and add it to `triage_labels`; skip the `review-queue` job on pull requests from forks; raise old version pins in the cleanup workflow; print a missing `review-queue` job to paste (#690, #691, #692, #693, #694, PR #700) (written by hand, $1.31 review)
+
+### Docs
+- docs: README describes `autoloop upgrade` and its steps. The upgrade note is now: install, then run `autoloop upgrade` in each repo.
+- docs: README install examples and the `templates/autoloop-cleanup.yml` pin point at v0.27.0.
+
+### CI
+- chore: AutoLoop's own repo allows its test suite 300 seconds instead of 120 (#701) (written by hand)
+
+Total: 6 PRs, $10.39 (4 built by AutoLoop, 2 written by hand)
+
 ## v0.26.0
 
 AutoLoop stays out of the way of other people's work, and two bugs that could waste a run or take down a machine are fixed. This release includes the first contribution from outside the project. `implement` no longer builds an issue that someone else's open pull request already closes, and the new `external` label keeps an issue out of triage and batch runs. Dependency, file and spec lines inside sample code are no longer read as real ones. A mutant that turns a loop endless is now stopped at a memory limit before it can use up the machine's memory. `fix-pr` resolves every conflicting commit in a rebase instead of only the first.

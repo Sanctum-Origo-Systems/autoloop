@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import json
 import subprocess
 from pathlib import Path
@@ -948,3 +949,15 @@ class TestReviewQueueJob:
         last = steps[-1]
         assert last["run"] == "autoloop review-queue"
         assert last["env"] == {"GH_TOKEN": "${{ github.token }}"}
+
+
+def test_toml_template_writes_the_default_max_story_points():
+    """init's value overrides the default, so a different number there would undo it (#702)."""
+    import tomllib
+
+    from autoloop.config import AutoLoopConfig
+    from autoloop.init import TOML_TEMPLATE
+
+    fields = {name: "x" for name in re.findall(r"(?<!{){(\w+)}(?!})", TOML_TEMPLATE)}
+    data = tomllib.loads(TOML_TEMPLATE.format(**fields))
+    assert data["max_story_points"] == AutoLoopConfig().max_story_points == 5
