@@ -2157,7 +2157,7 @@ def test_implement_single_issue_uses_cfg_max_retries(monkeypatch, tmp_path):
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: False)
     monkeypatch.setattr(
         implement_issue,
@@ -2189,7 +2189,7 @@ def test_implement_single_issue_returns_false_after_all_retries(monkeypatch, tmp
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: False)
     monkeypatch.setattr(
         implement_issue,
@@ -2248,7 +2248,7 @@ def test_implement_single_issue_logs_summed_token_totals(monkeypatch, tmp_path):
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-test"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "post_attempt_failure", lambda n, a, e: None)
     monkeypatch.setattr(implement_issue, "create_pr", lambda *a, **kw: None)
     monkeypatch.setattr(implement_issue, "label_in_review", lambda n: None)
@@ -3565,7 +3565,7 @@ def test_implement_single_issue_empty_branch_returns_false_not_systemic(monkeypa
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: True)
     monkeypatch.setattr(implement_issue, "post_attempt_failure", lambda n, a, e: None)
     monkeypatch.setattr(
@@ -3599,7 +3599,7 @@ def test_implement_single_issue_review_rejection_returns_false_not_systemic(monk
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: False)
     monkeypatch.setattr(
         implement_issue,
@@ -3625,7 +3625,7 @@ def test_implement_single_issue_verification_failure_returns_false_not_systemic(
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: False)
     monkeypatch.setattr(
         implement_issue,
@@ -3730,7 +3730,7 @@ def test_implement_single_issue_empty_branch_no_retries(monkeypatch, tmp_path):
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: True)
 
     posted_comments = []
@@ -3764,7 +3764,7 @@ def test_implement_single_issue_empty_branch_posts_diagnostic(monkeypatch, tmp_p
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: True)
     monkeypatch.setattr(implement_issue, "post_attempt_failure", lambda n, a, e: None)
     monkeypatch.setattr(
@@ -3797,7 +3797,7 @@ def test_implement_single_issue_nonempty_branch_still_retries(monkeypatch, tmp_p
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: False)
     monkeypatch.setattr(implement_issue, "verify_implementation", fake_verify)
     monkeypatch.setattr(implement_issue, "post_attempt_failure", lambda n, a, e: None)
@@ -3835,7 +3835,7 @@ def test_implement_single_issue_timeout_posts_guidance(monkeypatch, tmp_path):
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "post_timeout_failure", fake_post_timeout)
     monkeypatch.setattr(
         implement_issue.subprocess,
@@ -3863,7 +3863,7 @@ def test_implement_single_issue_timeout_prints_message(monkeypatch, tmp_path, ca
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "post_timeout_failure", lambda n, a, t: None)
     monkeypatch.setattr(
         implement_issue.subprocess,
@@ -3892,7 +3892,7 @@ def test_implement_single_issue_non_timeout_failure_still_retries(monkeypatch, t
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: False)
     monkeypatch.setattr(
         implement_issue,
@@ -6773,7 +6773,7 @@ def test_implement_failed_run_logs_review_cost(monkeypatch, tmp_path):
     impl = _claude_result(cost_usd=1.00)
     review = _claude_result(cost_usd=0.40)
     _stub_cost_run(monkeypatch, tmp_path, [impl], [(False, "needs work", review)], max_retries=1)
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
 
     assert implement_single_issue(_FAKE_ISSUE) is False
 
@@ -8765,7 +8765,7 @@ def test_cleanup_worktree_branch_removes_worktree_then_branch(monkeypatch, tmp_p
         return type("R", (), {"returncode": 0, "stdout": stdout})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
-    assert cleanup_worktree_branch(ctx, wt_path, "autoloop/42-test") == ""
+    assert cleanup_worktree_branch(ctx, wt_path, "autoloop/42-test") is None
 
     cmds = [cmd for cmd, _ in calls if cmd[:2] != ["git", "rev-list"]]
     assert cmds[0] == ["git", "worktree", "remove", "--force", str(wt_path)]
@@ -8809,7 +8809,7 @@ def _patch_single_issue_steps(monkeypatch, ctx, wt_path, received, *, verify_ok=
     def fake_cleanup_worktree(ctx_arg, wt, branch):
         received["cleanup_worktree"] = wt
 
-    def fake_cleanup_branch(branch, repo_dir=None):
+    def fake_cleanup_branch(branch, repo_dir=None, earlier=None):
         received["cleanup_branch"] = repo_dir
 
     git_calls = []
@@ -9313,7 +9313,7 @@ def test_implement_single_issue_does_not_append_on_failure(monkeypatch, tmp_path
     monkeypatch.setattr(
         implement_issue, "create_branch", lambda issue, repo_dir=None: "autoloop/42-x"
     )
-    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda branch, repo_dir=None: None)
+    monkeypatch.setattr(implement_issue, "cleanup_branch", lambda *a: None)
     monkeypatch.setattr(implement_issue, "is_branch_empty", lambda branch, repo_dir=None: False)
     monkeypatch.setattr(
         implement_issue,

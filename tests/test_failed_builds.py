@@ -55,6 +55,7 @@ class World:
         self.agent_commits = 2
         self.timed_out = False
         self.approved = True
+        self.leave_edits = lambda repo_dir: None
 
         real_run = subprocess.run
 
@@ -96,7 +97,7 @@ class World:
         self.builds += 1
         for number in range(self.agent_commits):
             self.last_commit = self.commit(repo_dir, f"build{self.builds}-{number}.txt")
-        (repo_dir / "uncommitted.txt").write_text("half done\n")
+        self.leave_edits(repo_dir)
         return self.claude(self.timed_out)
 
     def gh(self, cmd):
@@ -202,13 +203,26 @@ def test_commands_in_the_comment_work(world):
     world.approved = False
     world.build()
 
-    commands = re.search(r"```bash\n(.*?)```", world.kept_comments()[0], re.DOTALL)[1]
-    done = subprocess.run(
-        ["sh", "-ec", commands], cwd=world.repo, capture_output=True, text=True, check=True
-    )
+    assert "add build1-1.txt" in _run_commands(world, world.kept_comments()[0])
+    folder = world.repo.parent / f"autoloop-42-{world.last_commit[:7]}"
+    assert (folder / "build1-1.txt").exists()
 
-    assert "add build1-1.txt" in done.stdout
-    assert (world.repo.parent / "autoloop-42" / "build1-1.txt").exists()
+
+def _run_commands(world, comment: str) -> str:
+    commands = re.search(r"```bash\n(.*?)```", comment, re.DOTALL)[1]
+    return subprocess.run(
+        ["sh", "-ec", commands], cwd=world.repo, capture_output=True, text=True, check=True
+    ).stdout
+
+
+def test_commands_of_two_failed_builds_in_a_row_work(world):
+    """Regression: the folder of the first one was still there, so the second command failed."""
+    world.approved = False
+    for number in (1, 2):
+        world.build()
+        _run_commands(world, world.kept_comments()[-1])
+        folder = world.repo.parent / f"autoloop-42-{world.last_commit[:7]}"
+        assert (folder / f"build{number}-1.txt").exists()
 
 
 def test_build_without_commits_leaves_no_branch(world):
