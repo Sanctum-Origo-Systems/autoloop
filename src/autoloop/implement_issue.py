@@ -15,7 +15,8 @@ import re
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field
+from collections.abc import Set
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -28,6 +29,14 @@ from autoloop.config import (
     load_config,
 )
 from autoloop.context import resolve_section
+from autoloop.edits import (
+    WIP_MESSAGE,
+    UnsavedEditsError,
+    has_edits,
+    save_edits,
+    save_leftover_worktree,
+    untracked_files,
+)
 from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
 from autoloop.integrity import (
     Finding,
@@ -85,6 +94,13 @@ Likely causes:
  1. Missing .claude/settings.json permissions (run: autoloop init to scaffold)
  2. An active Claude Code session in this directory (close it or run elsewhere)
  3. The inner claude invocation failed to start (check claude CLI auth)"""
+
+NOTHING_COMMITTED_DIAGNOSTIC = """\
+The implementation agent changed files, but committed nothing.
+Likely causes:
+ 1. Missing .claude/settings.json permissions for `git add` and `git commit`
+    (run: autoloop init to scaffold)
+ 2. The agent stopped before it was done"""
 
 # Every review-pr failure comment carries this marker so _get_last_review_comment can find it.
 REVIEW_FAILURE_MARKER = "<!-- autoloop:review-pr-failed -->"
@@ -875,6 +891,8 @@ def create_worktree_branch(issue: dict, ctx: RepoContext) -> tuple[str, Path]:
         cwd=ctx.repo_dir,
         capture_output=True,
     )
+    wt_path = ctx.worktree_dir / branch
+    save_leftover_worktree(wt_path, branch, default_branch_ref(cfg), ctx.repo_dir)
     set_aside_earlier_build(branch, issue["number"], ctx.repo_dir)
     wt_path = resolve_working_dir(cfg.implement_isolation, ctx, branch)
     mark_unfinished(branch, issue["number"], ctx.repo_dir)
@@ -1831,6 +1849,34 @@ def ensure_clean_main(repo_dir: Path | None = None):
     subprocess.run(["git", "pull", "--ff-only", "origin", base], cwd=repo_dir)
 
 
+@dataclass(frozen=True)
+class KeptCode:
+    """Where the code of a failed build is, on the machine that ran it."""
+
+    commit: str = ""  # the last commit on the branch, or "" if the branch has none of its own
+    edits: str = ""  # the commit with the edits that the agent hadn't committed, or ""
+    only_edits: bool = False  # the agent had committed nothing itself
+    folder: Path | None = None  # still has edits that couldn't be committed
+
+
+def _untracked_before_build(repo_dir: Path | None) -> set[str]:
+    """Return a person's own untracked files, which don't belong to the build."""
+    try:
+        return untracked_files(repo_dir or Path.cwd())
+    except UnsavedEditsError as exc:
+        raise RuntimeError(f"can't list the untracked files before the build: {exc}") from exc
+
+
+def _diagnose_empty_branch(work_dir: Path | None, earlier: Set[str] | None) -> str:
+    """Say why the branch has no commits: nothing was done, or it wasn't committed."""
+    try:
+        if has_edits(work_dir or Path.cwd(), earlier):
+            return NOTHING_COMMITTED_DIAGNOSTIC
+    except UnsavedEditsError as exc:
+        logging.warning("Can't tell whether the agent left edits: %s", exc)
+    return EMPTY_BRANCH_DIAGNOSTIC
+
+
 def _drop_failed_branch(branch: str, repo_dir: Path | None) -> str:
     """Delete a failed build's *branch*, unless it has or may have commits of its own.
 
@@ -1850,41 +1896,101 @@ def _drop_failed_branch(branch: str, repo_dir: Path | None) -> str:
     return kept
 
 
-def cleanup_branch(branch: str, repo_dir: Path | None = None) -> str:
-    """Leave a failed build's branch. Returns its last commit if it was kept, or ""."""
+def _save_failed_build(
+    work_dir: Path, branch: str, earlier: Set[str] | None = None
+) -> tuple[KeptCode, bool]:
+    """Commit the edits that the agent hadn't committed. Returns (what is kept, edits are safe)."""
+    only_edits = has_no_own_commits(branch, default_branch_ref(cfg), work_dir)
+    try:
+        edits = save_edits(work_dir, branch, earlier)
+    except UnsavedEditsError as exc:
+        logging.warning("Uncommitted edits stay in %s: %s", work_dir, exc)
+        return KeptCode(folder=work_dir), False
+    return KeptCode(edits=edits, only_edits=only_edits and bool(edits)), True
+
+
+def cleanup_branch(
+    branch: str, repo_dir: Path | None = None, earlier: Set[str] = frozenset()
+) -> KeptCode | None:
+    """Leave a failed build's branch. Returns what was kept of its code, or None.
+
+    *earlier* are the untracked files that were in the checkout before the build. They stay.
+    """
+    kept, _ = _save_failed_build(repo_dir or Path.cwd(), branch, earlier)
     subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir)
-    return _drop_failed_branch(branch, repo_dir)
+    kept = replace(kept, commit=_drop_failed_branch(branch, repo_dir))
+    return kept if kept.commit or kept.folder else None
 
 
-def cleanup_worktree_branch(ctx: RepoContext, wt_path: Path, branch: str) -> str:
-    """Remove a failed build's worktree. Returns the branch's last commit if it was kept, or ""."""
-    subprocess.run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=ctx.repo_dir)
-    return _drop_failed_branch(branch, ctx.repo_dir)
+def cleanup_worktree_branch(ctx: RepoContext, wt_path: Path, branch: str) -> KeptCode | None:
+    """Remove a failed build's worktree. Returns what was kept of its code, or None.
+
+    The worktree stays if it has edits that can't be committed.
+    """
+    kept, is_safe = KeptCode(), True
+    if wt_path.exists():
+        kept, is_safe = _save_failed_build(wt_path, branch)
+    if is_safe:
+        subprocess.run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=ctx.repo_dir)
+    kept = replace(kept, commit=_drop_failed_branch(branch, ctx.repo_dir))
+    return kept if kept.commit or kept.folder else None
 
 
-def build_kept_branch_comment(number: int, branch: str, commit: str) -> str:
-    """Build the issue comment that says where the commits of a failed build are."""
-    return (
-        "**The code of this build is kept.** There is no pull request, but the agent had "
-        "already committed changes:\n\n"
-        f"- Branch: `{branch}`\n"
-        f"- Commit: `{commit}`\n\n"
-        "Both are only on the machine that ran the build. Nothing was pushed. To look at the "
-        "code, run this there, in the repo's folder:\n\n"
-        "```bash\n"
-        f"git log -p {default_branch_ref(cfg)}..{branch}\n"
-        f"git worktree add ../autoloop-{number} {branch}\n"
-        "```\n\n"
-        f"The next build of this issue starts again and renames the branch to "
-        f"`{branch}-failed-{commit[:7]}`. `autoloop prune` deletes it when the issue is closed "
-        f"and its last commit is more than {KEEP_FAILED_DAYS} days old."
-    )
+def build_kept_branch_comment(number: int, branch: str, kept: KeptCode) -> str:
+    """Build the issue comment that says where the code of a failed build is."""
+    parts = []
+    if kept.commit:
+        if kept.only_edits:
+            intro = "the agent hadn't committed anything. Its edits are in one commit"
+        else:
+            intro = "the agent had already committed changes"
+        parts.append(
+            f"**The code of this build is kept.** There is no pull request, but {intro}:\n\n"
+            f"- Branch: `{branch}`\n"
+            f"- Commit: `{kept.commit}`"
+        )
+        if kept.edits:
+            parts.append(
+                f"The last commit, `{WIP_MESSAGE}`, holds edits that the agent hadn't committed. "
+                "They are unfinished."
+            )
+    if kept.folder:
+        folder = clean_output(str(kept.folder))
+        parts.append(
+            ("**Some edits are not in a commit.** " if kept.commit else "")
+            + "The agent left edits that could not be committed. They are still in "
+            f"`{folder}`, on the machine that ran the build. "
+            + (
+                "The next build of this issue moves that folder aside."
+                if cfg.implement_isolation == "worktree"
+                else "**The next build resets that folder, so copy them first.**"
+            )
+        )
+    if kept.commit:
+        commands = [f"git log -p {default_branch_ref(cfg)}..{branch}"]
+        if not kept.folder:
+            # Otherwise the branch can still be checked out in that folder, and git refuses.
+            commands.append(f"git worktree add ../autoloop-{number}-{kept.commit[:7]} {branch}")
+        parts.append(
+            "The branch is only on the machine that ran the build. Nothing was pushed. To look at "
+            "the code, run this there, in the repo's folder:\n\n"
+            "```bash\n" + "\n".join(commands) + "\n```"
+        )
+        parts.append(
+            f"The next build of this issue starts again and renames the branch to "
+            f"`{branch}-failed-{kept.commit[:7]}`. `autoloop prune` deletes it when the issue is "
+            f"closed and its last commit is more than {KEEP_FAILED_DAYS} days old."
+        )
+    return "\n\n".join(parts)
 
 
-def post_kept_branch(number: int, branch: str, commit: str) -> None:
-    """Say on the issue, and in the log, where the commits of a failed build are."""
-    print(f"  Kept branch {branch} at {commit}")
-    comment = build_kept_branch_comment(number, branch, commit)
+def post_kept_branch(number: int, branch: str, kept: KeptCode) -> None:
+    """Say on the issue, and in the log, where the code of a failed build is."""
+    if kept.commit:
+        print(f"  Kept branch {branch} at {kept.commit}")
+    if kept.folder:
+        print(f"  Kept uncommitted edits in {kept.folder}")
+    comment = build_kept_branch_comment(number, branch, kept)
     subprocess.run(
         ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", publishable(comment)],
     )
@@ -2543,6 +2649,7 @@ def implement_single_issue(
         )
         post_in_progress_comment(issue["number"])
 
+        earlier_files = None  # a worktree of our own has only the build's files
         # With worktree isolation, the agent and every git/gh step after branch creation
         # run in work_dir so the main checkout (repo_dir) stays on main.
         if use_worktree:
@@ -2551,6 +2658,7 @@ def implement_single_issue(
         else:
             branch = create_branch(issue, repo_dir)
             work_dir = repo_dir
+            earlier_files = _untracked_before_build(repo_dir)
         print(f"  Branch: {branch}")
 
         last_errors = None
@@ -2578,8 +2686,9 @@ def implement_single_issue(
                 break
 
             if is_branch_empty(branch, work_dir):
-                print(f"  {EMPTY_BRANCH_DIAGNOSTIC}")
-                post_attempt_failure(issue["number"], attempt, EMPTY_BRANCH_DIAGNOSTIC)
+                diagnostic = _diagnose_empty_branch(work_dir, earlier_files)
+                print(f"  {diagnostic}")
+                post_attempt_failure(issue["number"], attempt, diagnostic)
                 empty_branch_failure = True
                 break
 
@@ -2653,7 +2762,12 @@ def implement_single_issue(
             if timeout_failure:
                 print("  Implementation timed out. Labeling needs-human.")
             elif empty_branch_failure:
-                print("  Implementation produced no changes. Labeling needs-human.")
+                what = (
+                    "produced no changes"
+                    if diagnostic == EMPTY_BRANCH_DIAGNOSTIC
+                    else "committed nothing"
+                )
+                print(f"  Implementation {what}. Labeling needs-human.")
             elif not_scored_failure:
                 print("  Mutants were not scored. Labeling needs-human.")
             else:
@@ -2675,11 +2789,11 @@ def implement_single_issue(
                 ],
             )
             if use_worktree:
-                kept_commit = cleanup_worktree_branch(ctx, work_dir, branch)
+                kept = cleanup_worktree_branch(ctx, work_dir, branch)
             else:
-                kept_commit = cleanup_branch(branch, repo_dir)
-            if kept_commit:
-                post_kept_branch(issue["number"], branch, kept_commit)
+                kept = cleanup_branch(branch, repo_dir, earlier_files)
+            if kept:
+                post_kept_branch(issue["number"], branch, kept)
             log_run(
                 issue["number"],
                 False,

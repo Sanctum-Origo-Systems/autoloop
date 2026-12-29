@@ -163,9 +163,13 @@ def find_prs(branch: str, cfg: AutoLoopConfig) -> BranchPRs:
     return BranchPRs(UNKNOWN if states else None)
 
 
-def is_dirty(wt_path: Path) -> bool:
-    """True if the worktree has uncommitted tracked changes or git status fails."""
-    result = _git(["status", "--porcelain", "--untracked-files=no"], wt_path)
+def is_dirty(wt_path: Path, untracked: bool = False) -> bool:
+    """True if the worktree has uncommitted tracked changes or git status fails.
+
+    With *untracked*, new files that git doesn't ignore count too.
+    """
+    mode = "normal" if untracked else "no"
+    result = _git(["status", "--porcelain", f"--untracked-files={mode}"], wt_path)
     return result.returncode != 0 or bool(result.stdout.strip())
 
 
@@ -290,9 +294,12 @@ def _prune_worktree(
     if state is None:
         return PruneItem("worktree", name, "kept (no PR)"), False
 
-    if is_dirty(wt_path):
+    # A failed build's worktree is only still there if its edits couldn't be committed.
+    is_failed_build = get_unfinished_issue(branch, ctx.repo_dir) is not None
+    if is_dirty(wt_path, untracked=is_failed_build):
+        what = "uncommitted changes" if is_failed_build else "uncommitted tracked changes"
         return (
-            PruneItem("worktree", name, "kept (dirty)", f"uncommitted tracked changes, PR {state}"),
+            PruneItem("worktree", name, "kept (dirty)", f"{what}, PR {state}"),
             True,
         )
 

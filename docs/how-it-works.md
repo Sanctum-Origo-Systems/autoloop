@@ -44,9 +44,9 @@ For each issue, autoloop:
 
 ### If a build fails
 
-The issue gets the label `needs-human`, and a comment says what went wrong. If the agent had already committed something, its code is kept on a local branch. A second comment names the branch and the commit, and gives the commands to look at them. The branch exists only on the machine that ran the build, because unreviewed code isn't pushed.
+The issue gets the label `needs-human`, and a comment says what went wrong. The agent's code is kept on a local branch. Edits it hadn't committed are added as one more commit, `wip: uncommitted changes of a failed build`, without files that git ignores and without running hooks. A second comment names the branch and the commit, and gives the commands to look at them. The branch exists only on the machine that ran the build, because unreviewed code isn't pushed.
 
-The next build of the issue starts from the default branch again. Before that, it renames the kept branch to `autoloop/42-…-failed-<commit>`, so no attempt is lost. Changes the agent didn't commit are not kept.
+The next build of the issue starts from the default branch again. Before that, it renames the kept branch to `autoloop/42-…-failed-<commit>`, so no attempt is lost. If the edits can't be committed, the comment says in which folder they are. With worktree isolation, the next build moves that folder aside. Without it, the next build resets your checkout, so copy them first.
 
 [`autoloop prune`](commands.md) lists these branches under "Needs human review". It deletes one when the issue is closed and the newest commit is more than 30 days old. To keep the code longer, rename the branch so that its name doesn't start with `autoloop/`. Branches that you made yourself are not deleted by this rule.
 
