@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.30.2
+
+Local work and private details are safer. `autoloop prune` could delete a commit that existed only on your machine; now it keeps every commit that isn't in the merged pull request. Everything AutoLoop posts on GitHub is cleaned first, and the edits that a failed build hadn't committed are saved too. Thanks to another team's report.
+
+### Prune
+- fix: keep a branch, and its worktree, whose last commit is neither in a merged pull request nor on the default branch; the same rule applies after an auto-merge, where a worktree with uncommitted changes to tracked files stays too, and `review-pr` renames such a branch instead of deleting it (#739, PR #742) (written by hand)
+
+### Privacy
+- fix: clean every text that AutoLoop posts, not only test output: review findings, designs, denied commands, triage reasons and more; hide well-known tokens, logins in URLs and the user name in pytest's temporary folder, and recognize more names of secret variables; a test fails when a new `gh` call posts text that isn't cleaned (#740, PR #743) (written by hand)
+
+### Implement
+- fix: save the uncommitted edits of a failed or crashed build in an extra local commit, say so on the issue, and suggest a folder name that is free; edits that can't be committed stay in their folder, and the comment names it (#741, PR #744) (written by hand)
+
+### CI
+- chore: AutoLoop's own cleanup workflow uses v0.30.1 (#738) (made by `autoloop upgrade`)
+
+### Docs
+- docs: say what AutoLoop cleans before it posts, what it can't recognize, and what happens to uncommitted edits (PR #743, PR #744)
+- docs: install examples and the `templates/autoloop-cleanup.yml` pin point at v0.30.2.
+
+Total: 4 PRs, $0.00 (3 written by hand, 1 made by `autoloop upgrade`)
+
 ## v0.30.1
 
 A failed build no longer loses its code. Until now, AutoLoop deleted the branch of every failed build, also when the agent had already committed its work. Now the branch stays, and a comment on the issue says where it is. When the tests fail before the mutation check, the log and the comment show what they printed. Thanks to another team's report.
