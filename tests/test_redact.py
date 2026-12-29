@@ -25,6 +25,11 @@ def no_other_secrets(monkeypatch):
             monkeypatch.delenv(name)
 
 
+def _with_pytest_user(path: Path) -> str:
+    """The tests' own temporary folder has the user's name too, unless --basetemp is used."""
+    return re.sub(r"pytest-of-[^/]+", "pytest-of-user", str(path))
+
+
 class TestSecrets:
     @pytest.mark.parametrize(
         "name",
@@ -108,7 +113,8 @@ class TestFolders:
         work.mkdir(parents=True)
         monkeypatch.setenv("HOME", str(home))
         text = f"{work}/tests/a.py {work} {home}/.config '{home}' {home}a/x {home}-2 {home}."
-        assert clean_output(text, work) == (f"./tests/a.py . ~/.config '~' {home}a/x {home}-2 ~.")
+        shown = _with_pytest_user(home)
+        assert clean_output(text, work) == f"./tests/a.py . ~/.config '~' {shown}a/x {shown}-2 ~."
 
     def test_symlinked_folders(self, monkeypatch, tmp_path):
         """Tools print the real path. On macOS, for example, /tmp is a link."""
@@ -248,7 +254,7 @@ class TestPublishable:
 
     def test_work_folder_is_not_special(self, monkeypatch, tmp_path):
         monkeypatch.chdir(tmp_path)
-        assert publishable(f"{tmp_path}/a.py") == f"{tmp_path}/a.py"
+        assert publishable(f"{tmp_path}/a.py") == f"{_with_pytest_user(tmp_path)}/a.py"
 
     def test_twice_is_the_same_as_once(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HOME", str(tmp_path))
