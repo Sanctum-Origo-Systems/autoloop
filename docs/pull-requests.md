@@ -15,7 +15,7 @@ Each auto-fix round runs `autoloop review-pr --json` and, if the review fails, p
 
 ## Review one PR
 
-Use this for any PR, also one written by hand or by someone outside the project.
+Use this for any PR, also one written by hand. It has to come from a branch of your own repo, see [Pull requests from outside](#pull-requests-from-outside).
 
 ```bash
 autoloop review-pr 42
@@ -30,7 +30,7 @@ Runs the review stage on an existing PR without merging:
 
 The reviewer's verdict JSON is accepted bare, in a fenced code block, or after prose or code. `--json` prints the full result (success, cost, tokens and `findings`) to stdout. `--findings-json` prints only `{"success": ..., "findings": [...]}`, where `findings` is the reviewer's list of issues (`[]` when there are none). Without either flag, nothing is printed to stdout.
 
-Use this to get automated review feedback on PRs that were opened manually or by external contributors. The command never merges — you always make the final call.
+Use this to get automated review feedback on PRs that were opened manually. The command never merges — you always make the final call.
 
 The *mutation gate* asks two things: do your tests and lint pass, and do the tests that came with the change fail without it? A test that passes either way proves nothing. This is separate from the optional [mutation tests](mutation-tests.md).
 
@@ -72,6 +72,12 @@ Pass `--findings-file PATH` to hand Claude a file of review findings. Claude add
 ```bash
 autoloop fix-pr 42 --findings-file findings.md
 ```
+
+## Pull requests from outside
+
+`review-pr` and `fix-pr` run the pull request's code on your machine: your tests, your lint command, and Claude in that folder. So both refuse a pull request that comes from another repo, such as a fork, before they fetch anything. They also refuse if GitHub doesn't say where it comes from.
+
+Review such a pull request by hand, for example on GitHub.
 
 ## After a merge
 

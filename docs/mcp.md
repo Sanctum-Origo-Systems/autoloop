@@ -25,6 +25,8 @@ Configure the autoloop MCP server by adding to your project's `.mcp.json`:
 
 Runs started through the MCP tools (`implement`, `triage`, `fix-pr`, `preflight`) write their stdout and stderr to `~/.autoloop/<repo-hash>/mcp-runs/<UTC timestamp>-<command>.log`; the tool's reply includes the path.
 
+`autoloop_review_pr` and `autoloop_fix_pr` refuse [pull requests from outside](pull-requests.md#pull-requests-from-outside). For `autoloop_fix_pr`, the reason is in that log.
+
 Restart Claude Code after installing or updating, so it picks up the new version.
 
 The tools are `autoloop_status`, `autoloop_triage`, `autoloop_implement`, `autoloop_fix_pr`, `autoloop_review_pr`, `autoloop_preflight` and `autoloop_eval`.

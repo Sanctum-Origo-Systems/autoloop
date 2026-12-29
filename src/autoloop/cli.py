@@ -372,6 +372,7 @@ def main():
                     "Close it, or move the Claude Code session to a parent folder."
                 )
                 sys.exit(1)
+        _refuse_outside_pr(cfg, args.pr_number)
         from autoloop.fix_pr import fix_pr
 
         success = fix_pr(ctx, args.pr_number, cfg, findings=findings)
@@ -389,6 +390,7 @@ def main():
                     "Close it, or move the Claude Code session to a parent folder."
                 )
                 sys.exit(1)
+        _refuse_outside_pr(cfg, args.pr_number)
         repo_dir = ctx.repo_dir
         if cfg.implement_isolation == "worktree":
             pr_head = subprocess.run(
@@ -581,6 +583,19 @@ def _run_jev_shadow(
         log_decision(record, ctx, cfg)
     except Exception:
         logging.exception("Failed to log Jev auto-merge decision")
+
+
+def _refuse_outside_pr(cfg, pr_number: int) -> None:
+    """Exit unless the pull request comes from a branch of the configured repo."""
+    from autoloop.repo_pr import outside_pr_problem
+
+    if problem := outside_pr_problem(cfg, pr_number):
+        print(
+            f"{problem}, and this command would run its code on your machine.\n"
+            "Review it by hand instead, for example on GitHub.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
 
 
 def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | None = None):
