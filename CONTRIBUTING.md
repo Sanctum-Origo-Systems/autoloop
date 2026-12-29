@@ -23,7 +23,7 @@ You need Python 3.13 or later and [uv](https://docs.astral.sh/uv/).
 git clone https://github.com/Sanctum-Origo-Systems/autoloop.git
 cd autoloop
 uv sync --all-extras
-uv run pytest
+uv run pytest -n auto
 ```
 
 ## Pull requests
@@ -39,7 +39,7 @@ uv run pytest
 Run these before you push:
 
 ```bash
-uv run pytest
+uv run pytest -n auto
 uv run ruff check
 uv run ruff format --check
 ```
