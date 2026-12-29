@@ -239,25 +239,48 @@ def test_file_that_became_a_folder_after_the_open_pull_request(clean, monkeypatc
     assert _index(clean) == before
 
 
-def _hook(ctx, text):
-    hook = ctx.repo_dir / ".git" / "hooks" / "pre-commit"
-    hook.parent.mkdir(exist_ok=True)
-    hook.write_text(f"#!/bin/sh\n{text}\n")
-    hook.chmod(0o755)
+HOOKS = {
+    "fails": "echo no; exit 1",
+    "asks for the branch": "git symbolic-ref HEAD && exit 1",
+    "reformats": "for f in EVAL.md JEV.md; do echo formatted >> $f; git add $f; done",
+    "stages every edit": "git add -u",
+}
 
 
+@pytest.mark.parametrize("text", HOOKS.values(), ids=HOOKS)
 @pytest.mark.parametrize("report", ["eval", "jev"])
-def test_hook_that_stages_every_edit(ctx, monkeypatch, capsys, report):
-    _hook(ctx, "git add -u")
+def test_hooks_do_not_run_for_a_report_pull_request(ctx, monkeypatch, capsys, report, text):
+    ran = ctx.repo_dir.parent / "ran"
+    for name in ("pre-commit", "commit-msg", "pre-push"):
+        hook = ctx.repo_dir / ".git" / "hooks" / name
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(f"#!/bin/sh\ntouch '{ran}'\n{text}\n")
+        hook.chmod(0o755)
+    (ctx.repo_dir / "node_modules").symlink_to(ctx.repo_dir.parent)
+    _git(ctx, "add", "node_modules")
+    _git(ctx, "commit", "-q", "--no-verify", "-m", "a link", "--only", "--", "node_modules")
+    _git(ctx, "push", "-q", "--no-verify", "origin", "main")
     before = _index(ctx)
 
     _publish(ctx, monkeypatch, report)
 
     assert "PR created:" in capsys.readouterr().out
-    files, content = _on_origin(ctx)
-    assert list(files.values()) == [REPORT_FILES[report]]
-    assert SECRET not in content
+    ((branch, files),) = _on_origin(ctx)[0].items()
+    assert files == REPORT_FILES[report]
     assert _index(ctx) == before
+
+    # The next run finds an open pull request without this report, so it has to commit.
+    origin = ctx.repo_dir.parent / "origin.git"
+    _REAL_RUN(["git", "update-ref", f"refs/heads/{branch}", "main"], cwd=origin, check=True)
+    _publish(ctx, monkeypatch, report, open_pr=branch)
+
+    assert f"PR updated: {PR_URL}" in capsys.readouterr().out
+    files, content = _on_origin(ctx)
+    assert files == {branch: REPORT_FILES[report]}
+    assert SECRET not in content
+    assert "formatted" not in content
+    assert _index(ctx) == before
+    assert not ran.exists()
 
 
 # --- Scheduled runs in a clean checkout ---
@@ -279,50 +302,6 @@ def _assert_clean(ctx, branches=("main",)):
     assert _git(ctx, "branch", "--format=%(refname:short)").split() == list(branches)
     assert _git(ctx, "branch", "--show-current").strip() == "main"
     assert len(_git(ctx, "worktree", "list").splitlines()) == 1
-
-
-@pytest.mark.parametrize("report", ["eval", "jev"])
-def test_formatting_hook_two_runs(clean, monkeypatch, capsys, report):
-    """The hook changes the report and adds it again, as lint-staged does."""
-    name = REPORT_FILES[report][0]
-    _hook(clean, f"echo formatted >> {name}\ngit add {name}")
-
-    _publish(clean, monkeypatch, report)
-
-    assert "PR created:" in capsys.readouterr().out
-    _assert_clean(clean)
-    files, content = _on_origin(clean)
-    ((branch, published),) = files.items()
-    assert published == REPORT_FILES[report]
-    assert content.count("formatted\n") == 1
-
-    _publish(clean, monkeypatch, report, open_pr=branch)
-
-    assert f"PR updated: {PR_URL}" in capsys.readouterr().out
-    _assert_clean(clean)
-    assert _on_origin(clean)[0] == {branch: REPORT_FILES[report]}
-
-
-@pytest.mark.parametrize("report", ["eval", "jev"])
-def test_hook_with_a_tool_from_node_modules(clean, monkeypatch, capsys, report):
-    (clean.repo_dir / ".gitignore").write_text("node_modules/\n")
-    _git(clean, "add", ".gitignore")
-    _git(clean, "commit", "-q", "-m", "ignore")
-    _git(clean, "push", "-q", "origin", "main")
-    tool = clean.repo_dir / "node_modules" / ".bin" / "fmt"
-    tool.parent.mkdir(parents=True)
-    tool.write_text('#!/bin/sh\necho formatted >> "$1"\n')
-    tool.chmod(0o755)
-    _hook(clean, f"node_modules/.bin/fmt {REPORT_FILES[report][0]} && git add --all")
-
-    _publish(clean, monkeypatch, report)
-
-    assert "PR created:" in capsys.readouterr().out
-    files, content = _on_origin(clean)
-    assert list(files.values()) == [REPORT_FILES[report]]
-    assert "formatted\n" in content
-    assert tool.exists()
-    _assert_clean(clean)
 
 
 @pytest.mark.parametrize("report", ["eval", "jev"])

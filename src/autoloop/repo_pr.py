@@ -71,10 +71,10 @@ def _find_open_pr(cfg: AutoLoopConfig, branch: str, repo_dir: Path) -> str | Non
         raise RepoPRError(f"could not read gh pr list output for {branch}: {exc}") from exc
 
 
-def _push(branch: str, worktree: Path) -> None:
+def _push(branch: str, worktree: Path, *options: str) -> None:
     """Push to *branch* on origin without force, explaining a missing `workflow` token scope."""
     try:
-        _run(["git", "push", "origin", f"HEAD:refs/heads/{branch}"], worktree)
+        _run(["git", "push", *options, "origin", f"HEAD:refs/heads/{branch}"], worktree)
     except RepoPRError as exc:
         message = f"could not push branch {branch}: {exc}"
         if _WORKFLOW_SCOPE_RE.search(str(exc)):
@@ -175,11 +175,13 @@ def _publish(
 ) -> str | None:
     """Do the work of `open_repo_pr`, or add a commit to *open_pr*, the pull request of *branch*.
 
-    With *files*, only these are committed, and it is an error if git ignores one of them.
+    With *files*, only these are committed, and it is an error if git ignores one of them. They
+    are generated, so no hooks check them: a hook can need tools that a new worktree doesn't have.
     A local branch with the name of an open pull request's branch is not used or changed.
     """
     repo_dir = Path(cfg.project_dir)
     ref = f"refs/heads/{branch}"
+    no_hooks = ["--no-verify"] if files else []
     if not open_pr:
         # The pattern also matches branches below it (<branch>/...), so compare the full name.
         local = _run(["git", "for-each-ref", "--format=%(refname)", ref], repo_dir)
@@ -219,8 +221,8 @@ def _publish(
                     f"branch {branch} already exists on origin without an open pull request; "
                     "delete it there or open a pull request from it, then try again"
                 )
-            _run(["git", "commit", "-m", commit_message], worktree)
-            _push(branch, worktree)
+            _run(["git", "commit", *no_hooks, "-m", commit_message], worktree)
+            _push(branch, worktree, *no_hooks)
             return open_pr or _create_pr(cfg, branch, title, body, repo_dir)
         finally:
             _clean_up(branch, worktree, repo_dir, own_branch=not open_pr)
@@ -254,12 +256,6 @@ def publish_report(
         for name, content in contents.items():
             (worktree / name).parent.mkdir(parents=True, exist_ok=True)
             (worktree / name).write_bytes(content)
-        # Commit hooks often run tools from there. Git ignores it, so a new worktree has none.
-        tools, linked = repo_dir / "node_modules", worktree / "node_modules"
-        if tools.is_dir() and not linked.exists():
-            linked.mkdir()  # not a link itself, which the pattern `node_modules/` doesn't ignore
-            for tool in tools.iterdir():
-                (linked / tool.name).symlink_to(tool)
 
     name = branch
     try:
