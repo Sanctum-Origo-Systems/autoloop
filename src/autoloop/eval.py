@@ -16,6 +16,8 @@ from pathlib import Path, PurePosixPath
 
 from autoloop.config import AutoLoopConfig, RepoContext, default_branch_name, default_branch_ref
 from autoloop.redact import publishable
+from autoloop.unfinished import get_branch_commit, set_aside
+from autoloop.unsaved import GitUnclearError
 
 _PR_LIMIT = 500
 
@@ -1392,7 +1394,8 @@ def _eval_branch_action(
     """Decide how an eval publish can use `branch`.
 
     Returns (action, detail): "create" (branch is free), "recreate" (only a stale local
-    copy exists — merged into origin/<default branch>, or its PR is merged or closed),
+    copy exists, which is merged into origin/<default branch>), "rename" (only a local copy
+    exists, whose PR is merged or closed, so it can have commits that are nowhere else),
     "reuse" (it has an open PR; detail is the PR URL), "taken", or "error" (detail is
     the message).
     """
@@ -1417,11 +1420,11 @@ def _eval_branch_action(
         return "taken", ""
     if local.returncode != 0:
         return "create", ""
-    if prs:
-        return "recreate", ""
     base_ref = default_branch_ref(_resolve_cfg(ctx, cfg))
     merged = _run(ctx, ["git", "merge-base", "--is-ancestor", f"refs/heads/{branch}", base_ref])
-    return ("recreate", "") if merged.returncode == 0 else ("taken", "")
+    if merged.returncode == 0:
+        return "recreate", ""
+    return ("rename", "") if prs else ("taken", "")
 
 
 def _choose_eval_branch(
@@ -1435,6 +1438,14 @@ def _choose_eval_branch(
         if action != "taken":
             return branch, action, detail
     return base, "error", f"no free branch name for {base}"
+
+
+def _keep_local_commits(ctx: RepoContext, branch: str) -> None:
+    """Rename an old local eval branch, which can have commits that are nowhere else."""
+    name = set_aside(branch, "local", ctx.repo_dir)
+    print(f"Kept the old local branch {branch} as {name}")
+    if name != branch and get_branch_commit(branch, ctx.repo_dir):
+        _run(ctx, ["git", "branch", "-D", branch])  # *name* already had its last commit
 
 
 def _restore_to_head(ctx: RepoContext, paths: list[Path]) -> None:
@@ -1478,6 +1489,12 @@ def _publish_via_pr(
             result = _run(ctx, ["git", "fetch", "origin", branch_name])
             if result.returncode != 0:
                 return f"Error: could not fetch {branch_name}\n{result.stderr}"
+            pushed = ["git", "merge-base", "--is-ancestor", f"refs/heads/{branch_name}"]
+            if (
+                get_branch_commit(branch_name, ctx.repo_dir)
+                and _run(ctx, [*pushed, "FETCH_HEAD"]).returncode != 0
+            ):
+                _keep_local_commits(ctx, branch_name)
             result = _run(ctx, ["git", "checkout", "-B", branch_name, "FETCH_HEAD"])
             if result.returncode != 0:
                 return f"Error: could not check out {branch_name}"
@@ -1487,6 +1504,8 @@ def _publish_via_pr(
         else:
             if action == "recreate":
                 _run(ctx, ["git", "branch", "-D", branch_name])
+            elif action == "rename":
+                _keep_local_commits(ctx, branch_name)
             result = _run(ctx, ["git", "checkout", "-b", branch_name])
             if result.returncode != 0:
                 return f"Error: could not create branch {branch_name}"
@@ -1529,6 +1548,8 @@ def _publish_via_pr(
         return f"PR created: {result.stdout.strip()}"
     except FileNotFoundError as e:
         return f"Error: {e.filename or 'git'} not found"
+    except (GitUnclearError, subprocess.CalledProcessError) as e:
+        return f"Error: could not keep the old local branch {branch_name}\n{e}"
     finally:
         try:
             if not published:

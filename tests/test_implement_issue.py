@@ -16,6 +16,7 @@ import autoloop.claude_runner as claude_runner
 import autoloop.implement_issue as implement_issue
 from autoloop.claude_runner import ClaudeResult
 from autoloop.config import AutoLoopConfig, RepoContext
+from autoloop.edits import UnsavedEditsError, stash_edits
 from autoloop.implement_issue import (
     acquire_lock,
     build_branch_name,
@@ -118,6 +119,13 @@ def _shell_via_subprocess_run(monkeypatch):
     monkeypatch.setattr(
         implement_issue, "run_shell", lambda cmd, **kw: subprocess.run(cmd, shell=True, **kw)
     )
+
+
+@pytest.fixture(autouse=True)
+def _no_stash(monkeypatch):
+    """Most tests here fake git. A test with a real repo puts `stash_edits` back."""
+    monkeypatch.setattr(implement_issue, "stash_edits", lambda folder, target: "")
+    monkeypatch.setattr(implement_issue, "check_can_switch", lambda folder, target: None)
 
 
 def _test_cfg(**overrides):
@@ -1931,17 +1939,17 @@ def test_create_branch_calls_in_order(monkeypatch):
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        return type("R", (), {"returncode": 0, "stdout": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     branch = create_branch(issue)
 
     assert calls[0] == ["git", "checkout", "main"]
     assert calls[1] == ["git", "pull", "origin", "main"]
-    assert calls[2][:4] == ["git", "push", "origin", "--delete"]
-    assert branch in calls[2]
-    # Between these two, an earlier build's branch is looked up.
-    assert ["git", "checkout", "-B", branch] in calls[3:]
+    # Before anything is deleted, an earlier build's branch is looked up.
+    assert calls[2][:2] == ["git", "for-each-ref"]
+    assert calls[3] == ["git", "push", "origin", "--delete", branch]
+    assert ["git", "checkout", "-B", branch] in calls[4:]
 
 
 def test_create_branch_succeeds_when_branch_already_exists(monkeypatch):
@@ -1952,7 +1960,7 @@ def test_create_branch_succeeds_when_branch_already_exists(monkeypatch):
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        return type("R", (), {"returncode": 0, "stdout": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     branch = create_branch(issue)
@@ -1974,7 +1982,7 @@ def test_create_branch_ignores_remote_delete_failure(monkeypatch):
     def fake_run(cmd, **kwargs):
         if cmd[:4] == ["git", "push", "origin", "--delete"]:
             return type("R", (), {"returncode": 1, "stderr": "not found"})()
-        return type("R", (), {"returncode": 0, "stdout": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     branch = create_branch(issue)
@@ -1984,7 +1992,7 @@ def test_create_branch_ignores_remote_delete_failure(monkeypatch):
 # --- ensure_clean_main tests ---
 
 
-def test_ensure_clean_main_calls_three_git_commands(monkeypatch):
+def test_ensure_clean_main_stashes_edits_then_updates_the_default_branch(monkeypatch, capsys):
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     calls = []
 
@@ -1993,12 +2001,15 @@ def test_ensure_clean_main_calls_three_git_commands(monkeypatch):
         return type("R", (), {"returncode": 0})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
+    monkeypatch.setattr(implement_issue, "stash_edits", lambda *a: calls.append(a) or "stash@{0}")
     ensure_clean_main()
 
-    assert len(calls) == 3
-    assert calls[0] == ["git", "checkout", "--", "."]
-    assert calls[1] == ["git", "checkout", "main"]
-    assert calls[2] == ["git", "pull", "--ff-only", "origin", "main"]
+    assert calls == [
+        (Path.cwd(), "main"),
+        ["git", "checkout", "main"],
+        ["git", "pull", "--ff-only", "origin", "main"],
+    ]
+    assert "stash@{0}" in capsys.readouterr().out
 
 
 # --- implement_single_issue tests ---
@@ -4697,10 +4708,10 @@ def test_mutation_gate_rejects_dead_green_test(monkeypatch):
         if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
             return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
         if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if isinstance(cmd_or_str, str):
             return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
 
@@ -4731,7 +4742,7 @@ def test_mutation_gate_timeout_kills_test_process_and_restores(monkeypatch, orph
             return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
         if cmd[:3] == ["git", "checkout", "autoloop/42-feat"]:
             restore_calls.append(cmd)
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
 
@@ -4756,10 +4767,10 @@ def test_mutation_gate_accepts_exercising_test(monkeypatch):
         if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
             return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
         if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if isinstance(cmd_or_str, str):
             return type("R", (), {"returncode": 1, "stdout": "FAILED", "stderr": ""})()
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     mutation_gate("autoloop/42-feat", "feat")
@@ -4780,17 +4791,17 @@ def test_mutation_gate_restores_tree_on_success(monkeypatch):
         if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
             return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
         if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if (
             isinstance(cmd_or_str, list)
             and "checkout" in cmd_or_str
             and MERGE_BASE not in cmd_or_str
         ):
             restore_calls.append(cmd_or_str)
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if isinstance(cmd_or_str, str):
             return type("R", (), {"returncode": 1, "stdout": "FAILED", "stderr": ""})()
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     mutation_gate("autoloop/42-feat", "feat")
@@ -4814,17 +4825,17 @@ def test_mutation_gate_restores_tree_on_failure(monkeypatch):
         if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
             return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
         if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if (
             isinstance(cmd_or_str, list)
             and "checkout" in cmd_or_str
             and MERGE_BASE not in cmd_or_str
         ):
             restore_calls.append(cmd_or_str)
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if isinstance(cmd_or_str, str):
             return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
 
@@ -4852,17 +4863,17 @@ def test_mutation_gate_restores_tree_on_exception(monkeypatch):
         if isinstance(cmd_or_str, list) and cmd_or_str[:2] == ["git", "merge-base"]:
             return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
         if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if (
             isinstance(cmd_or_str, list)
             and "checkout" in cmd_or_str
             and MERGE_BASE not in cmd_or_str
         ):
             restore_calls.append(cmd_or_str)
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if isinstance(cmd_or_str, str):
             raise OSError("injected failure")
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
 
@@ -4924,17 +4935,17 @@ def test_mutation_gate_new_source_file_passes(monkeypatch, tmp_path):
             return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
         if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
             checkout_main_calls.append(cmd_or_str)
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if (
             isinstance(cmd_or_str, list)
             and "checkout" in cmd_or_str
             and MERGE_BASE not in cmd_or_str
         ):
             restore_calls.append(cmd_or_str)
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if isinstance(cmd_or_str, str):
             return type("R", (), {"returncode": 1, "stdout": "FAILED", "stderr": ""})()
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     monkeypatch.setattr(implement_issue.os, "remove", lambda p: remove_calls.append(str(p)))
@@ -4975,17 +4986,17 @@ def test_mutation_gate_new_source_file_dead_test_fails(monkeypatch, tmp_path):
             return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
         if isinstance(cmd_or_str, list) and cmd_or_str[:3] == ["git", "checkout", MERGE_BASE]:
             checkout_main_calls.append(cmd_or_str)
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if (
             isinstance(cmd_or_str, list)
             and "checkout" in cmd_or_str
             and MERGE_BASE not in cmd_or_str
         ):
             restore_calls.append(cmd_or_str)
-            return type("R", (), {"returncode": 0})()
+            return type("R", (), {"returncode": 0, "stdout": ""})()
         if isinstance(cmd_or_str, str):
             return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     monkeypatch.setattr(implement_issue.os, "remove", lambda p: remove_calls.append(str(p)))
@@ -5326,7 +5337,7 @@ def test_mutation_gate_mode_unset_never_runs_changed_lines(monkeypatch):
             return type("R", (), {"returncode": 0, "stdout": f"{MERGE_BASE}\n"})()
         if isinstance(cmd_or_str, str):
             return type("R", (), {"returncode": 1, "stdout": "FAILED", "stderr": ""})()
-        return type("R", (), {"returncode": 0})()
+        return type("R", (), {"returncode": 0, "stdout": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
 
@@ -8555,7 +8566,7 @@ def test_create_branch_uses_repo_dir(monkeypatch, tmp_path):
     def fake_run(cmd, **kwargs):
         if "cwd" in kwargs:
             captured_cwds.append(kwargs["cwd"])
-        return type("R", (), {"returncode": 0, "stdout": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     create_branch({"number": 1, "title": "Test"}, repo_dir=tmp_path)
@@ -8644,7 +8655,8 @@ def test_ensure_worktree_path_under_worktree_dir(tmp_path):
 
 
 def test_reset_worktree_branch_runs_checkout(monkeypatch, tmp_path):
-    """reset_worktree_branch discards leftovers, then runs git checkout -B, all in the worktree."""
+    """reset_worktree_branch cleans up, then runs git checkout -B, all in the worktree."""
+    monkeypatch.setattr(implement_issue, "unsaved_work", lambda folder: [])
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     calls = []
 
@@ -8674,6 +8686,7 @@ def test_resolve_working_dir_off_returns_cwd(monkeypatch, tmp_path):
 
 def test_resolve_working_dir_worktree_returns_worktree_path(monkeypatch, tmp_path):
     """resolve_working_dir creates/reuses worktree when isolation is 'worktree'."""
+    monkeypatch.setattr(implement_issue, "unsaved_work", lambda folder: [])
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path)
     calls = []
@@ -8694,6 +8707,7 @@ def test_resolve_working_dir_worktree_returns_worktree_path(monkeypatch, tmp_pat
 
 def test_resolve_working_dir_worktree_does_not_create_under_cwd(monkeypatch, tmp_path):
     """The worktree path should never be under cwd."""
+    monkeypatch.setattr(implement_issue, "unsaved_work", lambda folder: [])
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     data_dir = tmp_path / "data"
     cwd = tmp_path / "project"
@@ -8733,7 +8747,7 @@ def test_create_worktree_branch_resolves_worktree(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kwargs):
         calls.append((cmd, kwargs.get("cwd")))
-        return type("R", (), {"returncode": 0, "stdout": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     resolved = []
 
@@ -9767,7 +9781,7 @@ def test_ensure_worktree_detects_trunk_from_origin_head(monkeypatch, tmp_path):
 
 
 def test_reset_worktree_branch_resets_to_origin_trunk(monkeypatch, tmp_path):
-    """reset_worktree_branch drops earlier commits and dirt and resets to origin/trunk."""
+    """reset_worktree_branch refuses to drop unsaved work, then resets to origin/trunk."""
     checkout = _cloned_repo(tmp_path, monkeypatch, "trunk")
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
     ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=checkout)
@@ -9777,6 +9791,13 @@ def test_reset_worktree_branch_resets_to_origin_trunk(monkeypatch, tmp_path):
     _git("commit", "-q", "-m", "earlier attempt", cwd=wt_path)
     (wt_path / "README.md").write_text("dirty\n")
     (wt_path / "untracked.txt").write_text("leftover\n")
+
+    with pytest.raises(UnsavedEditsError, match="README.md, untracked.txt"):
+        reset_worktree_branch(wt_path, "fix/1-x")
+    assert (wt_path / "README.md").read_text() == "dirty\n"
+    assert (wt_path / "untracked.txt").exists()
+    _git("add", "--all", cwd=wt_path)
+    _git("commit", "-q", "-m", "saved", cwd=wt_path)
 
     reset_worktree_branch(wt_path, "fix/1-x")
 
@@ -9942,6 +9963,7 @@ def test_ensure_clean_main_returns_to_trunk(monkeypatch, tmp_path):
     """ensure_clean_main checks out trunk and pulls the latest origin/trunk."""
     checkout = _cloned_repo(tmp_path, monkeypatch, "trunk")
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
+    monkeypatch.setattr(implement_issue, "stash_edits", stash_edits)
     _git("checkout", "-q", "-b", "leftover", cwd=checkout)
     (checkout / "README.md").write_text("dirty\n")
     upstream = _push_upstream_commit(tmp_path, "trunk")
@@ -9951,6 +9973,7 @@ def test_ensure_clean_main_returns_to_trunk(monkeypatch, tmp_path):
     assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout) == "trunk"
     assert _git("rev-parse", "HEAD", cwd=checkout) == upstream
     assert _git("status", "--porcelain", cwd=checkout) == ""
+    assert _git("show", "stash@{0}:README.md", cwd=checkout) == "dirty"
 
 
 def test_create_branch_branches_from_trunk(monkeypatch, tmp_path):

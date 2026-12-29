@@ -1253,7 +1253,7 @@ class TestReviewPrStaleBranchCleanup:
         pr_data = json.dumps(
             {"headRefName": "fix/42", "headRefOid": "abc123", "title": "Fix bug", "body": ""}
         )
-        local_tip = {("git", "rev-parse", "--verify"): _ok(stdout="abc123\n")}
+        local_tip = {("git", "for-each-ref"): _ok(stdout="abc123 refs/heads/fix/42\n")}
         review_json = json.dumps({"approved": True, "summary": "ok"})
 
         all_calls = []

@@ -1,12 +1,14 @@
 """Prune stale autoloop worktrees and local branches whose PRs are done.
 
-Never deletes anything it can't prove is safe: dirty worktrees, open PRs, failed PR lookups
-and branches with commits that are neither in a merged PR nor on origin/<default branch> are
-always kept. "In a merged PR" means that the branch's last commit is one of the PR's commits:
-a merged PR alone says nothing about commits that were added later and never pushed.
+Never deletes anything it can't prove is safe: worktrees with unsaved work (see `unsaved.py`),
+open PRs, failed PR lookups and branches with commits that are neither in a merged PR nor on
+origin/<default branch> are always kept. "In a merged PR" means that the branch's last commit is
+one of the PR's commits: a merged PR alone says nothing about commits that were added later and
+never pushed.
 
 The one exception is a branch with the commits of a build that never got a PR. It is deleted
-when its issue is closed and its last commit is more than KEEP_FAILED_DAYS days old.
+when its issue is closed and its last commit is more than KEEP_FAILED_DAYS days old, unless a
+merged PR from this branch lacks some of its commits.
 """
 
 from __future__ import annotations
@@ -21,11 +23,14 @@ from typing import TYPE_CHECKING
 from autoloop.config import default_branch_name, default_branch_ref
 from autoloop.unfinished import (
     KEEP_FAILED_DAYS,
+    clear_unfinished,
     get_branch_commit,
     get_unfinished_issue,
     has_no_own_commits,
+    mark_unfinished,
     set_aside,
 )
+from autoloop.unsaved import GitUnclearError, describe_unsaved, unsaved_work
 
 if TYPE_CHECKING:
     from autoloop.config import AutoLoopConfig, RepoContext
@@ -163,16 +168,6 @@ def find_prs(branch: str, cfg: AutoLoopConfig) -> BranchPRs:
     return BranchPRs(UNKNOWN if states else None)
 
 
-def is_dirty(wt_path: Path, untracked: bool = False) -> bool:
-    """True if the worktree has uncommitted tracked changes or git status fails.
-
-    With *untracked*, new files that git doesn't ignore count too.
-    """
-    mode = "normal" if untracked else "no"
-    result = _git(["status", "--porcelain", f"--untracked-files={mode}"], wt_path)
-    return result.returncode != 0 or bool(result.stdout.strip())
-
-
 def is_fully_merged(branch: str, ctx: RepoContext, cfg: AutoLoopConfig) -> bool:
     """True if every commit on *branch* is reachable from origin/<default branch>."""
     return has_no_own_commits(branch, default_branch_ref(cfg), ctx.repo_dir)
@@ -197,8 +192,8 @@ def describe_commits_not_in_pr(
 
 def why_still_needed(wt_path: Path, branch: str, ctx: RepoContext, cfg: AutoLoopConfig) -> str:
     """Say why a merged PR's worktree and branch must stay, or return "" if nothing would be lost."""
-    if is_dirty(wt_path):
-        return "uncommitted changes"
+    if work := unsaved_work(wt_path):
+        return describe_unsaved(work)
     prs = find_prs(branch, cfg)
     if is_in_merged_pr(branch, prs, ctx) or is_fully_merged(branch, ctx, cfg):
         return ""
@@ -240,9 +235,43 @@ def delete_branch(branch: str, ctx: RepoContext) -> bool:
 
 
 def remove_worktree(wt_path: Path, ctx: RepoContext) -> bool:
-    """Remove the worktree at *wt_path*. Callers must check for tracked changes first."""
-    # --force only overrides untracked files (e.g. .venv); tracked changes were checked first.
+    """Remove the worktree at *wt_path*. Refuses, and returns False, if it has unsaved work."""
+    if unsaved_work(wt_path):
+        return False
+    # Without --force, git refuses a worktree with submodules, also a clean one.
     return _git(["worktree", "remove", "--force", str(wt_path)], ctx.repo_dir).returncode == 0
+
+
+def set_aside_build(branch: str, repo_dir: Path | None, cfg: AutoLoopConfig) -> str:
+    """Make room for a new *branch*. Return the name of the branch that has its commits now.
+
+    A failed build is called `<branch>-failed-<commit ID>` and keeps its mark, so prune deletes it
+    some time after the issue is closed. Any other branch is called `<branch>-local-<commit ID>`
+    and never expires. That includes a marked one with a commit that its merged PR doesn't have:
+    prune can't find that PR by the new name. Raises CalledProcessError or GitUnclearError if git
+    fails.
+    """
+    commit = get_branch_commit(branch, repo_dir)
+    issue = get_unfinished_issue(branch, repo_dir)
+    if (
+        issue is not None
+        # The failed build is already set aside, and nothing was added to it since.
+        or (commit and get_branch_commit(f"{branch}-failed-{commit[:7]}", repo_dir) == commit)
+    ):
+        prs = find_prs(branch, cfg)
+        # An open PR can still be merged, and with UNKNOWN, one can already be.
+        if prs.state in (None, "CLOSED") or commit in prs.merged_commits:
+            return set_aside(branch, "failed", repo_dir)
+    if issue is None:
+        return set_aside(branch, "local", repo_dir)
+    clear_unfinished(branch, repo_dir)
+    try:
+        if get_unfinished_issue(branch, repo_dir) is not None:
+            raise GitUnclearError(f"git can't remove the mark of a failed build from {branch}")
+        return set_aside(branch, "local", repo_dir)
+    except (GitUnclearError, OSError, subprocess.SubprocessError):
+        mark_unfinished(branch, issue, repo_dir)
+        raise
 
 
 def clear_local_branch(
@@ -254,6 +283,15 @@ def clear_local_branch(
     default branch, and renamed otherwise. A branch that is checked out, and the default branch,
     stay as they are.
     """
+    try:
+        _clear_local_branch(branch, commits, ctx, cfg)
+    except (GitUnclearError, subprocess.CalledProcessError) as exc:
+        print(f"  Could not rename {branch}, which can have commits that aren't in the PR: {exc}")
+
+
+def _clear_local_branch(
+    branch: str, commits: set[str], ctx: RepoContext, cfg: AutoLoopConfig
+) -> None:
     commit = get_branch_commit(branch, ctx.repo_dir)
     if not commit or branch == default_branch_name(cfg):
         return
@@ -262,12 +300,7 @@ def clear_local_branch(
     if commit in commits or is_fully_merged(branch, ctx, cfg):
         delete_branch(branch, ctx)
         return
-    is_failed_build = get_unfinished_issue(branch, ctx.repo_dir) is not None
-    try:
-        name = set_aside(branch, "failed" if is_failed_build else "local", ctx.repo_dir)
-    except subprocess.CalledProcessError:
-        print(f"  Could not rename {branch}, which has commits that aren't in the PR. Kept it.")
-        return
+    name = set_aside_build(branch, ctx.repo_dir, cfg)
     print(f"  {branch} has local commits that aren't in the PR. Kept them as {name}.")
     if get_branch_commit(branch, ctx.repo_dir) == commit:
         delete_branch(branch, ctx)  # *name* already had this commit
@@ -294,12 +327,16 @@ def _prune_worktree(
     if state is None:
         return PruneItem("worktree", name, "kept (no PR)"), False
 
-    # A failed build's worktree is only still there if its edits couldn't be committed.
-    is_failed_build = get_unfinished_issue(branch, ctx.repo_dir) is not None
-    if is_dirty(wt_path, untracked=is_failed_build):
-        what = "uncommitted changes" if is_failed_build else "uncommitted tracked changes"
+    if work := unsaved_work(wt_path):
+        # Someone may be working here, so nothing is committed or moved.
         return (
-            PruneItem("worktree", name, "kept (dirty)", f"{what}, PR {state}"),
+            PruneItem(
+                "worktree",
+                name,
+                "kept (needs human review)",
+                f"PR {state}, {describe_unsaved(work)}",
+                needs_review=True,
+            ),
             True,
         )
 
@@ -370,9 +407,13 @@ def _prune_branch(branch: str, ctx: RepoContext, cfg: AutoLoopConfig, dry_run: b
         state == "MERGED" and unfinished_issue is None and is_in_merged_pr(branch, prs, ctx)
     )
     if not in_merged_pr and not is_fully_merged(branch, ctx, cfg):
-        may_expire = unfinished_issue is not None and state != "CLOSED"
+        # A PR of a marked branch is an older one, or a person opened it. Commits that a merged
+        # one doesn't have were added later, and exist only here.
+        may_expire = unfinished_issue is not None and (
+            state is None or (state == "MERGED" and is_in_merged_pr(branch, prs, ctx))
+        )
         if not may_expire or not is_expired(branch, unfinished_issue, ctx, cfg):
-            if state == "MERGED" and unfinished_issue is None:
+            if state == "MERGED" and not is_in_merged_pr(branch, prs, ctx):
                 why = describe_commits_not_in_pr(branch, prs, ctx, cfg)
             else:
                 why = f"commits not on {default_branch_ref(cfg)}"
@@ -394,6 +435,10 @@ def _prune_branch(branch: str, ctx: RepoContext, cfg: AutoLoopConfig, dry_run: b
     return PruneItem("branch", branch, "removed", pr_label, removed=True)
 
 
+def _unclear(kind: str, name: str, exc: GitUnclearError) -> PruneItem:
+    return PruneItem(kind, name, "kept (needs human review)", str(exc), needs_review=True)
+
+
 def prune(ctx: RepoContext, cfg: AutoLoopConfig, *, dry_run: bool = False) -> PruneResult:
     """Prune autoloop worktrees and local autoloop/* branches whose PRs are done.
 
@@ -410,7 +455,10 @@ def prune(ctx: RepoContext, cfg: AutoLoopConfig, *, dry_run: bool = False) -> Pr
         if not resolved.is_relative_to(worktree_root):
             continue
         name = str(resolved.relative_to(worktree_root))
-        item, stale = _prune_worktree(wt_path, name, branch, ctx, cfg, dry_run)
+        try:
+            item, stale = _prune_worktree(wt_path, name, branch, ctx, cfg, dry_run)
+        except GitUnclearError as exc:
+            item, stale = _unclear("worktree", name, exc), False
         result.items.append(item)
         result.stale_worktrees += stale
         if branch:
@@ -424,7 +472,10 @@ def prune(ctx: RepoContext, cfg: AutoLoopConfig, *, dry_run: bool = False) -> Pr
                 PruneItem("branch", branch, "kept (checked out)", str(checked_out[branch]))
             )
             continue
-        result.items.append(_prune_branch(branch, ctx, cfg, dry_run))
+        try:
+            result.items.append(_prune_branch(branch, ctx, cfg, dry_run))
+        except GitUnclearError as exc:
+            result.items.append(_unclear("branch", branch, exc))
 
     return result
 
