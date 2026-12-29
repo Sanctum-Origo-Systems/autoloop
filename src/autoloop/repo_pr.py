@@ -71,6 +71,25 @@ def _find_open_pr(cfg: AutoLoopConfig, branch: str, repo_dir: Path) -> str | Non
         raise RepoPRError(f"could not read gh pr list output for {branch}: {exc}") from exc
 
 
+def outside_pr_problem(cfg: AutoLoopConfig, pr_number: int) -> str:
+    """Say why the pull request doesn't count as one from the configured repo, or return ""."""
+    try:
+        result = _run(
+            ["gh", "pr", "view", str(pr_number), "--repo", cfg.repo]
+            + ["--json", "isCrossRepository"],
+            Path(cfg.project_dir),
+        )
+        is_outside = json.loads(result.stdout)["isCrossRepository"]
+    except (RepoPRError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        logging.warning("Could not look up PR #%s: %s", pr_number, exc)
+        is_outside = None
+    if is_outside is False:
+        return ""
+    if is_outside is True:
+        return f"PR #{pr_number} comes from outside {cfg.repo}"
+    return f"GitHub didn't say whether PR #{pr_number} comes from {cfg.repo}"
+
+
 def _push(branch: str, worktree: Path, *options: str) -> None:
     """Push to *branch* on origin without force, explaining a missing `workflow` token scope."""
     try:

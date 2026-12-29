@@ -84,6 +84,15 @@ The command exits 0 whether or not there is anything to do. It exits non-zero if
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
 
+### v0.31.0
+
+Install it, then run `autoloop upgrade` in each repo. It raises the version pins, and updates the two jobs in `autoloop-cleanup.yml` that run after a merge. There is no setting to change.
+
+- **Work that isn't AutoLoop's own is kept.** Before it removes or resets a folder, it looks for work that exists nowhere else. Such worktrees and branches stay longer than before: `autoloop prune` lists them under "Needs human review". Without worktree isolation, a build puts your edits to tracked files in the stash and prints the command that brings them back. See [What autoloop never deletes](how-it-works.md#what-autoloop-never-deletes).
+- **`autoloop fix-pr` pushes only what the run changed.** Files that git didn't track before never go in. It now stops if you have uncommitted edits, or commits on the branch that aren't on GitHub, so commit, stash or push them first. It never overwrites commits that somebody else pushed. See [Pull requests](pull-requests.md).
+- **Labels and parent issues are cleaned up after a pull request from a fork is merged, too.** For that, the two jobs now run on `pull_request_target`. See [why this is safe](pull-requests.md#why-the-jobs-use-pull_request_target). If you edited these jobs, `autoloop upgrade` leaves them alone and prints what to do.
+- **With `mutation.threshold` above 0,** the first run after each new commit on the default branch runs the tests once more, before the first build. If they fail, it only warns. See [The default branch is checked first](mutation-tests.md#the-default-branch-is-checked-first).
+
 ### v0.30.2
 
 Install it, then run `autoloop upgrade` in each repo. It raises the version pins. There is no setting to change.

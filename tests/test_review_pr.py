@@ -13,6 +13,8 @@ import pytest
 from autoloop.cli import _run_jev_shadow, main, review_pr
 from autoloop.config import AutoLoopConfig, RepoContext
 
+pytestmark = pytest.mark.usefixtures("own_pr")
+
 
 @pytest.fixture(autouse=True)
 def _shell_via_subprocess_run(monkeypatch):
