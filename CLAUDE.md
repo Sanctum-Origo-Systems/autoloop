@@ -27,7 +27,7 @@ Config-driven AI pipeline for triaging and implementing GitHub issues.
 ## Commands
 
 ```bash
-uv run pytest -n auto      # run tests, side by side
+uv run pytest -n auto --maxprocesses 8  # run tests, side by side
 uv run ruff check          # lint
 uv run ruff format --check # format check
 uv run ruff format .       # auto-format

@@ -142,13 +142,15 @@ SCENARIOS = {
 
 @pytest.mark.parametrize("how", ["exit code 1", "after it ran"])
 @pytest.mark.parametrize("scenario", SCENARIOS)
-def test_each_git_command_fails_once(make_world, monkeypatch, tmp_path, capfd, scenario, how):
+def test_each_git_command_fails_once(
+    make_world, monkeypatch, tmp_path, tmp_path_factory, capfd, scenario, how
+):
     isolation, leave, start_build = SCENARIOS[scenario]
     world = make_world(isolation)
     if isolation == "off":
         world.commit(world.repo, "hidden.txt")
     contents = leave(world)
-    before = tmp_path.with_name(f"{tmp_path.name}-before")
+    before = tmp_path_factory.mktemp("before") / "world"
     shutil.copytree(tmp_path, before, symlinks=True)
     git = FailingGit(monkeypatch, how)
 
@@ -173,6 +175,6 @@ def test_each_git_command_fails_once(make_world, monkeypatch, tmp_path, capfd, s
         if not failed:
             assert not message, "nothing failed, so the build must be able to start"
             break
-        tmp_path.rename(tmp_path.with_name(f"{tmp_path.name}-after-{number}"))
+        shutil.rmtree(tmp_path)
         shutil.copytree(before, tmp_path, symlinks=True)
     assert number > 15 and stopped > 5
