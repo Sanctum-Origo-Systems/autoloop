@@ -596,7 +596,6 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
     import autoloop.implement_issue as impl
     from autoloop.claude_runner import run_claude
     from autoloop.config import RepoContext
-    from autoloop.prune import clear_local_branch, pr_commits
     from autoloop.redact import code_block
 
     _zero_result = {
@@ -621,6 +620,8 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         text=True,
         cwd=cwd,
     ).stdout.strip()
+
+    from autoloop.prune import clear_local_branch, pr_commits
 
     # Clear any stale local branch before checkout to avoid conflicts
     # when the local branch exists with different commits than the remote.

@@ -9468,8 +9468,7 @@ def _patch_auto_merge_cleanup(monkeypatch, tmp_path, decision, *, isolation="wor
         lambda branch, pr_number, repo_dir=None, ctx=None, **kw: (decision, {}),
     )
     monkeypatch.setattr(implement_issue, "log_run", lambda *a, **kw: events.append("log_run"))
-    monkeypatch.setattr(implement_issue, "is_dirty", lambda wt: False)
-    monkeypatch.setattr(implement_issue, "is_in_merged_pr", lambda branch, prs, ctx: True)
+    monkeypatch.setattr("autoloop.prune.why_still_needed", lambda *a: "")
     return ctx, wt_path, events
 
 
@@ -9568,9 +9567,7 @@ def test_remove_merged_worktree_warns_when_branch_delete_fails(monkeypatch, tmp_
     from autoloop.implement_issue import remove_merged_worktree
 
     ctx = _make_ctx(tmp_path)
-    monkeypatch.setattr(implement_issue, "is_dirty", lambda wt: False)
-    monkeypatch.setattr(implement_issue, "find_prs", lambda b, c: None)
-    monkeypatch.setattr(implement_issue, "is_in_merged_pr", lambda b, prs, c: True)
+    monkeypatch.setattr("autoloop.prune.why_still_needed", lambda *a: "")
     monkeypatch.setattr(implement_issue, "remove_worktree", lambda wt, c: True)
     monkeypatch.setattr(implement_issue, "delete_branch", lambda b, c: False)
 

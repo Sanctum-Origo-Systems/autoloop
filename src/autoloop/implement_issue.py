@@ -45,16 +45,7 @@ from autoloop.mutation import (
     generate_mutants,
     run_mutants,
 )
-from autoloop.prune import (
-    delete_branch,
-    find_prs,
-    format_report,
-    is_dirty,
-    is_fully_merged,
-    is_in_merged_pr,
-    prune,
-    remove_worktree,
-)
+from autoloop.prune import delete_branch, format_report, prune, remove_worktree
 from autoloop.redact import clean_output, code_block
 from autoloop.review_queue import (
     parse_dependency_numbers,
@@ -1902,19 +1893,11 @@ def remove_merged_worktree(ctx: RepoContext, wt_path: Path, branch: str) -> None
     Both stay if the worktree has uncommitted changes, or the branch a commit that the merged PR
     doesn't have. Failures only log a warning: the PR is already merged, and prune retries later.
     """
+    from autoloop.prune import why_still_needed
+
     try:
-        if is_dirty(wt_path):
-            logging.warning("Kept worktree %s after auto-merge: uncommitted changes", wt_path)
-            return
-        if not (
-            is_in_merged_pr(branch, find_prs(branch, cfg), ctx) or is_fully_merged(branch, ctx, cfg)
-        ):
-            logging.warning(
-                "Kept worktree %s after auto-merge: can't tell that the merged PR has every "
-                "commit of %s",
-                wt_path,
-                branch,
-            )
+        if reason := why_still_needed(wt_path, branch, ctx, cfg):
+            logging.warning("Kept worktree %s after auto-merge: %s", wt_path, reason)
             return
         if not remove_worktree(wt_path, ctx):
             logging.warning("Could not remove worktree %s after auto-merge", wt_path)

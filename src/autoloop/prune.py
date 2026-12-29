@@ -191,6 +191,18 @@ def describe_commits_not_in_pr(
     return f"{count} commit{'s are' if count > 1 else ' is'} not in the PR or on {base_ref}"
 
 
+def why_still_needed(wt_path: Path, branch: str, ctx: RepoContext, cfg: AutoLoopConfig) -> str:
+    """Say why a merged PR's worktree and branch must stay, or return "" if nothing would be lost."""
+    if is_dirty(wt_path):
+        return "uncommitted changes"
+    prs = find_prs(branch, cfg)
+    if is_in_merged_pr(branch, prs, ctx) or is_fully_merged(branch, ctx, cfg):
+        return ""
+    if prs.state == UNKNOWN:
+        return "gh lookup failed"
+    return describe_commits_not_in_pr(branch, prs, ctx, cfg)
+
+
 def _is_issue_closed(number: int, cfg: AutoLoopConfig) -> bool:
     """True only if GitHub says that the issue is closed."""
     try:
