@@ -67,6 +67,7 @@ Create the label "external" on GitHub now, and open a pull request with the rest
 | `deny-rules` | Adds the `permissions.deny` rules that `autoloop init` writes, such as `Bash(git push*)`. One that would block something in your `permissions.allow` or `permissions.ask` is left out, and both rules are named |
 | `external-label` | Creates the `external` label, and adds it to `triage_labels` if `autoloop.toml` sets that list |
 | `fork-condition` | Adds the `if:` line that skips the `review-queue` job on pull requests from forks. A job with its own `if:` is left alone |
+| `merged-pr-jobs` | Moves the `cleanup` and `auto-close-parent` jobs to `pull_request_target`, so that they also work when a pull request from a fork is merged, and keeps `review-queue` off that event. See [why this is safe](pull-requests.md#why-the-jobs-use-pull_request_target). If you edited one of these jobs, or added one that could run on that event too, it changes nothing and prints what to do |
 | `workflow-pins` | Raises older `vX.Y.Z` pins of autoloop in the cleanup workflow to the installed version, once that is released. Pins on `main`, a branch or a commit stay. If an old version is used in another form, it prints the install target to use |
 | `review-queue-job` | Prints the job to add by hand if the cleanup workflow has none |
 
@@ -184,13 +185,13 @@ No manual steps. The new settings are opt-in: `[mutation] mode = "changed-lines"
 
 ### v0.21.0
 
-After reinstalling, update each repo's cleanup workflow. `autoloop init` never rewrites an existing `.github/workflows/autoloop-cleanup.yml`, so to keep the Review Queue issue current between `autoloop implement` runs, add the `review-queue` job by hand. Without it, the queue still refreshes at the end of every implement run. Copy the `on:` triggers and the `review-queue` job from `WORKFLOW_TEMPLATE` in `src/autoloop/init.py`:
+After reinstalling, update each repo's cleanup workflow. `autoloop init` never rewrites an existing `.github/workflows/autoloop-cleanup.yml`, so to keep the Review Queue issue current between `autoloop implement` runs, add the `review-queue` job by hand. Without it, the queue still refreshes at the end of every implement run. Copy the `on:` triggers, except `pull_request_target`, and the `review-queue` job from `WORKFLOW_TEMPLATE` in `src/autoloop/init.py`. `autoloop upgrade` adds `pull_request_target` together with the jobs that need it.
 
 - Add the `pull_request` types `opened`, `reopened`, `synchronize`, `edited`, `ready_for_review` and `converted_to_draft` next to `closed`, and add `workflow_dispatch`. The existing jobs keep their `merged == true` condition, so the extra types don't change what they do.
 - To refresh when CI finishes, add a `workflow_run` trigger with your CI workflow's name and `types: [completed]`.
 - Keep the job named `review-queue`. `autoloop review-queue` ignores the check run with that name when it computes CI state.
-- If the repo accepts pull requests from forks, the job needs the `if:` condition below. A job copied from an earlier release doesn't have it, and `init` won't add it. GitHub gives fork pull requests a read-only token, so without the condition the job fails on every one of them. Don't switch to `pull_request_target` or widen `permissions:` instead: either could give outside pull requests write access to the repo.
+- If the repo accepts pull requests from forks, the job needs the `if:` condition below. A job copied from an earlier release doesn't have it, and `init` won't add it. GitHub gives fork pull requests a read-only token, so without the condition the job fails on every one of them. Don't run this job on `pull_request_target` or widen its `permissions:` instead: it runs for open pull requests too, which nobody has reviewed yet.
 
   ```yaml
-  if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+  if: github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
   ```
