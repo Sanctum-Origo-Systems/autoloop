@@ -8,7 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -171,10 +171,11 @@ def _publish(
     body: str,
     apply_changes: Callable[[Path], object],
     open_pr: str | None = None,
-    to_add: Sequence[str] = ("--all",),
+    files: Collection[str] = (),
 ) -> str | None:
     """Do the work of `open_repo_pr`, or add a commit to *open_pr*, the pull request of *branch*.
 
+    With *files*, only these are committed, and it is an error if git ignores one of them.
     A local branch with the name of an open pull request's branch is not used or changed.
     """
     repo_dir = Path(cfg.project_dir)
@@ -208,7 +209,7 @@ def _publish(
             _run(["git", "worktree", "add", *checkout], repo_dir)
             apply_changes(worktree)
 
-            _run(["git", "add", *to_add], worktree)
+            _run(["git", "add", *(["--", *files] if files else ["--all"])], worktree)
             if not _run(["git", "diff", "--cached", "--name-only"], worktree).stdout.strip():
                 return open_pr
             # A plain push would fast-forward a leftover branch that is behind the default branch.
@@ -267,7 +268,7 @@ def publish_report(
             name = branch if n == 1 else f"{branch}-{n}"
             open_pr = _find_open_pr(cfg, name, repo_dir)
             try:
-                url = _publish(cfg, name, title, title, body, write, open_pr, ["--", *contents])
+                url = _publish(cfg, name, title, title, body, write, open_pr, contents)
             except BranchTakenError:
                 continue
             if not url:
