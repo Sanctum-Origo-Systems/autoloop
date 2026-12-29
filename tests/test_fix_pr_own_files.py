@@ -84,6 +84,8 @@ def world(request, tmp_path, monkeypatch):
         monkeypatch.setenv(var, "Test Bot")
     for var in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
         monkeypatch.setenv(var, "bot@example.com")
+    # rmtree deletes by bare name, which conftest's WriteGuard takes as relative to the cwd.
+    monkeypatch.chdir(tmp_path)
     return World(tmp_path, request.param)
 
 
