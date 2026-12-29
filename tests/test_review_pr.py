@@ -1250,7 +1250,10 @@ class TestReviewPrStaleBranchCleanup:
     def test_stale_branch_deleted_before_checkout(self):
         """When a stale local branch exists, it is deleted before gh pr checkout."""
         cfg = _cfg()
-        pr_data = json.dumps({"headRefName": "fix/42", "title": "Fix bug", "body": ""})
+        pr_data = json.dumps(
+            {"headRefName": "fix/42", "headRefOid": "abc123", "title": "Fix bug", "body": ""}
+        )
+        local_tip = {("git", "rev-parse", "--verify"): _ok(stdout="abc123\n")}
         review_json = json.dumps({"approved": True, "summary": "ok"})
 
         all_calls = []
@@ -1258,7 +1261,7 @@ class TestReviewPrStaleBranchCleanup:
         def tracking_dispatch(*args, **kwargs):
             cmd = args[0] if args else kwargs.get("args", [])
             all_calls.append(cmd)
-            return _make_dispatcher(pr_data)(*args, **kwargs)
+            return _make_dispatcher(pr_data, local_tip)(*args, **kwargs)
 
         with (
             patch("subprocess.run", side_effect=tracking_dispatch),

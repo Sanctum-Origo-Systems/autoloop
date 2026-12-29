@@ -56,8 +56,10 @@ from autoloop.shell import run_shell
 from autoloop.unfinished import (
     KEEP_FAILED_DAYS,
     clear_unfinished,
+    get_branch_commit,
     has_no_own_commits,
     mark_unfinished,
+    set_aside,
 )
 
 cfg = None
@@ -832,33 +834,14 @@ def targeted_issue_blocked(number: int) -> bool:
     return True
 
 
-def _branch_commit(branch: str, repo_dir: Path | None) -> str:
-    """Return the full ID of the last commit on the local *branch*, or "" if there is none."""
-    result = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
-        cwd=repo_dir,
-        capture_output=True,
-        text=True,
-    )
-    return result.stdout.strip() if result.returncode == 0 else ""
-
-
 def set_aside_earlier_build(branch: str, issue_number: int, repo_dir: Path | None = None) -> None:
     """Rename a leftover *branch* that has commits of its own, so a new build can't drop them."""
-    commit = _branch_commit(branch, repo_dir)
-    if not commit or has_no_own_commits(branch, default_branch_ref(cfg), repo_dir):
+    if not get_branch_commit(branch, repo_dir):
         return
-    # A short ID can belong to two commits, so fall back to the full one.
-    for commit_id in (commit[:7], commit):
-        name = f"{branch}-failed-{commit_id}"
-        found = _branch_commit(name, repo_dir)
-        if found == commit:
-            return
-        if not found:
-            break
-    # A rename also works while the branch is checked out in a worktree.
-    subprocess.run(["git", "branch", "-m", branch, name], cwd=repo_dir, check=True)
-    mark_unfinished(name, issue_number, repo_dir)
+    if has_no_own_commits(branch, default_branch_ref(cfg), repo_dir):
+        return
+    mark_unfinished(branch, issue_number, repo_dir)  # the mark moves with the branch
+    name = set_aside(branch, "failed", repo_dir)
     print(f"  Kept the earlier build of #{issue_number} as {name}")
 
 
@@ -1855,7 +1838,7 @@ def _drop_failed_branch(branch: str, repo_dir: Path | None) -> str:
     if has_no_own_commits(branch, default_branch_ref(cfg), repo_dir):
         subprocess.run(["git", "branch", "-D", branch], cwd=repo_dir)
     else:
-        kept = _branch_commit(branch, repo_dir)
+        kept = get_branch_commit(branch, repo_dir)
     subprocess.run(
         ["git", "push", "origin", "--delete", branch],
         cwd=repo_dir,
@@ -1907,9 +1890,15 @@ def post_kept_branch(number: int, branch: str, commit: str) -> None:
 def remove_merged_worktree(ctx: RepoContext, wt_path: Path, branch: str) -> None:
     """Remove an auto-merged PR's worktree, then its local branch. The remote is left alone.
 
-    Failures only log a warning: the PR is already merged, and prune retries later.
+    Both stay if the worktree has uncommitted changes, or the branch a commit that the merged PR
+    doesn't have. Failures only log a warning: the PR is already merged, and prune retries later.
     """
+    from autoloop.prune import why_still_needed
+
     try:
+        if reason := why_still_needed(wt_path, branch, ctx, cfg):
+            logging.warning("Kept worktree %s after auto-merge: %s", wt_path, reason)
+            return
         if not remove_worktree(wt_path, ctx):
             logging.warning("Could not remove worktree %s after auto-merge", wt_path)
             return

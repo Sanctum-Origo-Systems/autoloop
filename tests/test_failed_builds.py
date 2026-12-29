@@ -50,6 +50,7 @@ class World:
         )
         self.gh_calls: list[list[str]] = []
         self.pr_states: dict[str, list[str]] = {}
+        self.pr_heads = {}  # the last commit that the PR of a branch has
         self.issue_state = "OPEN"
         self.builds = 0
         self.agent_commits = 2
@@ -104,12 +105,14 @@ class World:
         out = ""
         if cmd[:3] == ["gh", "pr", "list"]:
             branch = cmd[cmd.index("--head") + 1] if "--head" in cmd else None
-            out = json.dumps([{"state": s} for s in self.pr_states.get(branch, [])])
+            commits = {"headRefOid": self.pr_heads.get(branch)}
+            out = json.dumps([{"state": s, **commits} for s in self.pr_states.get(branch, [])])
         elif cmd[:3] == ["gh", "issue", "view"]:
             out = json.dumps({"state": self.issue_state, "labels": [], "comments": []})
         elif cmd[:3] == ["gh", "pr", "create"]:
             branch = cmd[cmd.index("--head") + 1] if "--head" in cmd else BRANCH
             self.pr_states[branch] = ["OPEN"]
+            self.pr_heads[branch] = _git(self.origin, "rev-parse", f"refs/heads/{branch}")
             out = "https://github.com/example-org/fox/pull/7\n"
         return subprocess.CompletedProcess(cmd, 0, out, "")
 

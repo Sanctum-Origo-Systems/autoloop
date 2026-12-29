@@ -40,6 +40,32 @@ def get_unfinished_issue(branch: str, repo_dir: Path | None) -> int | None:
     return int(value) if result.returncode == 0 and value.isdecimal() else None
 
 
+def get_branch_commit(branch: str, repo_dir: Path | None) -> str:
+    """Return the full ID of the last commit on the local *branch*, or "" if there is none."""
+    result = _git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], repo_dir)
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def set_aside(branch: str, label: str, repo_dir: Path | None) -> str:
+    """Make sure that another branch holds the last commit of *branch*. Return its name.
+
+    That branch is called `<branch>-<label>-<commit ID>`. If it doesn't exist yet, *branch* is
+    renamed, together with its mark. Raises CalledProcessError if git refuses.
+    """
+    commit = get_branch_commit(branch, repo_dir)
+    # A short ID can belong to two commits, so fall back to the full one.
+    for commit_id in (commit[:7], commit):
+        name = f"{branch}-{label}-{commit_id}"
+        found = get_branch_commit(name, repo_dir)
+        if found == commit:
+            return name
+        if not found:
+            break
+    # A rename also works while the branch is checked out in a worktree.
+    subprocess.run(["git", "branch", "-m", branch, name], cwd=repo_dir, check=True)
+    return name
+
+
 def has_no_own_commits(branch: str, base_ref: str, repo_dir: Path | None) -> bool:
     """True if every commit on the local *branch* is on *base_ref*. False if git can't say."""
     result = _git(["rev-list", "--count", f"{base_ref}..refs/heads/{branch}"], repo_dir)

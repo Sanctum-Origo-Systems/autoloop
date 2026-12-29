@@ -64,7 +64,9 @@ class FakeRepo:
                 raise FileNotFoundError("gh")
             if state == "error":
                 return _cp(cmd, 1, stderr="HTTP 401: Bad credentials")
-            prs = [] if state is None else [{"state": s} for s in state.split(",")]
+            # Each PR has the branch's last commit. test_prune_commits.py covers the others.
+            prs = [{"state": s, "headRefOid": f"tip of {branch}"} for s in (state or "").split(",")]
+            prs = [] if state is None else prs
             return _cp(cmd, stdout=json.dumps(prs))
         sub = cmd[1:]
         if sub[0] == "symbolic-ref":
@@ -85,6 +87,8 @@ class FakeRepo:
             return _cp(cmd, stdout=" M src/app.py\n" if cwd in self.dirty else "")
         if sub[0] == "config":  # no branch here holds a build that never got a PR
             return _cp(cmd, 1)
+        if sub[0] == "rev-parse":
+            return _cp(cmd, stdout=f"tip of {sub[-1].removeprefix('refs/heads/')}\n")
         if sub[0] == "rev-list":
             base, branch = sub[-1].split("..refs/heads/")
             self.base_refs.append(base)
@@ -374,13 +378,13 @@ class TestStaleWorktreeCount:
         assert result.removed == 0
 
 
-class TestGetPrState:
+class TestFindPrs:
     def _state(self, stdout="", returncode=0):
         cfg = SimpleNamespace(repo="test-owner/test-repo")
         with patch(
             "autoloop.prune.subprocess.run", return_value=_cp([], returncode, stdout=stdout)
         ) as mock_run:
-            state = prune.get_pr_state("autoloop/1-x", cfg)
+            state = prune.find_prs("autoloop/1-x", cfg).state
         return state, mock_run.call_args[0][0]
 
     def test_uses_gh_pr_list_with_head_and_all_states(self):
@@ -388,7 +392,7 @@ class TestGetPrState:
         assert cmd[:3] == ["gh", "pr", "list"]
         assert cmd[cmd.index("--head") + 1] == "autoloop/1-x"
         assert cmd[cmd.index("--state") + 1] == "all"
-        assert cmd[cmd.index("--json") + 1] == "state"
+        assert cmd[cmd.index("--json") + 1] == "state,headRefOid,commits"
         assert cmd[cmd.index("--repo") + 1] == "test-owner/test-repo"
 
     def test_no_prs_returns_none(self):
