@@ -32,6 +32,8 @@ The reviewer's verdict JSON is accepted bare, in a fenced code block, or after p
 
 Use this to get automated review feedback on PRs that were opened manually. The command never merges — you always make the final call.
 
+The review runs in [a separate folder](how-it-works.md#worktree-isolation) for the PR's branch, without the files that git ignores. In a Node project, the tests of a PR that autoloop didn't build fail there at first, because nobody has installed the packages yet. The comment names the folder: run `npm ci` in it, then review again.
+
 The *mutation gate* asks two things: do your tests and lint pass, and do the tests that came with the change fail without it? A test that passes either way proves nothing. This is separate from the optional [mutation tests](mutation-tests.md).
 
 ## Fix one PR
@@ -61,7 +63,7 @@ If a fix fails, its unfinished changes stay in a local commit, and the next `fix
 - the pull request has a different file with the name of an untracked one, which would be overwritten
 - the branch has newer commits on GitHub, and the unfinished fix of an earlier run here
 
-In AutoLoop's own worktree, a comment on the pull request says that it stopped, without the names.
+In AutoLoop's [own worktree](how-it-works.md#worktree-isolation), where `fix-pr` works by default, a comment on the pull request says that it stopped, without the names.
 
 Commits that somebody else pushes to the branch are never overwritten. `fix-pr` starts from the newest commit on GitHub. If the branch gets another one during the run, nothing is pushed: the fix stays checked out on a local branch `<branch>-unpushed-<commit>`, and a comment says so. Run `fix-pr` again to fix the newer state.
 

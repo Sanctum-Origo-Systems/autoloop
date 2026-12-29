@@ -43,7 +43,7 @@ Found
   lint command    npm run lint     from package.json
   test files      src/**/*.test.*  matches 12 now
 
-Agents will be allowed to edit and delete files, commit, switch branches and run the two commands above.
+Agents will be allowed to edit and delete files, commit, switch branches and run the two commands above, and install the packages that package.json names.
 They can't push, call GitHub, reset or force-delete.
 ...
 Open a pull request with this setup? [Y/n]
@@ -102,7 +102,10 @@ Checks that everything is set up correctly before your first run:
 ✓ origin/main:.claude/settings.json valid (12 allow rules)
 ✓ claude CLI supports --settings
 ✓ CLAUDE.md found
+✓ Worktree isolation: enabled (implement runs in ~/.autoloop/…, without ignored files such as .env or node_modules)
 ```
+
+Doctor runs your test command in your own checkout, but builds run in [a separate folder](how-it-works.md#worktree-isolation) without the files that git ignores. If your tests need such files, for example `.env`, set `isolation = "off"` under `[implement]` in `autoloop.toml`.
 
 Doctor reports the default branch in use (`default_branch` from `autoloop.toml`, else `origin/HEAD`, else `main`) and fails if `origin/<branch>` does not exist. The examples here assume `main`.
 

@@ -191,6 +191,20 @@ def test_checkout_branch_returns_false_on_failure():
         assert checkout_branch("bad-branch", _REPO_DIR) is False
 
 
+def test_checkout_branch_says_that_it_is_in_use(tmp_path, capsys):
+    """A person can have the branch checked out in their own folder (#757)."""
+    repo, worktree = tmp_path / "repo", tmp_path / "worktree"
+    for args in (
+        ["init", "-q", "-b", "fox", str(repo)],
+        ["-C", str(repo), "commit", "-q", "--allow-empty", "-m", "a"],
+        ["-C", str(repo), "worktree", "add", "-q", "--detach", str(worktree)],
+    ):
+        subprocess.run(["git", *args], check=True)
+    assert checkout_branch("fox", worktree) is False
+    out = capsys.readouterr().out
+    assert "fox" in out and str(repo) in out
+
+
 def test_checkout_branch_fetches_first():
     calls = []
 

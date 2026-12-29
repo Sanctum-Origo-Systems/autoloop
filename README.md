@@ -70,7 +70,7 @@ autoloop triage --drain          # reads new issues, marks the clear ones "ready
 autoloop implement --auto-fix    # builds one, reviews it, fixes what it finds, opens a PR
 ```
 
-If you have Claude Code open in the same folder, close it first.
+If you have Claude Code open in the same folder, close it before you run triage. The build runs in a separate folder and leaves yours alone. If your tests need files that git ignores, such as `.env`, [change that](docs/how-it-works.md#builds-in-your-own-checkout).
 
 **5. Review the PR and merge it**
 

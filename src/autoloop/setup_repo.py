@@ -32,6 +32,7 @@ from autoloop.init import (
     GITIGNORE_ENTRIES,
     build_settings_allowlist,
     create_review_queue_issue,
+    install_commands,
     remote_matches_repo,
     update_gitignore,
     write_claude_settings,
@@ -387,6 +388,8 @@ def _permission_lines(plan: Plan) -> list[str]:
     """Say what agents will be allowed to do once the pull request is merged."""
     if plan.new_settings:
         commands = "the two commands above" if plan.lint.command else "the test command above"
+        if install_commands(plan.test.command, plan.lint.command):
+            commands += ", and install the packages that package.json names"
         return [
             "Agents will be allowed to edit and delete files, commit, switch branches and run "
             f"{commands}.",

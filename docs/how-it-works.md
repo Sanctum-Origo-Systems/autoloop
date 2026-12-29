@@ -74,11 +74,10 @@ Most people start on their own machine. Move to a server when you trust it: see 
 
 ## Other Claude Code sessions
 
-All commands that launch `claude -p` (implement,
-triage, review-pr, fix-pr, plan) check for active Claude Code sessions and
-exit with a clear message if one is detected. To avoid conflicts, launch your
-interactive Claude Code session from the parent folder, or enable
-[worktree isolation](#worktree-isolation) to run autoloop in a separate working tree.
+`autoloop triage` and `autoloop plan` run Claude in your project directory. They check for
+active Claude Code sessions there and exit with a clear message if one is detected. To avoid
+conflicts, launch your interactive Claude Code session from the parent folder. `implement`,
+`review-pr` and `fix-pr` only check this without [worktree isolation](#worktree-isolation).
 
 ## What autoloop never deletes
 
@@ -89,7 +88,7 @@ Before autoloop removes or resets a folder, it looks for work that exists nowher
 | `autoloop prune`, or the cleanup after an auto-merge | The worktree and its branch stay. Prune lists them under "Needs human review" with the first few file names. |
 | The next build of an issue whose old worktree is still there | The edits are committed on the old branch, which is renamed to `autoloop/42-…-local-<commit>`, or to `…-failed-<commit>` after a failed build. A `-local-` branch is never deleted. If the edits can't be committed, the folder is moved aside as `…-unsaved-1`. |
 | The same, but the worktree is locked, has submodules with unsaved work, or is in the middle of a rebase, or a git command fails while the work is saved | This issue isn't built and gets `needs-human`, with a comment that says why. Other issues go on. |
-| A build without [worktree isolation](#worktree-isolation) | Your edits to tracked files go to the stash. The output has the stash's commit ID and the command that brings them back, which also works after more stashes. Files you never added stay where they are. The run stops, and changes nothing, if you are in the middle of a merge or rebase, have commits on no branch, or have files that `git stash` or `git checkout` would delete without saving them, for example new files in a folder that replaced a tracked file. |
+| A build [without worktree isolation](#builds-in-your-own-checkout) | Your edits to tracked files go to the stash. The output has the stash's commit ID and the command that brings them back, which also works after more stashes. Files you never added stay where they are. The run stops, and changes nothing, if you are in the middle of a merge or rebase, have commits on no branch, or have files that `git stash` or `git checkout` would delete without saving them, for example new files in a folder that replaced a tracked file. |
 | The end of a build that opened a pull request | What the agent or the tests changed but nobody committed, such as a lock file, goes to a local branch `autoloop/42-…-leftover-<commit>`. Prune deletes it like the code of a failed build: when the issue is closed and 30 days have passed. If it can't be committed, it stays where it is. |
 | The end of a build without worktree isolation | If switching back to the default branch would delete something that isn't committed, your checkout stays on the build's branch, and the output says why. |
 
@@ -97,12 +96,14 @@ Three things are not protected. Files that git ignores, such as `.venv` or `.env
 
 ## Worktree isolation
 
-By default, autoloop runs in your project directory. When worktree isolation is enabled, implement, review-pr, and fix-pr operate in a persistent git worktree at `~/.autoloop/<id>/worktrees/<branch>`, leaving your working tree untouched.
+Implement, review-pr and fix-pr work in a separate folder, a persistent git worktree at `~/.autoloop/<id>/worktrees/<branch>`. Your project directory stays as it is: your untracked files, your edits and your unpushed commits aren't in the build's folder, so `git add -A` can't publish them. This is the default (`isolation = "worktree"` under `[implement]`).
 
-```toml
-[implement]
-isolation = "worktree"
-```
+**The folder starts without the files that git ignores**, such as `node_modules`, `.venv` or `.env`:
+
+- **Packages.** `uv run` installs them by itself. In a Node project, the agent runs `npm ci` or `npm install`, which `autoloop setup` allows in `.claude/settings.json`. If you set up the repo before v0.32.0, add `"Bash(npm ci)"` and `"Bash(npm install)"` (or the same for pnpm, yarn or bun) to `permissions.allow` yourself.
+- **Your own files.** If your tests need such files, for example `.env`, build [in your own checkout](#builds-in-your-own-checkout). Do the same if they run in a virtual environment that you activated and that has the project installed from your project directory: they would test the code there, and not the build's.
+
+If the tests fail because something is missing, the comment on the issue says so.
 
 Benefits:
 - No session conflicts — autoloop and your interactive Claude Code session can run simultaneously
@@ -113,7 +114,30 @@ The worktree is reset to a clean branch from `origin/main` before each issue. Wh
 
 With isolation on, implement's agent, verification, push and PR creation all run in the worktree, and the main checkout stays on `main` for the whole run. `autoloop doctor` does a dry-run resolution of implement's working directory and fails if it is not under the worktree directory.
 
-Start with `isolation = "off"` (default). Enable on one repo to validate, then default on once first-attempt rates hold.
+Git allows a branch in one folder only. If you have a pull request's branch checked out in your project directory, switch to another branch there before you run review-pr or fix-pr on it.
+
+## Builds in your own checkout
+
+```toml
+[implement]
+isolation = "off"
+```
+
+With this setting, the agent works in your project directory, next to your private files. It can read them, and it can add them to a commit. autoloop doesn't clean that up. It checks each build before the push, and **if it finds something of yours, it pushes nothing**:
+
+- **Files that git didn't track before the build**, also ignored ones such as `.env`. One such file in any commit of the build is enough, also if a later commit removes it.
+- **Commits on your local default branch that aren't on GitHub.** The build starts from the branch on GitHub, and the output names your commits. They stay where they are. If the agent merges or rebases them in, nothing is pushed.
+
+The build's branch then stays on your machine and the issue gets `needs-human`. The output of the run names the files, but the comment on GitHub doesn't, because a name can be private too. Git takes a committed file out of your folder when it switches back to the default branch. The output has the command that brings it back.
+
+Not protected with `"off"`:
+
+- Private text under another name: a file that the agent copies or renames, or text that it types into another file. Files are compared by name.
+- What the agent takes from your other branches or your stash.
+- Your files themselves. The agent can change or delete them, and there is no copy.
+- New files that a killed build left behind count as yours. If a later build commits a file with the same name, it stops. Delete them first.
+
+`fix-pr` has [its own protection](pull-requests.md#fix-one-pr).
 
 ## What autoloop posts in public
 

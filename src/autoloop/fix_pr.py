@@ -162,6 +162,8 @@ def checkout_branch(branch: str, repo_dir: Path, *, fetch: bool = True) -> bool:
     result = subprocess.run(
         ["git", "checkout", branch], cwd=repo_dir, capture_output=True, text=True
     )
+    if result.returncode != 0:  # for example because it is checked out in another folder
+        print(f"  {result.stderr.strip()}")
     return result.returncode == 0
 
 

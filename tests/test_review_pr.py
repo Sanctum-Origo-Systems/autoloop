@@ -124,13 +124,15 @@ class TestReviewPrHelp:
 
 
 class TestReviewPrHandler:
-    def test_checkout_failure_returns_false(self):
+    def test_checkout_failure_returns_false(self, capsys):
         cfg = _cfg()
         pr_data = json.dumps({"headRefName": "fix/42", "title": "Fix", "body": ""})
-        dispatch = _make_dispatcher(pr_data, {("gh", "pr", "checkout"): _ok(returncode=1)})
+        failed = SimpleNamespace(returncode=1, stdout="", stderr="'fix/42' is in use at /fox\n")
+        dispatch = _make_dispatcher(pr_data, {("gh", "pr", "checkout"): failed})
         with patch("subprocess.run", side_effect=dispatch) as mock_run:
             result = review_pr(42, cfg)
         assert result["success"] is False
+        assert "Failed to checkout PR #42: 'fix/42' is in use at /fox" in capsys.readouterr().err
         checkout_calls = [
             c
             for c in mock_run.call_args_list
@@ -1954,7 +1956,7 @@ class TestReviewPrWorktreeIsolation:
     def test_cli_review_pr_session_detection_when_isolation_off(self, tmp_path, monkeypatch):
         """review-pr calls detect_active_claude_session when isolation is off."""
         monkeypatch.chdir(tmp_path)
-        cfg = _cfg()
+        cfg = _cfg(implement_isolation="off")
         pr_data = json.dumps({"headRefName": "fix/42", "title": "Fix bug", "body": ""})
         review_json = json.dumps({"approved": True, "summary": "ok"})
         dispatch = _make_dispatcher(pr_data)
@@ -2033,7 +2035,7 @@ class TestReviewPrWorktreeIsolation:
     def test_isolation_off_uses_repo_dir(self, tmp_path, monkeypatch):
         """When isolation='off', review-pr uses ctx.repo_dir, not a worktree."""
         monkeypatch.chdir(tmp_path)
-        cfg = _cfg()
+        cfg = _cfg(implement_isolation="off")
         pr_data = json.dumps({"headRefName": "fix/42", "title": "Fix bug", "body": ""})
         review_json = json.dumps({"approved": True, "summary": "ok"})
         dispatch = _make_dispatcher(pr_data)

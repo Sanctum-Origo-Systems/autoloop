@@ -1012,13 +1012,40 @@ class TestDryRunWritesNothing:
         assert "[dry-run] gh label create" in out
 
 
+NPM_INSTALL = ["Bash(npm ci)", "Bash(npm install)"]
+
+
+@pytest.mark.parametrize(
+    ("commands", "rules"),
+    [
+        (("npm test", "npm run lint"), NPM_INSTALL),
+        (("pnpm test", ""), ["Bash(pnpm install)"]),
+        (("make test", "yarn lint"), ["Bash(yarn install)"]),
+        (("bun run test", ""), ["Bash(bun install)"]),
+        (("uv run pytest", "uv run ruff check"), []),
+    ],
+)
+def test_agents_may_install_the_packages_of_a_node_project(commands, rules):
+    """A build's own folder starts without node_modules (#757)."""
+    allow = build_settings_allowlist(*commands)["permissions"]["allow"]
+    assert [rule for rule in allow if rule.endswith((" install)", " ci)"))] == rules
+
+
+def test_new_config_explains_the_separate_folder(tmp_path):
+    """The setting is a comment, so the default counts."""
+    write_toml(tmp_path, "example/fox", "", "pytest")
+    text = (tmp_path / "autoloop.toml").read_text()
+    assert '# isolation = "off"' in text
+    assert "implement" not in tomllib.loads(text)
+
+
 @pytest.mark.parametrize(
     ("command", "entries"),
     [
-        ('npm test -- --grep "a && b; c"', ['Bash(npm test -- --grep "a && b; c"*)']),
+        ('npm test -- --grep "a && b; c"', ['Bash(npm test -- --grep "a && b; c"*)', *NPM_INSTALL]),
         (
             "npm test -- --grep 'a || b' && make",
-            ["Bash(make*)", "Bash(npm test -- --grep 'a || b'*)"],
+            ["Bash(make*)", "Bash(npm test -- --grep 'a || b'*)", *NPM_INSTALL],
         ),
         (r"echo a\;b", [r"Bash(echo a\;b*)"]),
         ("it's && b", ["Bash(b*)", "Bash(it's*)"]),

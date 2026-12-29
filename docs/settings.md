@@ -56,7 +56,7 @@ Before you change a model, read the notes on Claude Code versions under [Prerequ
 | `max_retries` | `3` | Retry attempts per issue |
 | `max_pr_review_rounds` | `3` | Max fixes when `--auto-fix` is used, each after a failed PR review. The last fix is reviewed too, so N allows up to N fixes and N + 1 reviews. Must be at least 1 |
 | `test_gate_skip_types` | `["refactor", "docs", "chore"]` | Issue types that skip the "must add test files" verification check |
-| `implement.isolation` | `"off"` | `"off"` — run in project directory (default). `"worktree"` — run in a persistent git worktree. See [Worktree Isolation](how-it-works.md#worktree-isolation) |
+| `implement.isolation` | `"worktree"` | `"worktree"`: build, review and fix in a separate folder, without your untracked and ignored files. See [Worktree isolation](how-it-works.md#worktree-isolation). `"off"`: work in your project directory, for tests that need files such as `.env`. See [what it doesn't protect](how-it-works.md#builds-in-your-own-checkout) |
 
 ## Issue size and triage
 

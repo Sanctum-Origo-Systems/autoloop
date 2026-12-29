@@ -339,7 +339,10 @@ def check_worktree_isolation(ctx: RepoContext) -> tuple[bool, str]:
             f"Worktree isolation: enabled, but implement resolves to {resolved}, "
             f"which is not under {ctx.worktree_dir}",
         )
-    return True, f"Worktree isolation: enabled (implement runs in {resolved})"
+    return True, (
+        f"Worktree isolation: enabled (implement runs in {resolved}, "
+        "without ignored files such as .env or node_modules)"
+    )
 
 
 def check_verify_cmd(ctx: RepoContext, cfg: AutoLoopConfig | None = None) -> tuple[bool, str]:
@@ -531,7 +534,9 @@ def get_checks(
             Check(
                 name="Worktree isolation",
                 fn=lambda: check_worktree_isolation(ctx),
-                fix_hint='set implement.isolation = "off" in autoloop.toml to disable',
+                fix_hint='fix the error above, or set isolation = "off" under [implement] in '
+                "autoloop.toml to build in your own checkout",
+                reads_setup_files=True,
             ),
         )
 
