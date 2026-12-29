@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import re
 import subprocess
 from pathlib import Path
 from unittest.mock import patch
@@ -1309,6 +1310,34 @@ def test_jev_no_warning_for_valid_keys(tmp_path, monkeypatch, capsys):
     load_config(toml_path)
     captured = capsys.readouterr()
     assert captured.err == ""
+
+
+def test_jev_model_key_not_warned_as_unexpected(tmp_path, monkeypatch, capsys):
+    """Regression for #731: the documented model key worked but printed a warning."""
+    config = _load_jev_toml(tmp_path, monkeypatch, '[jev]\nmodel = "example/model-1"\n')
+    assert config.jev_model == "example/model-1"
+    assert capsys.readouterr().err == ""
+
+
+def test_jev_misspelled_model_key_still_warns(tmp_path, monkeypatch, capsys):
+    config = _load_jev_toml(tmp_path, monkeypatch, '[jev]\nmodle = "example/model-1"\n')
+    assert config.jev_model == AutoLoopConfig().jev_model
+    assert capsys.readouterr().err == "Warning: unexpected key(s) in [jev]: modle\n"
+
+
+def test_jev_documented_keys_load_without_warning(tmp_path, monkeypatch, capsys):
+    """Every key in the settings table of docs/jev.md, set to its documented default."""
+    page = (Path(__file__).resolve().parent.parent / "docs" / "jev.md").read_text(encoding="utf-8")
+    settings = page.split("\n## Settings\n", 1)[1].split("\n## ", 1)[0]
+    rows = re.findall(r"^\| `(\w+)` \| `([^`]+)` \|", settings, re.M)
+    # A row the pattern doesn't match must fail here, not go unchecked.
+    table_lines = [line for line in settings.splitlines() if line.startswith("|")]
+    assert rows
+    assert len(rows) == len(table_lines) - 2  # header and separator
+
+    body = "[jev]\n" + "".join(f"{key} = {default}\n" for key, default in rows)
+    _load_jev_toml(tmp_path, monkeypatch, body)
+    assert capsys.readouterr().err == ""
 
 
 def test_jev_no_warning_when_block_absent(tmp_path, monkeypatch, capsys):
