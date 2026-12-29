@@ -1668,11 +1668,12 @@ def _default_branch_folder(commit: str, ctx: RepoContext) -> Iterator[Path]:
         remove_temporary_worktree(ctx.repo_dir, path)
 
 
-def check_default_branch(ctx: RepoContext) -> bool:
+def check_default_branch(ctx: RepoContext) -> None:
     """Run the tests on the latest default branch as the mutation check does before the mutants.
 
-    Returns False only if they fail twice in a row. If they can't be run, or are stopped by the
-    timeout or the memory limit, a warning is printed. A pass is remembered.
+    A problem only gives a warning, because it doesn't prove that builds will fail: a new
+    worktree may lack something that the agent sets up, or the project may have no tests yet.
+    A pass is remembered.
     """
     try:
         commit = _update_default_branch(ctx)
@@ -1681,10 +1682,10 @@ def check_default_branch(ctx: RepoContext) -> bool:
         raise SystemExit(1) from exc
     if commit is None:
         print("Warning: could not check the default branch: git can't find or check it out.")
-        return True
+        return
     name = f"{default_branch_name(cfg)} ({commit[:7]})"
     if has_default_branch_passed(commit, ctx):
-        return True
+        return
     print(f"Running the tests on {name} under the mutation settings...")
     try:
         with _default_branch_folder(commit, ctx) as folder:
@@ -1694,17 +1695,19 @@ def check_default_branch(ctx: RepoContext) -> bool:
                 run = check_unmutated_tests(folder, cfg)
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"Warning: could not check the default branch: {exc}")
-        return True
+        return
     print_unmutated_output(run.output, run.hint)
     if run.failed:
-        print(f"The tests fail on {name}, so the fault is on the default branch.")
-        return False
+        print(
+            f"Warning: the tests fail on {name}, before any change. Builds may fail for the same "
+            "reason. Going on, because the agent may set up what is missing, or fix the tests."
+        )
+        return
     if run.reason:
         print(f"Warning: could not check the default branch: {run.reason}.")
-        return True
+        return
     print("  They pass.")
     _remember_default_branch_pass(commit, ctx)
-    return True
 
 
 def describe_default_branch_pass(
@@ -1723,8 +1726,8 @@ def describe_default_branch_pass(
     if result.returncode != 0 or not has_default_branch_passed(commit, ctx):
         return ""
     return (
-        f"The default branch passes the same tests (commit {commit[:7]}), "
-        "so the cause is in the change."
+        f"The default branch passed the same tests (commit {commit[:7]}), "
+        "so the cause is probably in the change."
     )
 
 
@@ -3536,16 +3539,9 @@ def main(
         if issue is not None and not ignore_open_prs and targeted_issue_blocked(issue):
             return
 
-        # Also before the housekeeping: a batch run that stops here must change no labels.
-        if (
-            needs_default_branch_check()
-            and has_issue_to_build(issue)
-            and not check_default_branch(ctx)
-        ):
-            if issue is None:
-                print("Stopped before the first build. No labels were changed.")
-                raise SystemExit(1)
-            print(f"Warning: building #{issue} anyway, because it may be the fix.")
+        # Before the first agent is paid for. It only warns, whatever it finds.
+        if needs_default_branch_check() and has_issue_to_build(issue):
+            check_default_branch(ctx)
 
         cleanup_merged_labels()
         unblock_ready_issues()
