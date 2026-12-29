@@ -1489,6 +1489,16 @@ def _publish_via_pr(
             result = _run(ctx, ["git", "fetch", "origin", branch_name])
             if result.returncode != 0:
                 return f"Error: could not fetch {branch_name}\n{result.stderr}"
+            # If the PR's branch already has a staged edit, git switches there and back
+            # without a word, and the edit is no longer staged.
+            diff = ["git", "diff", "--name-only", "--no-renames"]
+            staged = set(_run(ctx, [*diff, "--cached"]).stdout.splitlines())
+            differ = set(_run(ctx, [*diff, "HEAD", "FETCH_HEAD"]).stdout.splitlines())
+            if both := sorted(staged & differ):
+                return (
+                    f"Error: could not check out {branch_name}, which has other versions of "
+                    f"these staged files: {', '.join(both)}\nCommit or unstage them first."
+                )
             pushed = ["git", "merge-base", "--is-ancestor", f"refs/heads/{branch_name}"]
             if (
                 get_branch_commit(branch_name, ctx.repo_dir)
@@ -1511,12 +1521,14 @@ def _publish_via_pr(
                 return f"Error: could not create branch {branch_name}"
             created = True
 
-        result = _run(ctx, ["git", "add", str(snapshot_path), str(eval_path)])
+        names = [str(snapshot_path), str(eval_path)]
+        result = _run(ctx, ["git", "add", *names])
         if result.returncode != 0:
             return "Error: git add failed"
 
         commit_msg = f"chore: update eval report ({date})"
-        result = _run(ctx, ["git", "commit", "-m", commit_msg])
+        # `--only` leaves out what a person has staged, and keeps it staged.
+        result = _run(ctx, ["git", "commit", "-m", commit_msg, "--only", "--", *names])
         if result.returncode != 0:
             return "Error: git commit failed"
 
@@ -1662,7 +1674,8 @@ def main(
 
         try:
             commit_result = subprocess.run(
-                ["git", "commit", "-m", f"chore: update eval report ({date})"],
+                ["git", "commit", "-m", f"chore: update eval report ({date})"]
+                + ["--only", "--", str(path), str(eval_path)],
                 cwd=repo_dir,
             )
         except FileNotFoundError:

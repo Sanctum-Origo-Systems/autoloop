@@ -1193,7 +1193,8 @@ def _publish_via_pr(
         commit_msg = f"chore: update jev report ({date})"
         try:
             result = subprocess.run(
-                ["git", "commit", "-m", commit_msg],
+                # `--only` leaves out what a person has staged, and keeps it staged.
+                ["git", "commit", "-m", commit_msg, "--only", "--", str(jev_path)],
                 capture_output=True,
                 text=True,
                 cwd=repo_dir,
@@ -1389,7 +1390,8 @@ def main(
 
     try:
         commit_result = subprocess.run(
-            ["git", "commit", "-m", f"chore: update jev report ({date})"],
+            ["git", "commit", "-m", f"chore: update jev report ({date})"]
+            + ["--only", "--", str(jev_path)],
             cwd=repo_dir,
         )
     except FileNotFoundError:
