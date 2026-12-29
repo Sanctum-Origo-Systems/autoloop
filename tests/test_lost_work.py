@@ -959,15 +959,12 @@ def test_gate_with_a_committed_change_from_file_to_folder(world, to_folder):
 
 
 def test_a_commit_that_the_open_eval_branch_does_not_have_is_kept(tmp_path, monkeypatch):
-    """`eval --publish --pr` checks out the PR's branch from origin over the local one."""
+    """`eval --publish --pr` adds to the PR's branch on origin, not to the local one."""
     import autoloop.eval as eval_report
     from tests import test_eval as t
 
     ctx = t._make_split_ctx(tmp_path)
     t._setup_publish_day(ctx, monkeypatch)
-    origin = tmp_path / "origin.git"
-    _git(tmp_path, "clone", "-q", "--bare", str(ctx.repo_dir), str(origin))
-    _git(ctx.repo_dir, "remote", "add", "origin", str(origin))
     branch = t._EVAL_BRANCH
     t._commit_on_branch(ctx, branch, "pushed.txt", "pushed\n")
     _git(ctx.repo_dir, "push", "-q", "origin", branch)
@@ -991,4 +988,5 @@ def test_a_commit_that_the_open_eval_branch_does_not_have_is_kept(tmp_path, monk
 
     assert "PR updated" in eval_report._publish_via_pr(ctx, snapshot, report, "2026-10-02")
 
-    assert _git(ctx.repo_dir, "rev-parse", f"{branch}-local-{mine[:7]}") == mine
+    assert _git(ctx.repo_dir, "rev-parse", branch) == mine
+    assert "mine.txt" not in _git(ctx.repo_dir, "ls-tree", "--name-only", f"origin/{branch}")
