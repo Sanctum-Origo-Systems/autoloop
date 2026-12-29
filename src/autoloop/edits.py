@@ -80,10 +80,9 @@ def _read(function, *args):
 def _changed_files(root: Path) -> set[str]:
     """Return the tracked files that differ from the last commit in more than what git writes."""
     changed = set(_names(root, "diff", "--name-only", "--no-renames", "-z", "HEAD"))
-    if not changed:
-        return changed
-    staged = _names(root, "diff", "--cached", "--name-only", "--no-renames", "-z")
-    return changed - _read(same_as_index, root, sorted(changed.difference(staged)))
+    # A file that was staged and then changed back is only in this list.
+    staged = set(_names(root, "diff", "--cached", "--name-only", "--no-renames", "-z"))
+    return staged | (changed - _read(same_as_index, root, sorted(changed - staged)))
 
 
 def _find_edits(work_dir: Path, earlier: Set[str] | None) -> tuple[bool, set[str]]:

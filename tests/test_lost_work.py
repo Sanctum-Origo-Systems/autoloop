@@ -84,6 +84,14 @@ def staged_then_deleted(world, folder, tracked):
     (folder / "staged.txt").unlink()
 
 
+def staged_then_undone(world, folder, tracked):
+    """The file is again as in the last commit, so `git diff HEAD` doesn't list it."""
+    before = (folder / tracked).read_bytes()
+    _write(folder / tracked)
+    _git(folder, "add", tracked)
+    (folder / tracked).write_bytes(before)
+
+
 def stash(world, folder, tracked):
     _write(folder / tracked)
     _git(folder, "stash", "push", "-q")
@@ -326,6 +334,7 @@ KINDS = [
     staged_file,
     staged_then_changed,
     staged_then_deleted,
+    staged_then_undone,
     stash,
     skip_worktree_edit,
     assume_unchanged_edit,
@@ -829,6 +838,20 @@ class TestWithoutIsolation:
         _git(off.repo, "stash", "pop", "--index")
         assert _git(off.repo, "status", "--porcelain") == before
         assert (off.repo / "c.txt").read_text() == "then changed\n"
+
+    @pytest.mark.parametrize("kind", [staged_then_undone, staged_then_deleted])
+    def test_edit_that_is_only_staged_is_in_the_stash(self, off, kind):
+        """Regression: the agent's first commit took it along, and the push made it public."""
+        kind(off, off.repo, "README.md")
+        staged = _git(off.repo, "diff", "--cached")
+
+        assert off.build() is True
+
+        assert BRANCH in off.remote_branches()
+        assert WORK.strip() not in _git(off.origin, "log", "--all", "-p")
+        assert _git(off.repo, "status", "--porcelain") == ""
+        _git(off.repo, "stash", "apply", "--index")
+        assert _git(off.repo, "diff", "--cached") == staged
 
     def test_nothing_is_stashed_without_edits(self, off, capsys):
         _write(off.repo / "notes.txt")

@@ -440,10 +440,10 @@ def has_staged_changes(repo_dir: Path) -> bool:
 
 def _edited_tracked_files(repo_dir: Path) -> list[str]:
     """Return the tracked files with uncommitted edits, staged or not."""
-    output = git_checked(
-        repo_dir, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=dirty", "HEAD"
-    )
-    return [name for name in output.split("\0") if name]
+    diff = ("diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=dirty")
+    # A file that was staged and then changed back is only in the second list.
+    output = git_checked(repo_dir, *diff, "HEAD") + git_checked(repo_dir, *diff, "--cached")
+    return sorted({name for name in output.split("\0") if name})
 
 
 def _operation_in_progress(repo_dir: Path) -> str:

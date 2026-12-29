@@ -210,6 +210,27 @@ def test_uncommitted_edit_from_before_stops_the_run(world, capsys, staged):
     assert world.pushed("rev-parse", "pr") == world.pushed_before
 
 
+@pytest.mark.parametrize("name", ["fox.txt", "new.txt"])
+def test_edit_that_is_only_staged_stops_the_run(world, monkeypatch, capsys, name):
+    """Regression: Claude's commit took along a file that was changed back or deleted later."""
+    monkeypatch.setattr("autoloop.fix_pr.is_behind_main", lambda *args: False)
+    world.commits, world.stage = True, ["fixed.txt"]
+    path = world.folder / name
+    old = path.read_text() if path.exists() else None
+    path.write_text("half done\n")
+    _git(world.folder, "add", name)
+    path.unlink() if old is None else path.write_text(old)
+    before = [_git(world.folder, *a.split()) for a in ("status", "diff --cached", "stash list")]
+
+    outcome = world.fix("The cat could be better.")
+
+    assert world.pushed("rev-parse", "pr") == world.pushed_before
+    assert _is_stop(world, outcome)
+    assert name in capsys.readouterr().out
+    after = [_git(world.folder, *a.split()) for a in ("status", "diff --cached", "stash list")]
+    assert after == before
+
+
 def test_nothing_starts_if_git_cannot_say_what_is_uncommitted(world, capsys):
     index = _git(world.folder, "rev-parse", "--path-format=absolute", "--git-path", "index")
     with open(index, "wb") as file:
