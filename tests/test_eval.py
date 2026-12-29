@@ -13,15 +13,11 @@ from autoloop.eval import (
     INVALID_RATE,
     METRIC_DEFINITIONS,
     PENDING_DEFINITION,
-    _choose_eval_branch,
     _compute_period_stats,
     _detect_module_prefixes,
     _detect_post_merge_fixups,
-    _eval_branch_action,
     _extract_issue_from_branch,
     _md_label,
-    _publish_via_pr,
-    _restore_to_head,
     _sample_for_chart,
     _stored_period_stats,
     bounded_rate,
@@ -2141,227 +2137,7 @@ def test_cli_eval_no_pr_default():
     assert args.pr is False
 
 
-# --- _publish_via_pr ---
-
-
-def _fake_subprocess_all_ok(calls=None):
-    """Return a fake subprocess.run where all commands succeed."""
-    if calls is None:
-        calls = []
-
-    def _fake(cmd, **kw):
-        calls.append(cmd)
-        stdout = ""
-        if cmd[:3] == ["gh", "pr", "list"]:
-            stdout = "[]"
-        elif cmd[:2] == ["gh", "pr"]:
-            stdout = "https://github.com/owner/repo/pull/99\n"
-        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-
-    return _fake
-
-
-def test_publish_via_pr_creates_branch_and_pr(tmp_path, monkeypatch):
-    snap_path = tmp_path / "autoloop" / "eval_snapshots" / "2026-09-19.json"
-    snap_path.parent.mkdir(parents=True)
-    snap_path.write_text("{}")
-    eval_path = tmp_path / "EVAL.md"
-    eval_path.write_text("# EVAL")
-
-    calls = []
-    monkeypatch.setattr("autoloop.eval.subprocess.run", _fake_subprocess_all_ok(calls))
-
-    result = _publish_via_pr(_make_ctx(tmp_path), snap_path, eval_path, "2026-09-19")
-
-    assert "PR created:" in result
-    assert "https://github.com/owner/repo/pull/99" in result
-
-    checkouts = [c for c in calls if c[:3] == ["git", "checkout", "-b"]]
-    assert len(checkouts) == 1
-    assert checkouts[0][3] == "chore/eval-2026-09-19"
-
-    git_adds = [c for c in calls if c[:2] == ["git", "add"]]
-    assert len(git_adds) == 1
-    assert str(snap_path) in git_adds[0]
-    assert str(eval_path) in git_adds[0]
-
-    commits = [c for c in calls if c[:2] == ["git", "commit"]]
-    assert len(commits) == 1
-    assert "chore: update eval report (2026-09-19)" in commits[0][3]
-
-    pushes = [c for c in calls if c[:2] == ["git", "push"]]
-    assert len(pushes) == 1
-    assert "chore/eval-2026-09-19" in pushes[0]
-
-    pr_creates = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
-    assert len(pr_creates) == 1
-    assert "chore: update eval report (2026-09-19)" in pr_creates[0]
-
-    main_checkouts = [c for c in calls if c == ["git", "checkout", "main"]]
-    assert len(main_checkouts) == 1
-
-
-def test_publish_via_pr_handles_branch_creation_failure(tmp_path, monkeypatch):
-    snap_path = tmp_path / "snap.json"
-    snap_path.write_text("{}")
-    eval_path = tmp_path / "EVAL.md"
-    eval_path.write_text("")
-
-    def fake_run(cmd, **kw):
-        if cmd[:3] == ["git", "checkout", "-b"]:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="branch exists")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
-    result = _publish_via_pr(_make_ctx(tmp_path), snap_path, eval_path, "2026-09-19")
-
-    assert "could not create branch" in result
-
-
-def test_publish_via_pr_handles_push_failure(tmp_path, monkeypatch):
-    snap_path = tmp_path / "snap.json"
-    snap_path.write_text("{}")
-    eval_path = tmp_path / "EVAL.md"
-    eval_path.write_text("")
-
-    calls = []
-
-    def fake_run(cmd, **kw):
-        calls.append(cmd)
-        if cmd[:2] == ["git", "push"]:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="push error")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
-    result = _publish_via_pr(_make_ctx(tmp_path), snap_path, eval_path, "2026-09-19")
-
-    assert "git push failed" in result
-    main_checkouts = [c for c in calls if c == ["git", "checkout", "main"]]
-    assert len(main_checkouts) == 1
-
-
-def test_publish_via_pr_handles_pr_creation_failure(tmp_path, monkeypatch):
-    snap_path = tmp_path / "snap.json"
-    snap_path.write_text("{}")
-    eval_path = tmp_path / "EVAL.md"
-    eval_path.write_text("")
-
-    calls = []
-
-    def fake_run(cmd, **kw):
-        calls.append(cmd)
-        if cmd[:3] == ["gh", "pr", "create"]:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="pr error")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
-    result = _publish_via_pr(_make_ctx(tmp_path), snap_path, eval_path, "2026-09-19")
-
-    assert "PR creation failed" in result
-    main_checkouts = [c for c in calls if c == ["git", "checkout", "main"]]
-    assert len(main_checkouts) == 1
-
-
-def test_publish_via_pr_handles_git_not_found(tmp_path, monkeypatch):
-    snap_path = tmp_path / "snap.json"
-    snap_path.write_text("{}")
-    eval_path = tmp_path / "EVAL.md"
-    eval_path.write_text("")
-
-    def fake_run(cmd, **kw):
-        raise FileNotFoundError("git not found")
-
-    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
-    result = _publish_via_pr(_make_ctx(tmp_path), snap_path, eval_path, "2026-09-19")
-
-    assert "git not found" in result
-
-
-def test_publish_via_pr_checkouts_main_on_add_failure(tmp_path, monkeypatch):
-    snap_path = tmp_path / "snap.json"
-    snap_path.write_text("{}")
-    eval_path = tmp_path / "EVAL.md"
-    eval_path.write_text("")
-
-    calls = []
-
-    def fake_run(cmd, **kw):
-        calls.append(cmd)
-        if cmd[:2] == ["git", "add"]:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
-    result = _publish_via_pr(_make_ctx(tmp_path), snap_path, eval_path, "2026-09-19")
-
-    assert "git add failed" in result
-    main_checkouts = [c for c in calls if c == ["git", "checkout", "main"]]
-    assert len(main_checkouts) == 1
-
-
-def test_publish_via_pr_checkouts_main_on_commit_failure(tmp_path, monkeypatch):
-    snap_path = tmp_path / "snap.json"
-    snap_path.write_text("{}")
-    eval_path = tmp_path / "EVAL.md"
-    eval_path.write_text("")
-
-    calls = []
-
-    def fake_run(cmd, **kw):
-        calls.append(cmd)
-        if cmd[:2] == ["git", "commit"]:
-            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
-    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
-    result = _publish_via_pr(_make_ctx(tmp_path), snap_path, eval_path, "2026-09-19")
-
-    assert "git commit failed" in result
-    main_checkouts = [c for c in calls if c == ["git", "checkout", "main"]]
-    assert len(main_checkouts) == 1
-
-
 # --- main with --publish --pr ---
-
-
-def test_main_publish_pr(tmp_path, monkeypatch, capsys):
-    log_dir = tmp_path / "autoloop"
-    log_dir.mkdir()
-    log_file = log_dir / "run_history.jsonl"
-    log_file.write_text(
-        json.dumps(
-            {
-                "type": "implement",
-                "issue": 1,
-                "success": True,
-                "attempts": 1,
-                "cost_usd": 1.0,
-                "duration_seconds": 120,
-            }
-        )
-        + "\n"
-    )
-
-    calls = []
-
-    def fake_run(cmd, **kw):
-        calls.append(cmd)
-        stdout = ""
-        if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
-            stdout = "main\n"
-        elif cmd[:3] == ["gh", "pr", "create"]:
-            stdout = "https://github.com/owner/repo/pull/42\n"
-        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-
-    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
-
-    main(publish=True, pr=True, ctx=_make_ctx(tmp_path))
-
-    out = capsys.readouterr().out
-    assert "PR created:" in out
-
-    checkouts = [c for c in calls if c[:3] == ["git", "checkout", "-b"]]
-    assert len(checkouts) == 1
 
 
 def test_main_publish_pr_rejects_non_main(tmp_path, monkeypatch, capsys):
@@ -4052,6 +3828,10 @@ def _init_repo(ctx, monkeypatch):
     (ctx.repo_dir / "EVAL.md").write_text("# Eval\n")
     _git(ctx, "add", "README.md", "EVAL.md")
     _git(ctx, "commit", "-q", "-m", "init")
+    origin = ctx.repo_dir.parent / "origin.git"
+    _REAL_RUN(["git", "clone", "-q", "--bare", str(ctx.repo_dir), str(origin)], check=True)
+    _git(ctx, "remote", "add", "origin", str(origin))
+    _git(ctx, "push", "-q", "-u", "origin", "main")
 
 
 def _runs(total, retried):
@@ -4077,24 +3857,24 @@ def _commit_published(ctx, snapshot):
     path = save_snapshot(snapshot, ctx, published=True)
     _git(ctx, "add", str(path))
     _git(ctx, "commit", "-q", "-m", f"chore: update eval report ({snapshot['date']})")
+    _git(ctx, "push", "-q", "origin", "main")
 
 
-def _patch_eval_env(monkeypatch, calls, date_holder, *, prs=None, fail=None, real_push=False):
-    """Run real git, fake `git push` / `gh`, and pin the snapshot date.
+def _patch_eval_env(monkeypatch, calls, date_holder, *, prs=None, fail=None):
+    """Run real git, fake `gh`, and pin the snapshot date.
 
-    `prs` maps a branch to the JSON that `gh pr list --head <branch>` returns. Commands
-    starting with `fail` exit 1. `real_push` pushes to the test repo's real origin.
+    `prs` maps a branch to the pull requests that GitHub has for it. Commands starting with
+    `fail` exit 1.
     """
 
     def fake_run(cmd, **kw):
         calls.append(cmd)
         if fail and cmd[: len(fail)] == fail:
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated failure")
-        if cmd[:2] == ["git", "push"] and not real_push:
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         if cmd[:3] == ["gh", "pr", "list"]:
             branch = cmd[cmd.index("--head") + 1]
-            stdout = json.dumps((prs or {}).get(branch, []))
+            assert cmd[cmd.index("--state") + 1] == "open"
+            stdout = json.dumps([p for p in (prs or {}).get(branch, []) if p["state"] == "OPEN"])
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
         if cmd[:1] == ["gh"]:
             stdout = "https://github.com/acme-corp/widget/pull/7\n"
@@ -4241,7 +4021,7 @@ def test_publish_pr_publish_day_commits_snapshot_and_leaves_tree_clean(
     assert "PR created:" in out
     assert _git(ctx, "status", "--porcelain") == ""
 
-    branch = "chore/eval-2026-10-02"
+    branch = "origin/chore/eval-2026-10-02"
     committed = _git(ctx, "show", "--name-only", "--format=", branch).split()
     assert sorted(committed) == ["EVAL.md", "autoloop/eval_snapshots/2026-10-02.json"]
 
@@ -4279,7 +4059,9 @@ def test_publish_pr_gradual_drift_eventually_publishes(tmp_path, monkeypatch, ca
     assert "Material change detected, publishing EVAL.md" in out
     assert "PR created:" in out
     assert _git(ctx, "status", "--porcelain") == ""
-    committed = _git(ctx, "show", "--name-only", "--format=", "chore/eval-2026-10-04").split()
+    committed = _git(
+        ctx, "show", "--name-only", "--format=", "origin/chore/eval-2026-10-04"
+    ).split()
     assert "autoloop/eval_snapshots/2026-10-04.json" in committed
 
 
@@ -5054,67 +4836,62 @@ def _assert_main_clean(ctx):
     assert (ctx.data_dir / "eval_snapshots" / "2026-10-02.json").exists()
 
 
-def test_publish_pr_replaces_stale_merged_local_branch(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("prs", [[], [{"state": "CLOSED", "url": _PR_URL}]])
+def test_publish_pr_uses_suffix_when_a_local_branch_has_the_name(
+    tmp_path, monkeypatch, capsys, prs
+):
     ctx = _make_split_ctx(tmp_path)
     _setup_publish_day(ctx, monkeypatch)
-    _commit_on_branch(ctx, _EVAL_BRANCH, "old.txt", "earlier publish\n")
-    _git(ctx, "merge", "-q", "--ff-only", _EVAL_BRANCH)
-    _git(ctx, "update-ref", "refs/remotes/origin/main", "main")
+    _commit_on_branch(ctx, _EVAL_BRANCH, "old.txt", "unmerged\n")
+    old_tip = _git(ctx, "rev-parse", _EVAL_BRANCH)
 
-    calls = []
-    _patch_eval_env(monkeypatch, calls, ["2026-10-02"])
+    _patch_eval_env(monkeypatch, [], ["2026-10-02"], prs={_EVAL_BRANCH: prs})
     main(publish=True, pr=True, ctx=ctx)
 
-    out = capsys.readouterr().out
-    assert "PR created:" in out
-    assert ["git", "branch", "-D", _EVAL_BRANCH] in calls
+    assert "PR created:" in capsys.readouterr().out
     assert _branches(ctx) == [_EVAL_BRANCH, "main"]
-    assert _committed_files(ctx, _EVAL_BRANCH) == [
+    assert _git(ctx, "rev-parse", _EVAL_BRANCH) == old_tip
+    assert _committed_files(ctx, f"origin/{_EVAL_BRANCH}-2") == [
         "EVAL.md",
         "autoloop/eval_snapshots/2026-10-02.json",
     ]
     assert _git(ctx, "status", "--porcelain") == ""
 
 
-def test_publish_pr_replaces_local_branch_whose_pr_is_closed(tmp_path, monkeypatch, capsys):
+def test_publish_pr_skips_branches_on_origin_without_an_open_pr(tmp_path, monkeypatch, capsys):
     ctx = _make_split_ctx(tmp_path)
     _setup_publish_day(ctx, monkeypatch)
-    _commit_on_branch(ctx, _EVAL_BRANCH, "old.txt", "unmerged\n")
-    old_tip = _git(ctx, "rev-parse", _EVAL_BRANCH).strip()
+    for branch in (_EVAL_BRANCH, f"{_EVAL_BRANCH}-2"):
+        _git(ctx, "push", "-q", "origin", f"main:refs/heads/{branch}")
 
     prs = {_EVAL_BRANCH: [{"state": "CLOSED", "url": _PR_URL}]}
-    _patch_eval_env(monkeypatch, [], ["2026-10-02"], prs=prs)
+    calls = []
+    _patch_eval_env(monkeypatch, calls, ["2026-10-02"], prs=prs)
     main(publish=True, pr=True, ctx=ctx)
 
     assert "PR created:" in capsys.readouterr().out
-    kept = f"{_EVAL_BRANCH}-local-{old_tip[:7]}"
-    assert _branches(ctx) == [_EVAL_BRANCH, kept, "main"]
-    assert _git(ctx, "rev-parse", kept).strip() == old_tip
-    assert "old.txt" not in _git(ctx, "ls-tree", "-r", "--name-only", _EVAL_BRANCH)
+    (create,) = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+    assert create[create.index("--head") + 1] == f"{_EVAL_BRANCH}-3"
+    assert _git(ctx, "rev-parse", f"origin/{_EVAL_BRANCH}") == _git(ctx, "rev-parse", "main")
 
 
-def test_publish_pr_uses_suffix_when_local_branch_is_unmerged(tmp_path, monkeypatch, capsys):
+def test_publish_pr_gives_up_when_all_names_are_taken(tmp_path, monkeypatch, capsys):
     ctx = _make_split_ctx(tmp_path)
     _setup_publish_day(ctx, monkeypatch)
-    _commit_on_branch(ctx, _EVAL_BRANCH, "old.txt", "unmerged\n")
-    old_tip = _git(ctx, "rev-parse", _EVAL_BRANCH)
+    monkeypatch.setattr("autoloop.repo_pr.MAX_REPORT_BRANCHES", 2)
+    for branch in (_EVAL_BRANCH, f"{_EVAL_BRANCH}-2"):
+        _git(ctx, "branch", branch)
 
     _patch_eval_env(monkeypatch, [], ["2026-10-02"])
     main(publish=True, pr=True, ctx=ctx)
 
-    assert "PR created:" in capsys.readouterr().out
-    assert _git(ctx, "rev-parse", _EVAL_BRANCH) == old_tip
-    assert "autoloop/eval_snapshots/2026-10-02.json" in _committed_files(ctx, f"{_EVAL_BRANCH}-2")
-    assert _git(ctx, "status", "--porcelain") == ""
+    assert f"Error: no free branch name for {_EVAL_BRANCH}" in capsys.readouterr().out
+    _assert_main_clean(ctx)
 
 
 def test_publish_pr_commits_to_branch_with_open_pr(tmp_path, monkeypatch, capsys):
     ctx = _make_split_ctx(tmp_path)
     _setup_publish_day(ctx, monkeypatch)
-    origin = tmp_path / "origin.git"
-    _REAL_RUN(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
-    _git(ctx, "remote", "add", "origin", str(origin))
-    _git(ctx, "push", "-q", "origin", "main")
     # An earlier publish today: its PR is still open and touches the same files.
     _git(ctx, "checkout", "-q", "-b", _EVAL_BRANCH)
     (ctx.repo_dir / "EVAL.md").write_text("# Eval (earlier today)\n")
@@ -5128,7 +4905,7 @@ def test_publish_pr_commits_to_branch_with_open_pr(tmp_path, monkeypatch, capsys
 
     calls = []
     prs = {_EVAL_BRANCH: [{"state": "OPEN", "url": _PR_URL}]}
-    _patch_eval_env(monkeypatch, calls, ["2026-10-02"], prs=prs, real_push=True)
+    _patch_eval_env(monkeypatch, calls, ["2026-10-02"], prs=prs)
     main(publish=True, pr=True, ctx=ctx)
 
     out = capsys.readouterr().out
@@ -5145,26 +4922,26 @@ def test_publish_pr_commits_to_branch_with_open_pr(tmp_path, monkeypatch, capsys
     _assert_main_clean(ctx)
 
 
-def test_publish_pr_branch_creation_failure_leaves_main_clean(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize(
+    ("fail", "message"),
+    [
+        ("git branch", f"Error: could not create branch {_EVAL_BRANCH}"),
+        ("git add", "Error: git add failed"),
+        ("git commit", "Error: git commit failed"),
+        ("git push", "Error: git push failed"),
+        ("gh pr create", "Error: PR creation failed"),
+    ],
+)
+def test_publish_pr_failure_leaves_main_clean(tmp_path, monkeypatch, capsys, fail, message):
     ctx = _make_split_ctx(tmp_path)
     _setup_publish_day(ctx, monkeypatch)
 
-    _patch_eval_env(monkeypatch, [], ["2026-10-02"], fail=["git", "checkout", "-b"])
+    _patch_eval_env(monkeypatch, [], ["2026-10-02"], fail=fail.split())
     main(publish=True, pr=True, ctx=ctx)
 
-    assert f"Error: could not create branch {_EVAL_BRANCH}" in capsys.readouterr().out
-    _assert_main_clean(ctx)
-    assert _branches(ctx) == ["main"]
-
-
-def test_publish_pr_push_failure_leaves_main_clean(tmp_path, monkeypatch, capsys):
-    ctx = _make_split_ctx(tmp_path)
-    _setup_publish_day(ctx, monkeypatch)
-
-    _patch_eval_env(monkeypatch, [], ["2026-10-02"], fail=["git", "push"])
-    main(publish=True, pr=True, ctx=ctx)
-
-    assert "Error: git push failed" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert message in out
+    assert "simulated failure" in out
     _assert_main_clean(ctx)
     assert _branches(ctx) == ["main"]
 
@@ -5197,96 +4974,29 @@ def test_publish_pr_gh_list_failure_leaves_main_clean(tmp_path, monkeypatch, cap
 
     assert f"Error: could not list PRs for {_EVAL_BRANCH}" in capsys.readouterr().out
     _assert_main_clean(ctx)
-    assert not [c for c in calls if c[:3] == ["git", "checkout", "-b"]]
-
-
-def test_eval_branch_action_free_branch_is_created(tmp_path, monkeypatch):
-    ctx = _make_split_ctx(tmp_path)
-    _init_repo(ctx, monkeypatch)
-    _patch_eval_env(monkeypatch, [], ["2026-10-02"])
-    assert _eval_branch_action(ctx, _EVAL_BRANCH) == ("create", "")
-
-
-def test_eval_branch_action_open_pr_is_reused(tmp_path, monkeypatch):
-    ctx = _make_split_ctx(tmp_path)
-    _init_repo(ctx, monkeypatch)
-    prs = {_EVAL_BRANCH: [{"state": "MERGED", "url": "x"}, {"state": "OPEN", "url": _PR_URL}]}
-    _patch_eval_env(monkeypatch, [], ["2026-10-02"], prs=prs)
-    assert _eval_branch_action(ctx, _EVAL_BRANCH) == ("reuse", _PR_URL)
-
-
-def test_eval_branch_action_remote_branch_without_open_pr_is_taken(tmp_path, monkeypatch):
-    ctx = _make_split_ctx(tmp_path)
-    _init_repo(ctx, monkeypatch)
-    origin = tmp_path / "origin.git"
-    _REAL_RUN(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
-    _git(ctx, "remote", "add", "origin", str(origin))
-    _git(ctx, "push", "-q", "origin", f"main:refs/heads/{_EVAL_BRANCH}")
-    prs = {_EVAL_BRANCH: [{"state": "CLOSED", "url": _PR_URL}]}
-    _patch_eval_env(monkeypatch, [], ["2026-10-02"], prs=prs)
-    assert _eval_branch_action(ctx, _EVAL_BRANCH) == ("taken", "")
-
-
-def test_eval_branch_action_unparseable_gh_output_is_error(tmp_path, monkeypatch):
-    ctx = _make_split_ctx(tmp_path)
-
-    def fake_run(cmd, **kw):
-        stdout = "not json" if cmd[:1] == ["gh"] else ""
-        return subprocess.CompletedProcess(cmd, 1 if cmd[:1] == ["git"] else 0, stdout=stdout)
-
-    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
-    action, detail = _eval_branch_action(ctx, _EVAL_BRANCH)
-    assert action == "error"
-    assert "could not parse PRs" in detail
-
-
-def test_choose_eval_branch_skips_taken_names(tmp_path, monkeypatch):
-    ctx = _make_split_ctx(tmp_path)
-    _init_repo(ctx, monkeypatch)
-    _commit_on_branch(ctx, _EVAL_BRANCH, "a.txt", "a\n")
-    _commit_on_branch(ctx, f"{_EVAL_BRANCH}-2", "b.txt", "b\n")
-    _patch_eval_env(monkeypatch, [], ["2026-10-02"])
-    assert _choose_eval_branch(ctx, "2026-10-02") == (f"{_EVAL_BRANCH}-3", "create", "")
-
-
-def test_choose_eval_branch_errors_when_all_names_taken(tmp_path, monkeypatch):
-    ctx = _make_split_ctx(tmp_path)
-    monkeypatch.setattr("autoloop.eval._eval_branch_action", lambda ctx, branch, cfg: ("taken", ""))
-    branch, action, detail = _choose_eval_branch(ctx, "2026-10-02")
-    assert action == "error"
-    assert "no free branch name" in detail
+    assert not [c for c in calls if c[:2] == ["git", "worktree"]]
 
 
 # --- default branch resolution ---
 
 
 def _publish_with_branch(tmp_path, monkeypatch, head: str, cfg: AutoLoopConfig | None):
-    """Run main --publish --pr on `head`; a stale local eval branch forces the merge-base check."""
+    """Run main --publish --pr on `head`, in a repo that has main and trunk. Returns the calls."""
+    ctx = _make_split_ctx(tmp_path)
+    _setup_publish_day(ctx, monkeypatch)
+    _git(ctx, "push", "-q", "origin", "main:trunk")
+    _git(ctx, "checkout", "-q", "-B", head)
     calls = []
-
-    def fake_run(cmd, **kw):
-        calls.append(cmd)
-        stdout = ""
-        if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
-            stdout = f"{head}\n"
-        elif cmd[:3] == ["gh", "pr", "list"]:
-            stdout = "[]"
-        elif cmd[:3] == ["gh", "pr", "create"]:
-            stdout = "https://github.com/owner/repo/pull/42\n"
-        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-
-    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
-    main(publish=True, pr=True, force=True, ctx=_make_ctx(tmp_path), cfg=cfg)
+    _patch_eval_env(monkeypatch, calls, ["2026-10-02"])
+    main(publish=True, pr=True, ctx=ctx, cfg=cfg)
     return calls
 
 
-def _assert_uses_branch(calls, branch: str, other: str) -> None:
-    merge_base = [c for c in calls if c[:2] == ["git", "merge-base"]]
-    assert merge_base and all(c[-1] == f"origin/{branch}" for c in merge_base)
-    assert ["git", "checkout", branch] in calls
-    for cmd in calls:
-        assert other not in cmd
-        assert not any(f"origin/{other}" in arg for arg in cmd)
+def _assert_uses_branch(calls, branch: str) -> None:
+    (create,) = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+    assert create[create.index("--base") + 1] == branch
+    fetches = [c[-1] for c in calls if c[:2] == ["git", "fetch"]]
+    assert fetches == [f"+refs/heads/{branch}:refs/remotes/origin/{branch}"]
 
 
 def test_main_publish_uses_configured_default_branch(tmp_path, monkeypatch, capsys):
@@ -5294,13 +5004,13 @@ def test_main_publish_uses_configured_default_branch(tmp_path, monkeypatch, caps
         tmp_path, monkeypatch, "trunk", AutoLoopConfig(default_branch="trunk")
     )
     assert "PR created:" in capsys.readouterr().out
-    _assert_uses_branch(calls, "trunk", "main")
+    _assert_uses_branch(calls, "trunk")
 
 
 def test_main_publish_without_default_branch_uses_main(tmp_path, monkeypatch, capsys):
     calls = _publish_with_branch(tmp_path, monkeypatch, "main", None)
     assert "PR created:" in capsys.readouterr().out
-    _assert_uses_branch(calls, "main", "trunk")
+    _assert_uses_branch(calls, "main")
 
 
 def test_main_publish_rejects_main_when_default_branch_is_trunk(tmp_path, monkeypatch, capsys):
@@ -5308,44 +5018,7 @@ def test_main_publish_rejects_main_when_default_branch_is_trunk(tmp_path, monkey
         tmp_path, monkeypatch, "main", AutoLoopConfig(default_branch="trunk")
     )
     assert "must be run from the trunk branch" in capsys.readouterr().out
-    assert not [c for c in calls if c[:2] == ["git", "checkout"]]
-
-
-def test_eval_branch_action_merge_base_uses_detected_default_branch(tmp_path, monkeypatch):
-    monkeypatch.setattr("autoloop.config._detect_default_branch", lambda repo_dir: "trunk")
-    calls = []
-
-    def fake_run(cmd, **kw):
-        calls.append(cmd)
-        stdout = "[]" if cmd[:3] == ["gh", "pr", "list"] else ""
-        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
-
-    monkeypatch.setattr("autoloop.eval.subprocess.run", fake_run)
-    assert _eval_branch_action(_make_ctx(tmp_path), _EVAL_BRANCH) == ("recreate", "")
-    assert calls[-1] == [
-        "git",
-        "merge-base",
-        "--is-ancestor",
-        f"refs/heads/{_EVAL_BRANCH}",
-        "origin/trunk",
-    ]
-
-
-def test_restore_to_head_resets_tracked_and_removes_untracked(tmp_path, monkeypatch):
-    ctx = _make_split_ctx(tmp_path)
-    _init_repo(ctx, monkeypatch)
-    eval_path = ctx.repo_dir / "EVAL.md"
-    eval_path.write_text("# Changed\n")
-    untracked = save_snapshot({"date": "2026-10-02"}, ctx, published=True)
-    staged = save_snapshot({"date": "2026-10-03"}, ctx, published=True)
-    _git(ctx, "add", str(eval_path), str(staged))
-
-    _restore_to_head(ctx, [eval_path, untracked, staged])
-
-    assert eval_path.read_text() == "# Eval\n"
-    assert not untracked.exists()
-    assert not staged.exists()
-    assert _git(ctx, "status", "--porcelain") == ""
+    assert not [c for c in calls if c[:2] == ["git", "worktree"]]
 
 
 # --- fixup window, ignored files and excluded PRs (#455) ---
