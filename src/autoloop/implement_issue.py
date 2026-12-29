@@ -81,6 +81,7 @@ from autoloop.private_files import (
 from autoloop.prune import (
     delete_branch,
     format_report,
+    list_worktrees,
     prune,
     remove_worktree,
     set_aside_build,
@@ -984,6 +985,13 @@ def create_worktree_branch(issue: dict, ctx: RepoContext) -> tuple[str, Path]:
     """
     branch = build_branch_name(issue)
     make_room_for_build(ctx.worktree_dir / branch, branch, issue["number"], ctx.repo_dir)
+    if not (ctx.worktree_dir / branch).exists():
+        for folder, checked_out in list_worktrees(ctx):
+            if checked_out == branch:  # git allows that in one folder only
+                raise BlockedWorktreeError(
+                    f"{branch} is checked out in {folder}. Run `git switch "
+                    f"{default_branch_name(cfg)}` there"
+                )
     subprocess.run(
         ["git", "push", "origin", "--delete", branch],
         cwd=ctx.repo_dir,
@@ -2302,13 +2310,14 @@ def _unpushed_commits(folder: Path) -> list[str]:
     return git_checked(folder, "rev-list", f"{default_branch_ref(cfg)}..refs/heads/{base}").split()
 
 
-def find_own_work(branch: str, repo_dir: Path | None, own_work: OwnWork | None) -> list[str]:
+def find_own_work(branch: str, work_dir: Path | None, own_work: OwnWork | None) -> list[str]:
     """Return what a push of *branch* would publish of a person's own work.
 
     *own_work* is None with worktree isolation. The person's files aren't there, but the branches
-    are shared, so the agent can merge their commits, also those they made during the build.
+    are shared, so the agent can merge their commits, also those they made during the build. Only
+    *work_dir* has the right branches: it can belong to another clone, which shares worktree_dir.
     """
-    folder = repo_dir or Path.cwd()
+    folder = work_dir or Path.cwd()
     return (own_work or OwnWork(folder, set(), _unpushed_commits(folder))).find_in(branch)
 
 
@@ -2498,8 +2507,8 @@ def report_blocked_worktree(number: int, wt_path: Path, reason: Exception) -> No
             "unlock it with `git worktree unlock` or remove it with `git worktree remove`, and take"
         )
     else:
-        print(f"  #{number} can't be built: its old branch can't be renamed. {reason}")
-        what, folder, advice = "branch", "", "rename or delete the branch, and take"
+        print(f"  #{number} can't be built: its old branch is in the way. {reason}")
+        what, folder, advice = "branch", "", "free, rename or delete the branch, and take"
     subprocess.run(
         ["gh", "issue", "edit", str(number), "--repo", cfg.repo]
         + ["--remove-label", "in-progress", "--add-label", "ready", "--add-label", "needs-human"],
@@ -3218,7 +3227,7 @@ def implement_single_issue(
                 break
 
             # Before the output of the tests or a review can say in public what is in the files.
-            if leaked := find_own_work(branch, repo_dir, own_work):
+            if leaked := find_own_work(branch, work_dir, own_work):
                 break
 
             valid, errors = verify_implementation(
@@ -3280,7 +3289,7 @@ def implement_single_issue(
             break
 
         if success:  # right before the push
-            leaked = find_own_work(branch, repo_dir, own_work)
+            leaked = find_own_work(branch, work_dir, own_work)
             success = not leaked
 
         elapsed = time.time() - start_time

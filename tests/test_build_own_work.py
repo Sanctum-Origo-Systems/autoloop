@@ -10,7 +10,7 @@ import subprocess
 import pytest
 
 from autoloop import implement_issue
-from autoloop.config import load_config
+from autoloop.config import RepoContext, load_config
 from autoloop.init import render_toml
 from autoloop.private_files import PrivateFilesError
 from tests.test_failed_builds import BRANCH, ISSUE, _git
@@ -232,6 +232,40 @@ def test_git_that_fails_pushes_nothing(off, monkeypatch, words):
     assert off.remote_branches() == "main"
 
 
+@pytest.mark.parametrize("is_approved", [True, False], ids=["leftover branch", "failed build"])
+@pytest.mark.parametrize("add", ["add -A", "add -f .env notes.txt", "add -N notes.txt"])
+def test_file_that_was_only_staged_stays_in_the_folder(off, add, is_approved):
+    """Regression: it went to a local branch that prune deletes, and was gone from the folder."""
+    off.approved = is_approved
+    inner = off.repo / "inner"
+    inner.mkdir()
+    _git(inner, "init", "-q")
+    off.commit(inner, "a.txt")
+    _agent(
+        off,
+        lambda folder: _write(folder, {"README.md": "an edit\n", "more.txt": "more\n"}),
+        *("add feature.txt", "commit -m feature", add),
+    )
+
+    assert off.build() is is_approved
+
+    for name, text in PRIVATE.items():
+        assert (off.repo / name).read_text(encoding="utf-8") == text
+    assert (inner / "a.txt").exists()
+    assert _git(off.repo, "branch", "--show-current") == "main"
+    assert _git(off.repo, "diff", "--cached", "--name-only") == ""
+    kept = {name: _git(off.repo, "ls-tree", "-r", "--name-only", name) for name in off.branches()}
+    assert any("more.txt" in files for files in kept.values()), "the agent's own files are kept"
+    for files in kept.values():
+        assert not {"notes.txt", ".env", "inner"} & set(files.splitlines())
+
+
+def test_nothing_but_a_staged_private_file_is_no_leftover(off):
+    _agent(off, "add feature.txt drafts/neu*", "commit -m feature", "add notes.txt")
+    assert off.build() is True
+    assert list(off.branches()) == [BRANCH]
+
+
 # --- 3. "off", and unpushed commits on the default branch ---
 
 
@@ -313,6 +347,42 @@ def test_commit_that_the_person_makes_during_the_build(isolated, capsys):
         "merge main",
     )
     _assert_build_is_stopped(isolated, capsys, "private-1.txt")
+
+
+@pytest.mark.parametrize("step", [None, "merge main"])
+def test_second_clone_uses_the_folder_of_the_first(isolated, capsys, tmp_path, step):
+    """Regression: git didn't know the branch in the second clone, after the agent had run."""
+    assert isolated.build() is True
+    isolated.commit(isolated.repo, "private-1.txt")
+    first, second = isolated.repo, tmp_path / "second"
+    _git(tmp_path, "clone", "-q", str(isolated.origin), str(second))
+    isolated.commit(second, "private-2.txt")
+    isolated.ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=second)
+    isolated.repo = second
+    _agent(isolated, "add feature.txt", "commit -m again", *([step] if step else []))
+    if step:  # it is the first clone's branch that the agent merges
+        assert isolated.build() is False
+        assert "private-1.txt" in capsys.readouterr().out
+    else:
+        assert isolated.build() is True
+    assert "private" not in _pushed(isolated).lower()
+    assert (first / "private-1.txt").exists() and (second / "private-2.txt").exists()
+
+
+def test_branch_of_a_killed_build_is_still_checked_out(isolated, capsys):
+    """Regression: a build of an older version left it, and the whole run stopped."""
+    _git(isolated.repo, "checkout", "-q", "-b", BRANCH)
+    assert isolated.build() is False
+    assert isolated.builds == 0
+    out = capsys.readouterr().out
+    assert f"{BRANCH} is checked out in {isolated.repo}. Run `git switch main` there" in out
+    assert any("Run `git switch main` there" in call[-1] for call in isolated.gh_calls)
+    [edit] = [c for c in isolated.gh_calls if "needs-human" in c]
+    assert edit[edit.index("--remove-label") + 1] == "in-progress"
+    assert _git(isolated.repo, "branch", "--show-current") == BRANCH
+
+    _git(isolated.repo, "switch", "-q", "main")
+    assert isolated.build() is True
 
 
 def _behind(world):

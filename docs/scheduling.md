@@ -6,6 +6,8 @@ Before you start, run `autoloop setup` and `autoloop doctor` in the repo on that
 
 ## With systemd timers (Linux VPS)
 
+A build doesn't update your checkout, and autoloop reads `autoloop.toml` from there. So let each job run `git pull --ff-only` first, as below. If the pull fails, the job stops, and `systemctl --user status` shows why.
+
 Create a service and timer for both triage and implement. Adjust `OnCalendar` to set the frequency:
 
 ```ini
@@ -13,6 +15,7 @@ Create a service and timer for both triage and implement. Adjust `OnCalendar` to
 [Service]
 Type=oneshot
 WorkingDirectory=/home/user/my-project
+ExecStartPre=/usr/bin/git pull --ff-only
 ExecStart=/home/user/.local/bin/autoloop triage
 
 # ~/.config/systemd/user/myapp-triage.timer
@@ -29,6 +32,7 @@ WantedBy=timers.target
 [Service]
 Type=oneshot
 WorkingDirectory=/home/user/my-project
+ExecStartPre=/usr/bin/git pull --ff-only
 ExecStart=/home/user/.local/bin/autoloop implement --max-issues 5
 # Must outlast the whole run: up to impl_timeout per attempt, plus tests and review, for each issue
 TimeoutStartSec=14400

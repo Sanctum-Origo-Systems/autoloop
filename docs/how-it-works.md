@@ -103,6 +103,8 @@ Implement, review-pr and fix-pr work in a separate folder, a persistent git work
 - **Packages.** `uv run` installs them by itself. In a Node project, the agent runs `npm ci` or `npm install`, which `autoloop setup` allows in `.claude/settings.json`. If you set up the repo before v0.32.0, add `"Bash(npm ci)"` and `"Bash(npm install)"` (or the same for pnpm, yarn or bun) to `permissions.allow` yourself.
 - **Your own files.** If your tests need such files, for example `.env`, build [in your own checkout](#builds-in-your-own-checkout). Do the same if they run in a virtual environment that you activated and that has the project installed from your project directory: they would test the code there, and not the build's.
 
+- **Submodules.** Their folders are empty. If your tests need them, use the same setting.
+
 If the tests fail because something is missing, the comment on the issue says so.
 
 Benefits:
