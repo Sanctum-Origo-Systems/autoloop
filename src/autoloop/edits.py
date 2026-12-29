@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
-import logging
+import os
 import subprocess
-from collections.abc import Set
+import tempfile
+from collections.abc import Iterator, Set
 from pathlib import Path
 
 from autoloop.unsaved import (
     GitUnclearError,
     commits_on_no_branch,
+    describe_names,
     describe_unsaved,
     git_output,
     hidden_edits,
     lock_reason,
     operations_in_progress,
+    submodule_commits_on_no_branch,
     unsaved_work,
 )
 
@@ -143,15 +146,125 @@ def _commit_edits(work_dir: Path, branch: str, earlier: Set[str] | None, message
     return _run(["rev-parse", "HEAD"], work_dir)[1].strip()
 
 
-def stash_edits(folder: Path) -> str:
+def _newest_stash(folder: Path) -> str:
+    # `rev-parse --quiet` has the same exit code for "no stash" and for some errors.
+    return _run(["for-each-ref", "--format=%(objectname)", "refs/stash"], folder)[1].strip()
+
+
+def _names(folder: Path, *args: str, **kwargs) -> list[str]:
+    return [name for name in _run(list(args), folder, **kwargs)[1].split("\0") if name]
+
+
+def _is_on(folder: Path, setting: str) -> bool:
+    # Without a default, "not set" has the same exit code as some errors.
+    args = ["config", "--type=bool", "--default=false", "--get", setting]
+    return _run(args, folder)[1].strip() == "true"
+
+
+def _commits_at_risk(folder: Path) -> list[str]:
+    """Return the commits on no branch that checking out another branch in *folder* would drop."""
+    found = commits_on_no_branch(folder)
+    if _is_on(folder, "submodule.recurse"):  # then git also moves the submodules
+        found += submodule_commits_on_no_branch(folder)
+    return found
+
+
+def _parents(name: str) -> Iterator[str]:
+    while name := os.path.dirname(name):
+        yield name
+
+
+def _not_in_stash(folder: Path, stash: str) -> list[str]:
+    """Return the files in *folder*, a checkout, that `git stash` would delete without a copy.
+
+    *stash* is a commit from `git stash create`. Git resets every tracked path to the last commit.
+    It doesn't mention what is in the way: a folder in the place of a tracked file, for example.
+    """
+    # Git leaves files marked skip-worktree alone, but a sparse checkout sets these marks anew.
+    marked = [] if _is_on(folder, "core.sparseCheckout") else _names(folder, "ls-files", "-v", "-z")
+    skipped = {entry[2:] for entry in marked if entry[0].upper() == "S"}
+    reset = set(_names(folder, "ls-files", "-z"))
+    for entry in _names(folder, "ls-tree", "-r", "-z", "HEAD"):
+        info, name = entry.split("\t", 1)
+        # Git leaves the folder of a submodule alone.
+        if not (info.startswith("160000 ") and (folder / name).is_dir()):
+            reset.add(name)
+    handle, index = tempfile.mkstemp(prefix="autoloop-index-")
+    os.close(handle)
+    os.unlink(index)  # git doesn't accept an empty file
+    try:
+        # Let git compare the folder with the stash, in an index of its own.
+        env = {**os.environ, "GIT_INDEX_FILE": index}
+        _run(["read-tree", stash], folder, env=env)
+        _run(["update-index", "-q", "--refresh"], folder, env=env, ok=(0, 1))
+        differs = _names(
+            folder,
+            *("diff-files", "--name-only", "-z", "--diff-filter=d", "--ignore-submodules=dirty"),
+            env=env,
+        )
+        others = _names(folder, "ls-files", "--others", "-z", env=env)  # also the ignored ones
+    finally:
+        Path(index).unlink(missing_ok=True)
+    fold = str.casefold if _is_on(folder, "core.ignoreCase") else str
+    reset = {fold(name) for name in reset}
+    folders = {parent for name in reset for parent in _parents(name)}
+    lost = [name for name in differs if name not in skipped]
+    for entry in others:
+        name = fold(entry.rstrip("/"))  # a repo inside ends in a slash
+        if name in reset or name in folders or any(p in reset for p in _parents(name)):
+            lost.append(entry)
+    return lost
+
+
+def repos_in_place_of_files(folder: Path, target: str) -> list[str]:
+    """Return the submodules and repos in a checkout that are a file on the branch *target*.
+
+    `git checkout` deletes such a repo, with its history, although it refuses to delete files.
+    """
+    found = []
+    for entry in _names(folder, "ls-files", "--stage", "-z", ":/"):
+        info, name = entry.split("\t", 1)
+        if info.startswith("160000 ") and (folder / name / ".git").exists():
+            there = _run(["ls-tree", target, "--", f":(top,literal){name}"], folder)[1]
+            if there and there.split()[1] != "commit":
+                found.append(name)
+    return found
+
+
+def check_can_switch(folder: Path, target: str) -> None:
+    """Raise UnsavedEditsError if checking out *target* would delete work, or if git can't say.
+
+    `git checkout` refuses to delete most edits, but not a staged file in a folder that replaced a
+    file, or in the place of a folder.
+    """
+    folder = Path(_run(["rev-parse", "--show-toplevel"], folder)[1].removesuffix("\n"))
+    if found := repos_in_place_of_files(folder, target):
+        raise UnsavedEditsError(f"git would delete {describe_names(found)}, a git repo")
+    try:
+        if found := _commits_at_risk(folder):
+            raise UnsavedEditsError(f"{folder} has {describe_names(found)}")
+    except (GitUnclearError, OSError, ValueError) as exc:
+        raise UnsavedEditsError(f"git can't read {folder}: {exc}") from exc
+    changed = ("diff", "--cached", "--name-only", "--no-renames", "-z")
+    gone = set(_names(folder, *changed, "--diff-filter=D"))
+    folders = {parent for name in gone for parent in _parents(name)}
+    new = _names(folder, *changed, "--diff-filter=A")
+    if found := [n for n in new if n in folders or any(p in gone for p in _parents(n))]:
+        raise UnsavedEditsError(f"git would delete {describe_names(found)}, which isn't committed")
+
+
+def stash_edits(folder: Path, target: str) -> str:
     """Put a person's uncommitted edits to tracked files in the stash. Untracked files stay.
 
+    The branch *target* is checked out next.
+
     Return a text that says where they are, or "" if there were none. Raise UnsavedEditsError if
-    leaving the checked-out branch now would lose something that can't be stashed.
+    something can't be stashed, or if leaving the checked-out branch now would lose something.
+    Then nothing is removed.
     """
     try:
         folder = Path(git_output(folder, "rev-parse", "--show-toplevel").removesuffix("\n"))
-        if blockers := operations_in_progress(folder) + commits_on_no_branch(folder):
+        if blockers := operations_in_progress(folder) + _commits_at_risk(folder):
             raise UnsavedEditsError(f"{folder} has {' and '.join(blockers)}")
         # `git stash` overwrites a file marked assume-unchanged with the committed version, and
         # doesn't save it. It leaves files marked skip-worktree alone.
@@ -159,38 +272,68 @@ def stash_edits(folder: Path) -> str:
     except (GitUnclearError, OSError, ValueError) as exc:
         raise UnsavedEditsError(f"git can't read {folder}: {exc}") from exc
 
+    if found := repos_in_place_of_files(folder, target):
+        raise UnsavedEditsError(
+            f"git would delete {describe_names(found)}, a git repo, when it checks out {target}. "
+            f"Move it out of {folder} first"
+        )
+
     def mark(*options: str) -> None:
         for option in options if hidden else ():
             _run(["update-index", "-z", option, "--stdin"], folder, input="\0".join(hidden))
 
-    def last_stash() -> str:
-        return _run(["rev-parse", "--verify", "--quiet", "refs/stash"], folder, ok=(0, 1))[1]
-
-    before = last_stash()
-    mark("--no-assume-unchanged", "--skip-worktree")
+    before = _newest_stash(folder)
     try:
-        _run(["stash", "push", "--quiet", "--message", STASH_MESSAGE], folder)
-    finally:
-        mark("--no-skip-worktree", "--assume-unchanged")
-    if last_stash() == before:
-        return ""
+        try:
+            mark("--no-assume-unchanged", "--skip-worktree")
+            # This makes the commit of a stash, but changes nothing in the folder.
+            try:
+                draft = _run(["stash", "create", STASH_MESSAGE], folder)[1].strip()
+            except UnsavedEditsError as exc:
+                raise UnsavedEditsError(
+                    f"{exc}. Commit the edits in {folder} first. Nothing was changed"
+                ) from exc
+            if not draft:
+                return ""
+            if lost := _not_in_stash(folder, draft):
+                raise UnsavedEditsError(
+                    f"git stash would delete {describe_names(lost)} without saving it. Commit it "
+                    f"or move it out of {folder} first. Nothing was changed"
+                )
+            _run(["stash", "push", "--quiet", "--message", STASH_MESSAGE], folder)
+        finally:
+            mark("--no-skip-worktree", "--assume-unchanged")
+        stash = _newest_stash(folder)
+    except UnsavedEditsError as exc:
+        # The edits can be in the folder, in the stash or in both.
+        try:
+            is_stashed = _newest_stash(folder) != before
+        except UnsavedEditsError:
+            where = f"Your edits are in {folder} or in its stash: look at git stash list"
+            raise UnsavedEditsError(f"{exc}. {where}") from exc
+        if is_stashed:
+            raise UnsavedEditsError(f"{exc}. Your edits are in stash@{{0}} of {folder}") from exc
+        raise
+    if stash == before:
+        raise UnsavedEditsError(f"git stash saved nothing, but there are edits in {folder}")
     return (
-        f'stash@{{0}} ({last_stash()[:7]}, "{STASH_MESSAGE}"). '
-        "Get them back with: git stash pop --index"
+        f'stash@{{0}} ({stash[:7]}, "{STASH_MESSAGE}"). Get them back with: git stash pop --index'
     )
 
 
 def keep_detached_commits(folder: Path, branch: str) -> str:
-    """Give the commits that only a detached HEAD has a branch. Return its name, or ""."""
+    """Give the commits that only a detached HEAD has a branch. Return its name, or "".
+
+    Raise UnsavedEditsError if git can't do it, or can't say if there are any.
+    """
     try:
         if not commits_on_no_branch(folder):
             return ""
         commit = git_output(folder, "rev-parse", "HEAD").strip()
         name = f"{branch}-local-{commit[:7]}"
         _run(["branch", name, commit], folder)
-    except (GitUnclearError, OSError, ValueError, UnsavedEditsError) as exc:
-        logging.warning("Can't tell whether %s has commits that are on no branch: %s", folder, exc)
-        return ""
+    except (GitUnclearError, OSError, ValueError) as exc:
+        raise UnsavedEditsError(f"{folder} may have commits that are on no branch: {exc}") from exc
     return name
 
 
@@ -202,7 +345,8 @@ def move_worktree_aside(wt_path: Path, repo_dir: Path) -> tuple[Path, int]:
     try:
         _run(["worktree", "move", str(wt_path), str(aside)], repo_dir)
     except UnsavedEditsError as exc:
-        raise BlockedWorktreeError(str(exc)) from exc
+        where = f". It is now in {aside}" if aside.exists() else ""
+        raise BlockedWorktreeError(f"{exc}{where}") from exc
     return aside, number
 
 

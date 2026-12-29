@@ -46,7 +46,7 @@ For each issue, autoloop:
 
 The issue gets the label `needs-human`, and a comment says what went wrong. The agent's code is kept on a local branch. Edits it hadn't committed are added as one more commit, `wip: uncommitted changes of a failed build`, without files that git ignores and without running hooks. A second comment names the branch and the commit, and gives the commands to look at them. The branch exists only on the machine that ran the build, because unreviewed code isn't pushed.
 
-The next build of the issue starts from the default branch again. Before that, it renames the kept branch to `autoloop/42-…-failed-<commit>`, so no attempt is lost. If the edits can't be committed, the comment says in which folder they are. With worktree isolation, the next build moves that folder aside. Without it, the next build puts edits to tracked files in the stash, or stops if it can't.
+The next build of the issue starts from the default branch again. Before that, it renames the kept branch to `autoloop/42-…-failed-<commit>`, so no attempt is lost. If a pull request from that branch was merged, or is still open, and doesn't have the last commit, the name is `…-local-<commit>` instead, and the branch is never deleted. If the edits can't be committed, the comment says in which folder they are. With worktree isolation, the next build moves that folder aside. Without it, the next build puts edits to tracked files in the stash, or stops if it can't.
 
 [`autoloop prune`](commands.md) lists these branches under "Needs human review". It deletes one when the issue is closed and the newest commit is more than 30 days old. To keep the code longer, rename the branch so that its name doesn't start with `autoloop/`. Branches that you made yourself are not deleted by this rule.
 
@@ -82,16 +82,17 @@ interactive Claude Code session from the parent folder, or enable
 
 ## What autoloop never deletes
 
-Before autoloop removes or resets a folder, it looks for work that exists nowhere else: edits to tracked files, files you never added to git, a repo inside the folder, work in submodules, edits to files marked `skip-worktree` or `assume-unchanged`, commits on no branch, and a merge or rebase in progress. If git can't say, that counts as unsaved.
+Before autoloop removes or resets a folder, it looks for work that exists nowhere else: edits to tracked files, files you never added to git, a repo inside the folder, work in submodules (also commits in one that isn't checked out any more), edits to files marked `skip-worktree` or `assume-unchanged`, commits on no branch, and a merge or rebase in progress. If git can't say, that counts as unsaved.
 
 | When | What happens to it |
 |---|---|
 | `autoloop prune`, or the cleanup after an auto-merge | The worktree and its branch stay. Prune lists them under "Needs human review" with the first few file names. |
 | The next build of an issue whose old worktree is still there | The edits are committed on the old branch, which is renamed to `autoloop/42-…-local-<commit>`, or to `…-failed-<commit>` after a failed build. A `-local-` branch is never deleted. If the edits can't be committed, the folder is moved aside as `…-unsaved-1`. |
-| The same, but the worktree is locked, has submodules with unsaved work, or is in the middle of a rebase | This issue isn't built and gets `needs-human`, with a comment that says why. Other issues go on. |
-| A build without [worktree isolation](#worktree-isolation) | Your edits to tracked files go to the stash, and the output names it. Get them back with `git stash pop --index`. Files you never added stay where they are. The run stops if you are in the middle of a merge or rebase, or have commits on no branch. |
+| The same, but the worktree is locked, has submodules with unsaved work, or is in the middle of a rebase, or a git command fails while the work is saved | This issue isn't built and gets `needs-human`, with a comment that says why. Other issues go on. |
+| A build without [worktree isolation](#worktree-isolation) | Your edits to tracked files go to the stash, and the output names it. Get them back with `git stash pop --index`. Files you never added stay where they are. The run stops, and changes nothing, if you are in the middle of a merge or rebase, have commits on no branch, or have files that `git stash` or `git checkout` would delete without saving them, for example new files in a folder that replaced a tracked file. |
+| The end of a build without worktree isolation | If switching back to the default branch would delete something that isn't committed, your checkout stays on the build's branch, and the output says why. |
 
-Two things are not protected. Files that git ignores, such as `.venv` or `.env`, go with their folder, and so does Python bytecode in `__pycache__`. Commits that are only in a reflog can be lost, because every amend and rebase leaves some of those.
+Three things are not protected. Files that git ignores, such as `.venv` or `.env`, go with their folder, and so do a repo or worktree inside an ignored folder and Python bytecode in `__pycache__`. The next build deletes the old branch on the remote, also if someone pushed commits to it that you don't have. Commits that are only in a reflog can be lost, because every amend and rebase leaves some of those.
 
 ## Worktree isolation
 

@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 from autoloop.config import AutoLoopConfig, RepoContext, default_branch_name, default_branch_ref
 from autoloop.redact import publishable
 from autoloop.unfinished import get_branch_commit, set_aside
+from autoloop.unsaved import GitUnclearError
 
 _PR_LIMIT = 500
 
@@ -1547,6 +1548,8 @@ def _publish_via_pr(
         return f"PR created: {result.stdout.strip()}"
     except FileNotFoundError as e:
         return f"Error: {e.filename or 'git'} not found"
+    except (GitUnclearError, subprocess.CalledProcessError) as e:
+        return f"Error: could not keep the old local branch {branch_name}\n{e}"
     finally:
         try:
             if not published:

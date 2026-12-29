@@ -146,6 +146,80 @@ def test_description_is_one_printable_line():
     assert text == "unsaved work: 'a\\nb', über.txt, c and 2 more"
 
 
+@pytest.fixture()
+def submodule(repo, worktree, monkeypatch):
+    """A submodule in a folder with a name of two parts, which has a submodule of its own."""
+    # Submodules from a local folder are off by default.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "protocol.file.allow")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "always")
+    inner, outer = repo.parent / "inner", repo.parent / "outer"
+    for folder in (inner, outer):
+        folder.mkdir()
+        _git(folder, "init", "-q", "-b", "main")
+        (folder / "s.txt").write_text("x\n")
+        _git(folder, "add", ".")
+        _git(folder, "commit", "-q", "-m", "first")
+    _git(outer, "submodule", "--quiet", "add", str(inner), "deep")
+    _git(outer, "commit", "-q", "-m", "submodule")
+    _git(worktree, "submodule", "--quiet", "add", str(outer), "libs/objects")
+    _git(worktree, "commit", "-q", "-m", "submodule")
+    _git(worktree, "submodule", "--quiet", "update", "--init", "--recursive")
+    assert unsaved_work(worktree) == []
+    return worktree / "libs" / "objects"
+
+
+class TestSubmoduleThatIsNotCheckedOut:
+    def _deinit(self, worktree):
+        _git(worktree, "submodule", "--quiet", "deinit", "--force", "libs/objects")
+        assert not (worktree / "libs" / "objects" / "s.txt").exists()
+
+    def test_without_work(self, worktree, submodule):
+        self._deinit(worktree)
+        assert unsaved_work(worktree) == []
+
+    @pytest.mark.parametrize("name", ["libs/objects", "libs/objects/deep"])
+    @pytest.mark.parametrize("where", ["branch", "detached", "stash"])
+    def test_with_work(self, worktree, submodule, name, where):
+        folder = worktree / name
+        if where == "branch":
+            _git(folder, "checkout", "-q", "-b", "mine")
+        (folder / "s.txt").write_text("mine\n")
+        _git(folder, *(["stash"] if where == "stash" else ["commit", "-q", "-a", "-m", "mine"]))
+        if where == "branch":
+            _git(folder, "checkout", "-q", "--detach", "origin/main")
+        self._deinit(worktree)
+        assert f"{name}: commits that are not on its remote" in unsaved_work(worktree)
+
+    def test_folder_deleted_by_hand(self, worktree, submodule):
+        (submodule / "s.txt").write_text("staged\n")
+        _git(submodule, "add", "s.txt")
+        submodule.rename(worktree.with_name("elsewhere"))
+        assert "libs/objects: staged changes" in unsaved_work(worktree)
+
+    def test_damaged_repo(self, worktree, submodule):
+        self._deinit(worktree)
+        top = _git(worktree, "rev-parse", "--path-format=absolute", "--git-dir")
+        head = os.path.join(top, "modules", "libs", "objects", "HEAD")
+        with open(head, "w") as file:
+            file.write("garbage")
+        assert "git can't read it" in unsaved_work(worktree)[0]
+
+    def test_files_in_its_folder(self, worktree, submodule):
+        """Git status doesn't show them."""
+        self._deinit(worktree)
+        (submodule / "new").mkdir(parents=True)
+        (submodule / "new" / "a.txt").write_text("mine\n")
+        assert unsaved_work(worktree) == ["libs/objects/new/a.txt"]
+
+
+def test_repo_in_a_folder_with_tracked_files(worktree):
+    """Git status shows neither the repo nor its commits."""
+    _git(worktree / "sub", "init", "-q")
+    assert _git(worktree, "status", "--porcelain") == ""
+    assert unsaved_work(worktree) == ["sub/.git"]
+
+
 def test_lock_reason(repo, worktree):
     assert lock_reason(worktree) is None
     _git(repo, "worktree", "lock", str(worktree))

@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 # An operation that isn't finished, by the file or folder that it keeps in the git folder.
@@ -25,6 +26,7 @@ _IN_PROGRESS = {
     "rebase-merge": "a rebase in progress",
     "rebase-apply": "a rebase in progress",
 }
+_NOT_ON_REMOTE = "commits that are not on its remote"
 _NAMES_SHOWN = 3
 
 
@@ -76,6 +78,17 @@ def commits_on_no_branch(folder: Path) -> list[str]:
     return [f"{count} commit{'s' if count > 1 else ''} on no branch"] if count else []
 
 
+def submodule_commits_on_no_branch(folder: Path) -> list[str]:
+    """Describe the commits in checked-out submodules that only their HEAD has."""
+    found = []
+    for name in _tracked(folder)[1]:
+        if os.path.lexists(folder / name / ".git"):
+            inside = commits_on_no_branch(folder / name)
+            inside += submodule_commits_on_no_branch(folder / name)
+            found += [f"{name}: {what}" for what in inside]
+    return found
+
+
 def hidden_edits(folder: Path) -> dict[str, str]:
     """Return the edited files that `git status` doesn't show, with the flag that hides them.
 
@@ -113,11 +126,57 @@ def _is_derived(entry: str) -> bool:
     return entry.startswith("?? ") and entry.endswith(".pyc") and "__pycache__/" in entry
 
 
-def _submodules(folder: Path) -> list[str]:
-    """Return the submodules that are checked out in *folder*."""
-    entries = _split(git_output(folder, "ls-files", "--stage", "-z"))
-    names = [entry.split("\t", 1)[1] for entry in entries if entry.startswith("160000 ")]
-    return [name for name in dict.fromkeys(names) if os.path.lexists(folder / name / ".git")]
+def _raise(error: OSError) -> None:
+    raise error
+
+
+def _tracked(folder: Path) -> tuple[list[str], list[str]]:
+    """Return the folders with tracked files in *folder*, and the submodules."""
+    folders, submodules = {}, {}
+    for entry in _split(git_output(folder, "ls-files", "--stage", "-z")):
+        name = entry.split("\t", 1)[1]
+        if entry.startswith("160000 "):
+            submodules[name] = None
+        while (name := os.path.dirname(name)) and name not in folders:
+            folders[name] = None
+    return list(folders), list(submodules)
+
+
+def _files_in(folder: Path, name: str) -> list[str]:
+    """Return the files in the folder of a submodule that isn't checked out. Git ignores them."""
+    if not (folder / name).is_dir() or (folder / name).is_symlink():
+        return []  # git status shows a change, and what is there now
+    return [
+        os.path.relpath(os.path.join(root, file), folder)
+        for root, _, files in os.walk(folder / name, onerror=_raise)
+        for file in files
+    ]
+
+
+def _submodule_repos(git_dir: Path) -> Iterator[tuple[str, Path]]:
+    """Yield the name and folder of each submodule's repo in *git_dir*, the git folder of a worktree.
+
+    They stay there after `git submodule deinit` or `git rm`, and go with the worktree.
+    """
+    top = git_dir / "modules"
+    if not top.is_dir():
+        return
+    for root, dirs, files in os.walk(top, onerror=_raise):
+        if "HEAD" in files or {"objects", "refs"} <= {*dirs}:
+            yield os.path.relpath(root, top).replace("/modules/", "/"), Path(root)
+            dirs[:] = [name for name in dirs if name == "modules"]  # of its own submodules
+
+
+def _work_in_repo(repo: Path) -> list[str]:
+    """Return what only *repo* has, the git folder of a submodule. It may not be checked out."""
+    # Its settings can name a folder that is gone, and git would then refuse to run.
+    env = {"GIT_DIR": str(repo), "GIT_WORK_TREE": str(repo)}
+    found = []
+    if int(git_output(repo, "rev-list", "--count", "--all", "--not", "--remotes", env=env)):
+        found.append(_NOT_ON_REMOTE)
+    if git_output(repo, "diff", "--cached", "--name-only", "HEAD", env=env):
+        found.append("staged changes")
+    return found
 
 
 def _find(folder: Path) -> list[str]:
@@ -129,13 +188,21 @@ def _find(folder: Path) -> list[str]:
     )
     found += [entry[3:] for entry in _split(status) if not _is_derived(entry)]
     found += [f"{name} (hidden from git status)" for name in hidden_edits(folder)]
-    for name in _submodules(folder):
+    folders, submodules = _tracked(folder)
+    # Git status doesn't show a repo in a folder whose files are tracked here.
+    found += [f"{name}/.git" for name in folders if os.path.lexists(folder / name / ".git")]
+    for name in submodules:
+        if not os.path.lexists(folder / name / ".git"):
+            found += _files_in(folder, name)
+            continue
         inside = _find(folder / name)
         # The commits of a submodule go with the worktree, unless its remote has them.
         if int(git_output(folder / name, "rev-list", "--count", "--all", "--not", "--remotes")):
-            inside.append("commits that are not on its remote")
-        found += [f"{name}: {what}" for what in dict.fromkeys(inside)]
-    return found
+            inside.append(_NOT_ON_REMOTE)
+        found += [f"{name}: {what}" for what in inside]
+    for name, repo in _submodule_repos(_git_dir(folder)):
+        found += [f"{name}: {what}" for what in _work_in_repo(repo)]
+    return list(dict.fromkeys(found))
 
 
 def unsaved_work(folder: Path) -> list[str]:
@@ -152,12 +219,17 @@ def unsaved_work(folder: Path) -> list[str]:
         return [f"git can't read it: {exc}"]
 
 
-def describe_unsaved(work: list[str]) -> str:
-    """Return the first few entries of `unsaved_work` as text for one line."""
+def describe_names(work: list[str]) -> str:
+    """Return the first few entries of *work* as text for one line."""
     # A file name can hold line breaks and other characters that would garble a log.
     shown = [name if name.isprintable() else ascii(name) for name in work[:_NAMES_SHOWN]]
     more = len(work) - len(shown)
-    return "unsaved work: " + ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+    return ", ".join(shown) + (f" and {more} more" if more > 0 else "")
+
+
+def describe_unsaved(work: list[str]) -> str:
+    """Return the first few entries of `unsaved_work` as text for one line."""
+    return f"unsaved work: {describe_names(work)}"
 
 
 def lock_reason(folder: Path) -> str | None:

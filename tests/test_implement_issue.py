@@ -124,7 +124,8 @@ def _shell_via_subprocess_run(monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_stash(monkeypatch):
     """Most tests here fake git. A test with a real repo puts `stash_edits` back."""
-    monkeypatch.setattr(implement_issue, "stash_edits", lambda folder: "")
+    monkeypatch.setattr(implement_issue, "stash_edits", lambda folder, target: "")
+    monkeypatch.setattr(implement_issue, "check_can_switch", lambda folder, target: None)
 
 
 def _test_cfg(**overrides):
@@ -1938,17 +1939,17 @@ def test_create_branch_calls_in_order(monkeypatch):
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        return type("R", (), {"returncode": 0, "stdout": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     branch = create_branch(issue)
 
     assert calls[0] == ["git", "checkout", "main"]
     assert calls[1] == ["git", "pull", "origin", "main"]
-    assert calls[2][:4] == ["git", "push", "origin", "--delete"]
-    assert branch in calls[2]
-    # Between these two, an earlier build's branch is looked up.
-    assert ["git", "checkout", "-B", branch] in calls[3:]
+    # Before anything is deleted, an earlier build's branch is looked up.
+    assert calls[2][:2] == ["git", "for-each-ref"]
+    assert calls[3] == ["git", "push", "origin", "--delete", branch]
+    assert ["git", "checkout", "-B", branch] in calls[4:]
 
 
 def test_create_branch_succeeds_when_branch_already_exists(monkeypatch):
@@ -1959,7 +1960,7 @@ def test_create_branch_succeeds_when_branch_already_exists(monkeypatch):
 
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
-        return type("R", (), {"returncode": 0, "stdout": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     branch = create_branch(issue)
@@ -1981,7 +1982,7 @@ def test_create_branch_ignores_remote_delete_failure(monkeypatch):
     def fake_run(cmd, **kwargs):
         if cmd[:4] == ["git", "push", "origin", "--delete"]:
             return type("R", (), {"returncode": 1, "stderr": "not found"})()
-        return type("R", (), {"returncode": 0, "stdout": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     branch = create_branch(issue)
@@ -2000,11 +2001,11 @@ def test_ensure_clean_main_stashes_edits_then_updates_the_default_branch(monkeyp
         return type("R", (), {"returncode": 0})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
-    monkeypatch.setattr(implement_issue, "stash_edits", lambda f: calls.append(f) or "stash@{0}")
+    monkeypatch.setattr(implement_issue, "stash_edits", lambda *a: calls.append(a) or "stash@{0}")
     ensure_clean_main()
 
     assert calls == [
-        Path.cwd(),
+        (Path.cwd(), "main"),
         ["git", "checkout", "main"],
         ["git", "pull", "--ff-only", "origin", "main"],
     ]
@@ -8565,7 +8566,7 @@ def test_create_branch_uses_repo_dir(monkeypatch, tmp_path):
     def fake_run(cmd, **kwargs):
         if "cwd" in kwargs:
             captured_cwds.append(kwargs["cwd"])
-        return type("R", (), {"returncode": 0, "stdout": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     create_branch({"number": 1, "title": "Test"}, repo_dir=tmp_path)
@@ -8746,7 +8747,7 @@ def test_create_worktree_branch_resolves_worktree(monkeypatch, tmp_path):
 
     def fake_run(cmd, **kwargs):
         calls.append((cmd, kwargs.get("cwd")))
-        return type("R", (), {"returncode": 0, "stdout": ""})()
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
 
     resolved = []
 

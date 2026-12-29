@@ -65,7 +65,7 @@ class FakeRepo:
             if state == "error":
                 return _cp(cmd, 1, stderr="HTTP 401: Bad credentials")
             # Each PR has the branch's last commit. test_prune_commits.py covers the others.
-            prs = [{"state": s, "headRefOid": f"tip of {branch}"} for s in (state or "").split(",")]
+            prs = [{"state": s, "headRefOid": f"tip-of-{branch}"} for s in (state or "").split(",")]
             prs = [] if state is None else prs
             return _cp(cmd, stdout=json.dumps(prs))
         sub = cmd[1:]
@@ -81,12 +81,14 @@ class FakeRepo:
                 ref = f"branch refs/heads/{branch}" if branch else "detached"
                 blocks.append(f"worktree {path}\nHEAD abc123\n{ref}\n")
             return _cp(cmd, stdout="\n".join(blocks))
+        if sub[0] == "for-each-ref" and "objectname" in sub[1]:
+            branch = sub[-1].removeprefix("refs/heads/")
+            # The real one is a commit ID, without spaces.
+            return _cp(cmd, stdout=f"tip-of-{branch} {sub[-1]}\n")
         if sub[0] == "for-each-ref":
             return _cp(cmd, stdout="".join(f"{b}\n" for b in self.branches))
         if sub[0] == "config":  # no branch here holds a build that never got a PR
-            return _cp(cmd, 1)
-        if sub[0] == "rev-parse":
-            return _cp(cmd, stdout=f"tip of {sub[-1].removeprefix('refs/heads/')}\n")
+            return _cp(cmd, stdout="core.bare\nfalse\0")
         if sub[0] == "rev-list":
             base, branch = sub[-1].split("..refs/heads/")
             self.base_refs.append(base)

@@ -24,6 +24,22 @@ def _write(path: Path) -> None:
     path.write_text(WORK, encoding="utf-8")
 
 
+def _repo_with_a_commit(folder: Path) -> None:
+    """Make a repo whose last commit deleted the file with WORK."""
+    folder.mkdir(exist_ok=True)
+    _git(folder, "init", "-q")
+    _write(folder / "inner.txt")
+    _git(folder, "add", "inner.txt")
+    _git(folder, "commit", "-q", "-m", "inner")
+    _git(folder, "rm", "-q", "inner.txt")
+    _git(folder, "commit", "-q", "-m", "delete it")
+
+
+def _remove_tracked_folder(folder: Path) -> None:
+    (folder / "dir" / "a.txt").unlink()
+    (folder / "dir").rmdir()
+
+
 # --- The kinds of work. Each function leaves WORK in *folder*; *tracked* is a committed file. ---
 
 
@@ -78,6 +94,11 @@ def skip_worktree_edit(world, folder, tracked):
     _write(folder / tracked)
 
 
+def assume_unchanged_edit_in_a_sparse_checkout(world, folder, tracked):
+    _git(folder, "sparse-checkout", "set", "--no-cone", "/*", "!/dir/")
+    assume_unchanged_edit(world, folder, tracked)
+
+
 def assume_unchanged_edit(world, folder, tracked):
     _git(folder, "update-index", "--assume-unchanged", tracked)
     _write(folder / tracked)
@@ -96,6 +117,44 @@ def commit_in_submodule(world, folder, tracked):
     _git(folder / "sub", "add", "notes.txt")
     _git(folder / "sub", "commit", "-q", "-m", "mine")
     _git(folder / "sub", "checkout", "-q", "--detach", "origin/HEAD")
+
+
+def detached_commit_in_submodule(world, folder, tracked):
+    """The usual state of a submodule is a detached HEAD. Here, git also moves it along."""
+    _git(world.repo, "config", "submodule.recurse", "true")
+    untracked_in_submodule(world, folder, tracked)
+    _git(folder / "sub", "checkout", "-q", "--detach")
+    _git(folder / "sub", "add", "notes.txt")
+    _git(folder / "sub", "commit", "-q", "-m", "mine")
+
+
+def commit_in_deinitialized_submodule(world, folder, tracked):
+    commit_in_submodule(world, folder, tracked)
+    _git(folder, "submodule", "--quiet", "deinit", "sub")
+
+
+def detached_commit_in_deinitialized_submodule(world, folder, tracked):
+    commit_in_submodule(world, folder, tracked)
+    _git(folder / "sub", "checkout", "-q", "--detach", "mine")
+    _git(folder / "sub", "branch", "-q", "-D", "mine")
+    _git(folder, "submodule", "--quiet", "deinit", "--force", "sub")
+
+
+def commit_in_removed_submodule(world, folder, tracked):
+    commit_in_submodule(world, folder, tracked)
+    _git(folder, "rm", "-q", "sub")
+    _git(folder, "commit", "-q", "-m", "remove the submodule")
+
+
+def file_in_a_submodule_that_is_not_checked_out(world, folder, tracked):
+    if (folder / "sub" / ".git").exists():
+        _git(folder, "submodule", "--quiet", "deinit", "sub")
+    _write(folder / "sub" / "notes.txt")
+
+
+def submodule_replaced_by_file(world, folder, tracked):
+    (folder / "sub").exists() and (folder / "sub").rename(world.repo.parent / "old-sub")
+    _write(folder / "sub")
 
 
 def extra_commit(world, folder, tracked):
@@ -144,6 +203,103 @@ def detached_commit(world, folder, tracked):
     extra_commit(world, folder, tracked)
 
 
+def file_replaced_by_folder(world, folder, tracked):
+    (folder / tracked).unlink()
+    _write(folder / tracked / "new.txt")
+
+
+def file_replaced_by_folder_and_partly_staged(world, folder, tracked):
+    file_replaced_by_folder(world, folder, tracked)
+    (folder / tracked / "staged.txt").write_text("staged\n")
+    _git(folder, "add", f"{tracked}/staged.txt")
+
+
+def file_replaced_by_staged_folder(world, folder, tracked):
+    """`git checkout` deletes it on the way to a branch that doesn't have the file."""
+    file_replaced_by_folder(world, folder, tracked)
+    _git(folder, "add", f"{tracked}/new.txt")
+
+
+def folder_replaced_by_staged_file(world, folder, tracked):
+    folder_replaced_by_file(world, folder, tracked)
+    _git(folder, "add", "dir")
+
+
+def file_replaced_by_folder_with_status_off(world, folder, tracked):
+    _git(world.repo, "config", "status.showUntrackedFiles", "no")
+    file_replaced_by_folder(world, folder, tracked)
+
+
+def hidden_file_replaced_by_folder(world, folder, tracked):
+    _git(folder, "update-index", "--assume-unchanged", tracked)
+    file_replaced_by_folder(world, folder, tracked)
+    (folder / "other.txt").write_text("so that there is something to stash\n")
+    _git(folder, "add", "other.txt")
+
+
+def file_replaced_by_symlink(world, folder, tracked):
+    (folder / tracked).unlink()
+    (folder / tracked).symlink_to(WORK.strip())
+
+
+def file_replaced_by_repo(world, folder, tracked):
+    (folder / tracked).unlink()
+    _repo_with_a_commit(folder / tracked)
+
+
+def file_replaced_by_committed_repo(world, folder, tracked):
+    """`git status` says that all is clean, and `git checkout` deletes the repo."""
+    file_replaced_by_repo(world, folder, tracked)
+    _git(folder, "checkout", "-q", "-B", _git(folder, "branch", "--show-current") + "-mine")
+    _git(folder, "-c", "advice.addEmbeddedRepo=false", "commit", "-q", "-a", "-m", "a repo")
+
+
+def folder_replaced_by_file(world, folder, tracked):
+    _remove_tracked_folder(folder)
+    _write(folder / "dir")
+
+
+def folder_replaced_by_symlink(world, folder, tracked):
+    _remove_tracked_folder(folder)
+    (folder / "dir").symlink_to(WORK.strip())
+
+
+def folder_made_a_repo(world, folder, tracked):
+    """The files in it are still tracked, so git status says nothing about the repo."""
+    _repo_with_a_commit(folder / "dir")
+
+
+def folder_made_a_repo_and_not_tracked(world, folder, tracked):
+    _git(folder, "rm", "-r", "-q", "--cached", "dir")
+    _git(folder / "dir", "init", "-q")
+    _write(folder / "dir" / "a.txt")
+
+
+def not_tracked_any_more_and_edited(world, folder, tracked):
+    _git(folder, "rm", "-q", "--cached", tracked)
+    _write(folder / tracked)
+
+
+def intent_to_add(world, folder, tracked):
+    untracked_file(world, folder, tracked)
+    _git(folder, "add", "--intent-to-add", "notes.txt")
+
+
+def edit_outside_a_sparse_checkout(world, folder, tracked):
+    _git(folder, "sparse-checkout", "set", "--no-cone", "/*", "!/dir/")
+    _write(folder / "dir" / "a.txt")
+
+
+def hidden_edit_outside_a_sparse_checkout(world, folder, tracked):
+    _git(world.repo, "config", "sparse.expectFilesOutsideOfPatterns", "true")
+    edit_outside_a_sparse_checkout(world, folder, tracked)
+
+
+def untracked_outside_a_sparse_checkout(world, folder, tracked):
+    _git(folder, "sparse-checkout", "set", "--no-cone", "/*", "!/dir/")
+    _write(folder / "dir" / "notes.txt")
+
+
 def locked_worktree(world, folder, tracked):
     untracked_file(world, folder, tracked)
     if folder != world.repo:
@@ -171,6 +327,31 @@ KINDS = [
     rebase_with_autostash,
     detached_commit,
     locked_worktree,
+    file_replaced_by_folder,
+    file_replaced_by_folder_and_partly_staged,
+    file_replaced_by_staged_folder,
+    folder_replaced_by_staged_file,
+    file_replaced_by_folder_with_status_off,
+    hidden_file_replaced_by_folder,
+    file_replaced_by_symlink,
+    file_replaced_by_repo,
+    file_replaced_by_committed_repo,
+    folder_replaced_by_file,
+    folder_replaced_by_symlink,
+    folder_made_a_repo,
+    folder_made_a_repo_and_not_tracked,
+    not_tracked_any_more_and_edited,
+    intent_to_add,
+    edit_outside_a_sparse_checkout,
+    hidden_edit_outside_a_sparse_checkout,
+    assume_unchanged_edit_in_a_sparse_checkout,
+    untracked_outside_a_sparse_checkout,
+    detached_commit_in_submodule,
+    commit_in_deinitialized_submodule,
+    detached_commit_in_deinitialized_submodule,
+    commit_in_removed_submodule,
+    file_in_a_submodule_that_is_not_checked_out,
+    submodule_replaced_by_file,
 ]
 
 
@@ -250,11 +431,16 @@ def failed_build(world, leave):
     world.build()
 
 
+def finished_build(world, leave):
+    world.leave_edits = leave
+    assert world.build() is True
+
+
 def test_gate(world, leave):
     """The gate takes the agent's files away and runs the tests, which must then fail."""
     log = world.repo.parent / "runs.log"
     world.cfg.test_pattern = "tests/*"
-    world.cfg.verify_cmd = f"echo run >> '{log}'; test -f build1-0.txt"
+    world.cfg.verify_cmd = f"echo run >> '{log}'; test -e build1-0.txt || test -L build1-0.txt"
 
     def agent(folder):
         (folder / "tests").mkdir()
@@ -262,8 +448,13 @@ def test_gate(world, leave):
         leave(folder)
 
     world.leave_edits = agent
-    assert world.build() is True
-    assert log.read_text() == "run\n" * 2  # once as it is, once without the agent's files
+    if world.build():
+        assert log.read_text() == "run\n" * 2  # once as it is, once without the agent's files
+    else:
+        # A folder in the place of the agent's file can't be taken away.
+        assert log.read_text() == "run\n"
+        [reason] = [c[-1] for c in world.gh_calls if "Mutation gate error" in c[-1]]
+        assert "isn't committed itself" in reason
 
 
 test_gate.__test__ = False
@@ -279,7 +470,7 @@ IN_WORKTREE = [
     rebuild_after_merge,
     rebuild_marked,
 ]
-IN_BOTH = [failed_build, test_gate]
+IN_BOTH = [failed_build, finished_build, test_gate]
 PATHS = [
     *((path, "worktree") for path in [*IN_WORKTREE, *IN_BOTH]),
     *((path, "off") for path in [build_without_isolation, *IN_BOTH]),
@@ -316,16 +507,31 @@ def _add_submodule(world) -> None:
     world.commit(source, "s.txt")
     _git(world.repo, "submodule", "--quiet", "add", str(source), "sub")
     _git(world.repo, "commit", "-q", "-m", "add a submodule")
+    _publish(world)
+
+
+def _add_folder(world) -> None:
+    """Put the folder `dir`, with one file, on the default branch."""
+    (world.repo / "dir").mkdir()
+    world.commit(world.repo, "dir/a.txt")
+    _publish(world)
+
+
+def _publish(world) -> None:
+    """Bring the default branch to the remote, without a push."""
     _git(world.origin, "fetch", "-q", str(world.repo), "main:main")
     _git(world.repo, "fetch", "-q")
 
 
 def _is_in_a_file(root: Path) -> bool:
     for folder, dirs, files in os.walk(root):
-        dirs[:] = [d for d in dirs if d not in (".git", "origin.git")]
-        for name in files:
-            if WORK.encode() in (Path(folder) / name).read_bytes():
+        for path in (Path(folder) / name for name in [*files, *dirs]):
+            if path.is_symlink():
+                if os.readlink(path) == WORK.strip():
+                    return True
+            elif path.is_file() and WORK.encode() in path.read_bytes():
                 return True
+        dirs[:] = [d for d in dirs if d not in (".git", "origin.git")]
     return False
 
 
@@ -339,23 +545,26 @@ def _is_in_git(root: Path) -> bool:
         git_dir = Path(folder)
         if "HEAD" not in files or not (git_dir / "objects").is_dir():
             continue  # not a git folder. A linked worktree has no objects of its own
+
+        def git(*args, where=folder, **kwargs) -> bytes:
+            # The settings of a removed submodule name a folder that is gone.
+            cmd = ["git", "--git-dir", where, "--work-tree", where, *args]
+            return subprocess.run(cmd, cwd=root, capture_output=True, **kwargs).stdout
+
         worktrees = [git_dir, *git_dir.glob("worktrees/*")]
         names = ("HEAD", "rebase-merge/autostash")
         heads = [w / name for w in worktrees for name in names if (w / name).exists()]
         detached = [text for text in (h.read_text().strip() for h in heads) if "ref:" not in text]
         # Only the newest stash is behind a ref. The others are in its reflog.
-        cmd = ["git", "--git-dir", folder, "log", "-g", "--format=%H", "refs/stash", "--"]
-        stashes = subprocess.run(cmd, capture_output=True, text=True).stdout.split()
-        cmd = ["git", "--git-dir", folder, "rev-list", "--all", *detached, *stashes]
-        commits = subprocess.run(cmd, capture_output=True, text=True).stdout.split()
-        searches = [[folder, "-e", WORK.strip(), *commits]] if commits else []
-        searches += [
-            [str(w), "--cached", "-e", WORK.strip()] for w in worktrees if (w / "index").exists()
-        ]
-        for where, *args in searches:
-            git = ["git", "--git-dir", where, "grep", "-qF", *args]
-            if subprocess.run(git, cwd=root, capture_output=True).returncode == 0:
-                return True
+        stashes = git("log", "-g", "--format=%H", "refs/stash", "--").decode().split()
+        listed = git("rev-list", "--objects", "--all", *detached, *stashes)
+        found = [line.split()[0] for line in listed.splitlines()]
+        for worktree in worktrees:
+            entries = git("ls-files", "--stage", where=str(worktree)).splitlines()
+            found += [entry.split()[1] for entry in entries if entry[:6] != b"160000"]
+        # Not `git grep`, which doesn't look at symlinks.
+        if WORK.strip().encode() in git("cat-file", "--batch", input=b"\n".join(found) + b"\n"):
+            return True
     return False
 
 
@@ -367,6 +576,7 @@ def _is_there(world) -> bool:
 @pytest.mark.parametrize(("path", "isolation"), PATHS, ids=lambda p: getattr(p, "__name__", p))
 def test_work_is_still_there(make_world, path, isolation, kind):
     world = make_world(isolation)
+    _add_folder(world)
     if "submodule" in kind.__name__:
         _add_submodule(world)
     left = []
@@ -437,6 +647,28 @@ def test_clean_worktree_with_a_submodule_is_still_removed(world):
     assert world.prune()[BRANCH].removed
 
 
+def test_clean_worktree_with_a_deinitialized_submodule_is_still_removed(world):
+    _add_submodule(world)
+    folder = _build_with_pr(world, "MERGED")
+    _git(folder, "submodule", "--quiet", "update", "--init")
+    _git(folder, "submodule", "--quiet", "deinit", "sub")
+    assert world.prune()[BRANCH].removed
+    assert not folder.exists()
+
+
+def test_commits_of_a_deinitialized_submodule_stop_the_build(world, monkeypatch, capsys):
+    """Git refuses to move such a worktree."""
+    _add_submodule(world)
+    folder = _build_with_pr(world, "CLOSED")
+    commit_in_deinitialized_submodule(world, folder, "")
+
+    assert "sub: commits that are not on its remote" in world.prune()[BRANCH].reason
+    _batch(world, monkeypatch, ISSUE, OTHER)
+
+    assert "#42 can't be built" in capsys.readouterr().out
+    assert _is_there(world)
+
+
 def test_worktree_whose_folder_is_gone_does_not_stop_prune(world):
     folder = _build_with_pr(world, "MERGED")
     folder.rename(folder.with_name("moved"))
@@ -499,6 +731,22 @@ def test_locked_worktree_fails_only_its_own_issue(world, monkeypatch, capsys, re
     assert "was not built" in comment[-1] and "git worktree unlock" in comment[-1]
     edits = [c for c in world.gh_calls if c[:4] == ["gh", "issue", "edit", "42"]]
     assert "needs-human" in edits[-1]
+
+
+def test_branch_that_cannot_be_renamed_fails_only_its_own_issue(world, monkeypatch, capsys):
+    folder = _build_with_pr(world, "CLOSED")
+    _git(world.repo, "worktree", "remove", str(folder))
+    first = world.last_commit
+    (world.repo / ".git" / "refs" / "heads" / f"{BRANCH}.lock").touch()
+
+    _batch(world, monkeypatch, ISSUE, OTHER)
+
+    out = capsys.readouterr().out
+    assert "#42 can't be built: its old branch can't be renamed" in out
+    assert "Implemented 1 issue(s), 1 failed" in out
+    assert world.branches()[BRANCH] == first
+    [comment] = [c[-1] for c in world.gh_calls if "was not built" in c[-1]]
+    assert "The branch of an earlier build" in comment and "Folder" not in comment
 
 
 @pytest.mark.parametrize("kind", [rebase_with_autostash, untracked_in_submodule])
@@ -573,6 +821,67 @@ class TestWithoutIsolation:
         assert "stash" not in capsys.readouterr().out
         assert _git(off.repo, "stash", "list") == ""
 
+    @pytest.mark.parametrize(
+        "kind",
+        [
+            file_replaced_by_folder,
+            file_replaced_by_folder_and_partly_staged,
+            hidden_file_replaced_by_folder,
+            file_replaced_by_repo,
+            folder_replaced_by_file,
+            folder_replaced_by_symlink,
+            intent_to_add,
+        ],
+    )
+    def test_build_stops_if_the_stash_would_lose_a_file(self, off, capsys, kind):
+        """`git stash` deletes these files and says nothing, or it fails."""
+        _add_folder(off)
+        kind(off, off.repo, "README.md")
+        commands = [("status", "--porcelain", "-uall"), ("ls-files", "-v", "--stage")]
+        before = [_git(off.repo, *command) for command in commands]
+
+        with pytest.raises(implement_issue.SystemicError, match="git stash") as error:
+            off.build()
+
+        assert "Nothing was changed" in str(error.value)
+        assert [_git(off.repo, *command) for command in commands] == before
+        assert _git(off.repo, "stash", "list") == "" and off.builds == 0
+        assert _is_there(off)
+        assert "Your uncommitted edits are in" not in capsys.readouterr().out
+
+    def test_ignored_file_in_the_place_of_a_tracked_one(self, off):
+        (off.repo / ".git" / "info" / "exclude").write_text(".env\n")
+        (off.repo / "README.md").unlink()
+        _write(off.repo / "README.md" / ".env")
+        with pytest.raises(implement_issue.SystemicError, match="README.md/.env"):
+            off.build()
+        assert (off.repo / "README.md" / ".env").exists()
+
+    def test_other_changes_of_the_kind_of_a_file_are_in_the_stash(self, off, capsys):
+        """The files that replace a tracked one are all staged, or git finds them itself."""
+        for name in ("link.txt", "run.sh", "config", "crlf.txt"):
+            off.commit(off.repo, name)
+        _add_folder(off)
+        (off.repo / ".gitattributes").write_text("*.txt text eol=crlf\n")
+        (off.repo / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+        (off.repo / "link.txt").unlink()
+        (off.repo / "link.txt").symlink_to("README.md")
+        (off.repo / "run.sh").chmod(0o755)
+        (off.repo / "config").unlink()
+        _write(off.repo / "config" / "neu — über.txt")
+        _remove_tracked_folder(off.repo)
+        _write(off.repo / "dir")
+        _git(off.repo, "add", ".gitattributes", "config", "dir")
+        before = _git(off.repo, "status", "--porcelain")
+
+        assert off.build() is True
+
+        assert "Your uncommitted edits are in stash@{0}" in capsys.readouterr().out
+        _git(off.repo, "stash", "pop", "--index")
+        assert _git(off.repo, "status", "--porcelain") == before
+        assert (off.repo / "dir").read_text(encoding="utf-8") == WORK
+        assert (off.repo / "crlf.txt").read_bytes() == b"one\r\ntwo\r\n"
+
     @pytest.mark.parametrize("kind", [merge_in_progress, detached_commit, rebase_with_autostash])
     def test_build_stops_if_leaving_the_branch_would_lose_work(self, off, kind):
         kind(off, off.repo, "README.md")
@@ -581,6 +890,34 @@ class TestWithoutIsolation:
             off.build()
         assert _git(off.repo, "status") == before
         assert off.builds == 0
+
+
+@pytest.mark.parametrize("to_folder", [True, False])
+def test_gate_with_a_committed_change_from_file_to_folder(world, to_folder):
+    """The gate brings back the old file, and then the new folder. Or the other way round."""
+    _add_folder(world)
+    log = world.repo.parent / "runs.log"
+    world.cfg.test_pattern = "tests/*"
+    new = "README.md/new.txt" if to_folder else "dir"
+    world.cfg.verify_cmd = f"echo run >> '{log}'; test -f {new}"
+
+    def agent(folder):
+        (folder / "tests").mkdir()
+        world.commit(folder, "tests/test_fox.txt")
+        if to_folder:
+            (folder / "README.md").unlink()
+        else:
+            _remove_tracked_folder(folder)
+        _write(folder / new)
+        _git(folder, "add", "-A")
+        _git(folder, "commit", "-q", "-m", "change it")
+
+    world.leave_edits = agent
+    assert world.build() is True
+    assert log.read_text() == "run\n" * 2
+    folder = world.ctx.worktree_dir / BRANCH
+    assert unsaved_work(folder) == []
+    assert (folder / new).read_text(encoding="utf-8") == WORK
 
 
 def test_a_commit_that_the_open_eval_branch_does_not_have_is_kept(tmp_path, monkeypatch):
