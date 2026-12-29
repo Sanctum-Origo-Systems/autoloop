@@ -196,6 +196,8 @@ def test_checkout_branch_says_that_it_is_in_use(tmp_path, capsys):
     repo, worktree = tmp_path / "repo", tmp_path / "worktree"
     for args in (
         ["init", "-q", "-b", "fox", str(repo)],
+        ["-C", str(repo), "config", "user.name", "Jordan Example"],
+        ["-C", str(repo), "config", "user.email", "jordan@example.com"],
         ["-C", str(repo), "commit", "-q", "--allow-empty", "-m", "a"],
         ["-C", str(repo), "worktree", "add", "-q", "--detach", str(worktree)],
     ):
