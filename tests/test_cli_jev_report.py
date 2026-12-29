@@ -306,8 +306,12 @@ def _fake_subprocess_all_ok(calls=None):
     def _fake(cmd, **kw):
         calls.append(cmd)
         stdout = ""
-        if cmd[:2] == ["gh", "pr"]:
+        if cmd[:3] == ["gh", "pr", "list"]:
+            stdout = "[]"
+        elif cmd[:2] == ["gh", "pr"]:
             stdout = "https://github.com/owner/repo/pull/99\n"
+        elif cmd[:3] == ["git", "diff", "--cached"] or cmd[:2] == ["git", "ls-files"]:
+            stdout = "JEV.md\n"
         elif cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
             stdout = "main\n"
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
@@ -326,7 +330,7 @@ def test_jev_report_publish_pr_creates_branch_and_pr(tmp_path, capsys):
     captured = capsys.readouterr()
     assert "PR created:" in captured.out
     cmd_strs = [" ".join(str(a) for a in c) for c in calls]
-    assert any("checkout -b" in s for s in cmd_strs)
+    assert any("worktree add" in s for s in cmd_strs)
     assert any("gh pr create" in s for s in cmd_strs)
 
 

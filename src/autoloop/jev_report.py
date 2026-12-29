@@ -13,6 +13,7 @@ from autoloop.config import AutoLoopConfig, RepoContext, default_branch_name
 from autoloop.jev import GATE_HIGH, GATE_LOW, JEV_POINTS, _in_middle_band, band_for
 from autoloop.jev_log import HUMAN_EDIT_WINDOW_DAYS, human_edited_within, load_run_history
 from autoloop.redact import publishable
+from autoloop.repo_pr import publish_report
 
 MIN_N = 20
 FOOTER_PREFIX = "---\n\n*Generated at "
@@ -1161,106 +1162,23 @@ def _close_superseded_report_prs(ctx: RepoContext, new_pr: int, new_branch: str)
 def _publish_via_pr(
     ctx: RepoContext, jev_path: Path, date: str, cfg: AutoLoopConfig | None = None
 ) -> str:
-    default_branch = default_branch_name(_resolve_cfg(ctx, cfg))
     branch_name = f"{REPORT_BRANCH_PREFIX}{date}"
-    pr_created = False
-    repo_dir = str(ctx.repo_dir)
-    try:
-        result = subprocess.run(
-            ["git", "checkout", "-b", branch_name],
-            capture_output=True,
-            text=True,
-            cwd=repo_dir,
-        )
-    except FileNotFoundError:
-        return "Error: git not found"
-    if result.returncode != 0:
-        return f"Error: could not create branch {branch_name}"
-
-    try:
-        try:
-            result = subprocess.run(
-                ["git", "add", str(jev_path)],
-                capture_output=True,
-                text=True,
-                cwd=repo_dir,
-            )
-        except FileNotFoundError:
-            return "Error: git not found"
-        if result.returncode != 0:
-            return "Error: git add failed"
-
-        commit_msg = f"chore: update jev report ({date})"
-        try:
-            result = subprocess.run(
-                # `--only` leaves out what a person has staged, and keeps it staged.
-                ["git", "commit", "-m", commit_msg, "--only", "--", str(jev_path)],
-                capture_output=True,
-                text=True,
-                cwd=repo_dir,
-            )
-        except FileNotFoundError:
-            return "Error: git not found"
-        if result.returncode != 0:
-            return "Error: git commit failed"
-
-        try:
-            result = subprocess.run(
-                ["git", "push", "-u", "origin", branch_name],
-                capture_output=True,
-                text=True,
-                cwd=repo_dir,
-            )
-        except FileNotFoundError:
-            return "Error: git not found"
-        if result.returncode != 0:
-            return f"Error: git push failed\n{result.stderr}"
-
-        pr_title = f"chore: update jev report ({date})"
-        try:
-            result = subprocess.run(
-                [
-                    "gh",
-                    "pr",
-                    "create",
-                    "--title",
-                    publishable(pr_title),
-                    "--body",
-                    "Automated JEV report update.",
-                ],
-                capture_output=True,
-                text=True,
-                cwd=repo_dir,
-            )
-        except FileNotFoundError:
-            return "Error: gh not found"
-        if result.returncode != 0:
-            return f"Error: PR creation failed\n{result.stderr}"
-
-        pr_created = True
-        pr_url = result.stdout.strip()
-        message = f"PR created: {pr_url}"
-        new_pr = _pr_number_from_url(pr_url)
-        if new_pr is None:
-            note = "Warning: could not parse new PR number; older report PRs left open"
-        else:
-            note = _close_superseded_report_prs(ctx, new_pr, branch_name)
-        return f"{message}\n{note}" if note else message
-    finally:
-        try:
-            subprocess.run(
-                ["git", "checkout", default_branch],
-                capture_output=True,
-                cwd=repo_dir,
-            )
-            if not pr_created:
-                subprocess.run(
-                    ["git", "branch", "-D", branch_name],
-                    capture_output=True,
-                    cwd=repo_dir,
-                )
-        except FileNotFoundError:
-            pass
+    message = publish_report(
+        _resolve_cfg(ctx, cfg),
+        ctx.repo_dir,
+        branch_name,
+        f"chore: update jev report ({date})",
+        "Automated JEV report update.",
+        [jev_path],
+    )
+    if not message.startswith("PR "):
+        return message
+    new_pr = _pr_number_from_url(message)
+    if new_pr is None:
+        note = "Warning: could not parse new PR number; older report PRs left open"
+    else:
+        note = _close_superseded_report_prs(ctx, new_pr, branch_name)
+    return f"{message}\n{note}" if note else message
 
 
 def build_report(

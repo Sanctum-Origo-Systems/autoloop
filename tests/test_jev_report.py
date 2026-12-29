@@ -2468,11 +2468,23 @@ class TestYardstickLabels:
 
 
 NEW_PR_URL = "https://github.com/owner/repo/pull/120\n"
+LIST_REPORT_PRS = ["gh", "pr", "list", "--state"]
 OLDER_REPORT_PRS = [
     {"number": 101, "headRefName": "chore/jev-report-2026-11-25"},
     {"number": 105, "headRefName": "chore/jev-report-2026-11-26"},
     {"number": 106, "headRefName": "chore/eval-2026-11-26"},
 ]
+
+
+def _reply(cmd):
+    """What git and gh print while a changed JEV.md is published from a new branch."""
+    if cmd[:3] == ["git", "diff", "--cached"]:
+        return "JEV.md\n"
+    if cmd[:3] == ["gh", "pr", "create"]:
+        return NEW_PR_URL
+    if cmd[:3] == ["gh", "pr", "list"] and "--head" in cmd:
+        return "[]"
+    return ""
 
 
 def _fake_publish_run(calls, open_prs, *, fail=()):
@@ -2482,22 +2494,22 @@ def _fake_publish_run(calls, open_prs, *, fail=()):
         calls.append(cmd)
         if any(cmd[: len(prefix)] == list(prefix) for prefix in fail):
             return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom")
-        stdout = ""
-        if cmd[:3] == ["gh", "pr", "create"]:
-            stdout = NEW_PR_URL
-        elif cmd[:3] == ["gh", "pr", "list"]:
-            stdout = json.dumps(open_prs)
+        stdout = json.dumps(open_prs) if cmd[:4] == LIST_REPORT_PRS else _reply(cmd)
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
     return _fake
 
 
-def _publish(tmp_path, open_prs, *, fail=()):
+def _publish_with(tmp_path, fake_run):
     ctx = _make_ctx(tmp_path, tmp_path)
+    (tmp_path / "JEV.md").write_text("# JEV Report\n")
+    with patch("autoloop.jev_report.subprocess.run", fake_run):
+        return jev_report._publish_via_pr(ctx, tmp_path / "JEV.md", "2026-11-27")
+
+
+def _publish(tmp_path, open_prs, *, fail=()):
     calls = []
-    with patch("autoloop.jev_report.subprocess.run", _fake_publish_run(calls, open_prs, fail=fail)):
-        result = jev_report._publish_via_pr(ctx, tmp_path / "JEV.md", "2026-11-27")
-    return result, calls
+    return _publish_with(tmp_path, _fake_publish_run(calls, open_prs, fail=fail)), calls
 
 
 def _close_calls(calls):
@@ -2527,13 +2539,14 @@ class TestCloseSupersededReportPrs:
         for cmd in _close_calls(calls):
             assert "--delete-branch" not in cmd and "-d" not in cmd
         assert not any(c[:2] == ["git", "push"] and "--delete" in c for c in calls)
-        assert not any(c[:2] == ["git", "branch"] for c in calls)
+        deleted = [c for c in calls if c[:3] == ["git", "branch", "-D"]]
+        assert deleted == [["git", "branch", "-D", "chore/jev-report-2026-11-27"]]  # its own
 
     def test_no_close_when_pr_create_fails(self, tmp_path):
         result, calls = _publish(tmp_path, OLDER_REPORT_PRS, fail=[("gh", "pr", "create")])
 
         assert result.startswith("Error: PR creation failed")
-        assert not any(c[:3] == ["gh", "pr", "list"] for c in calls)
+        assert not any(c[:4] == LIST_REPORT_PRS for c in calls)
         assert _close_calls(calls) == []
 
     def test_no_close_when_push_fails(self, tmp_path):
@@ -2543,21 +2556,18 @@ class TestCloseSupersededReportPrs:
         assert _close_calls(calls) == []
 
     def test_list_failure_still_reports_pr_created(self, tmp_path):
-        result, calls = _publish(tmp_path, OLDER_REPORT_PRS, fail=[("gh", "pr", "list")])
+        result, calls = _publish(tmp_path, OLDER_REPORT_PRS, fail=[tuple(LIST_REPORT_PRS)])
 
         assert result.startswith("PR created: https://github.com/owner/repo/pull/120")
         assert "Warning: could not list open report PRs" in result
         assert _close_calls(calls) == []
 
     def test_list_bad_json_still_reports_pr_created(self, tmp_path):
-        ctx = _make_ctx(tmp_path, tmp_path)
-
         def fake_run(cmd, **kw):
-            stdout = NEW_PR_URL if cmd[:3] == ["gh", "pr", "create"] else "not json"
+            stdout = "not json" if cmd[:4] == LIST_REPORT_PRS else _reply(cmd)
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
-        with patch("autoloop.jev_report.subprocess.run", fake_run):
-            result = jev_report._publish_via_pr(ctx, tmp_path / "JEV.md", "2026-11-27")
+        result = _publish_with(tmp_path, fake_run)
 
         assert result.startswith("PR created:")
         assert "Warning: could not list open report PRs" in result
@@ -2571,16 +2581,12 @@ class TestCloseSupersededReportPrs:
         assert len(_close_calls(calls)) == 2
 
     def test_gh_missing_on_list_still_reports_pr_created(self, tmp_path):
-        ctx = _make_ctx(tmp_path, tmp_path)
-
         def fake_run(cmd, **kw):
-            if cmd[:3] == ["gh", "pr", "list"]:
+            if cmd[:4] == LIST_REPORT_PRS:
                 raise FileNotFoundError("gh")
-            stdout = NEW_PR_URL if cmd[:3] == ["gh", "pr", "create"] else ""
-            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=_reply(cmd), stderr="")
 
-        with patch("autoloop.jev_report.subprocess.run", fake_run):
-            result = jev_report._publish_via_pr(ctx, tmp_path / "JEV.md", "2026-11-27")
+        result = _publish_with(tmp_path, fake_run)
 
         assert result.startswith("PR created:")
         assert "gh not found" in result
@@ -2604,19 +2610,14 @@ class TestCloseSupersededReportPrs:
         assert result == "PR created: https://github.com/owner/repo/pull/120"
 
     def test_unparseable_pr_url_closes_nothing(self, tmp_path):
-        ctx = _make_ctx(tmp_path, tmp_path)
         calls = []
 
         def fake_run(cmd, **kw):
             calls.append(cmd)
-            if cmd[:3] == ["gh", "pr", "list"]:
-                return subprocess.CompletedProcess(
-                    cmd, 0, stdout=json.dumps(OLDER_REPORT_PRS), stderr=""
-                )
-            return subprocess.CompletedProcess(cmd, 0, stdout="created\n", stderr="")
+            stdout = "created\n" if cmd[:3] == ["gh", "pr", "create"] else _reply(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
-        with patch("autoloop.jev_report.subprocess.run", fake_run):
-            result = jev_report._publish_via_pr(ctx, tmp_path / "JEV.md", "2026-11-27")
+        result = _publish_with(tmp_path, fake_run)
 
         assert result.startswith("PR created: created")
         assert "could not parse new PR number" in result
@@ -2640,13 +2641,9 @@ class TestDefaultBranch:
                 return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="not a symref")
             if cmd[:2] == ["git", "show"]:
                 return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="no JEV.md")
-            stdout = ""
+            stdout = "[]" if cmd[:4] == LIST_REPORT_PRS else _reply(cmd)
             if cmd[:3] == ["git", "rev-parse", "--abbrev-ref"]:
                 stdout = f"{head}\n"
-            elif cmd[:3] == ["gh", "pr", "create"]:
-                stdout = NEW_PR_URL
-            elif cmd[:3] == ["gh", "pr", "list"]:
-                stdout = "[]"
             return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
         with patch("autoloop.jev_report.subprocess.run", fake_run):
@@ -2655,7 +2652,8 @@ class TestDefaultBranch:
 
     def _assert_uses_branch(self, calls, branch, other):
         assert ["git", "show", f"{branch}:JEV.md"] in calls
-        assert ["git", "checkout", branch] in calls
+        (create,) = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+        assert create[create.index("--base") + 1] == branch
         for cmd in calls:
             assert other not in cmd
             assert not any(arg.startswith((f"{other}:", f"origin/{other}")) for arg in cmd)
@@ -2676,7 +2674,7 @@ class TestDefaultBranch:
         calls = self._publish(tmp_path, "main", AutoLoopConfig(default_branch="trunk"))
 
         assert "must be run from the trunk branch" in capsys.readouterr().out
-        assert not [c for c in calls if c[:2] in (["git", "show"], ["git", "checkout"])]
+        assert not [c for c in calls if c[:2] in (["git", "show"], ["git", "worktree"])]
         assert not (tmp_path / "JEV.md").exists()
 
     def test_unchanged_message_names_default_branch(self, tmp_path, capsys):

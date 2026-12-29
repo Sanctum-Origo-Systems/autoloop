@@ -14,10 +14,8 @@ import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 
-from autoloop.config import AutoLoopConfig, RepoContext, default_branch_name, default_branch_ref
-from autoloop.redact import publishable
-from autoloop.unfinished import get_branch_commit, set_aside
-from autoloop.unsaved import GitUnclearError
+from autoloop.config import AutoLoopConfig, RepoContext, default_branch_name
+from autoloop.repo_pr import publish_report
 
 _PR_LIMIT = 500
 
@@ -1376,87 +1374,9 @@ def material_change(new: dict, old: dict) -> bool:
     )
 
 
-MAX_EVAL_BRANCH_SUFFIX = 20
-
-
-def _run(ctx: RepoContext, cmd: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, capture_output=True, text=True, cwd=str(ctx.repo_dir))
-
-
 def _resolve_cfg(ctx: RepoContext, cfg: AutoLoopConfig | None) -> AutoLoopConfig:
     """Return cfg, or defaults rooted at ctx.repo_dir so the default branch is detected there."""
     return cfg or AutoLoopConfig(project_dir=str(ctx.repo_dir))
-
-
-def _eval_branch_action(
-    ctx: RepoContext, branch: str, cfg: AutoLoopConfig | None = None
-) -> tuple[str, str]:
-    """Decide how an eval publish can use `branch`.
-
-    Returns (action, detail): "create" (branch is free), "recreate" (only a stale local
-    copy exists, which is merged into origin/<default branch>), "rename" (only a local copy
-    exists, whose PR is merged or closed, so it can have commits that are nowhere else),
-    "reuse" (it has an open PR; detail is the PR URL), "taken", or "error" (detail is
-    the message).
-    """
-    local = _run(ctx, ["git", "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"])
-    remote = _run(ctx, ["git", "ls-remote", "--heads", "origin", f"refs/heads/{branch}"])
-    on_remote = remote.returncode == 0 and bool((remote.stdout or "").strip())
-
-    listed = _run(
-        ctx, ["gh", "pr", "list", "--head", branch, "--state", "all", "--json", "state,url"]
-    )
-    if listed.returncode != 0:
-        return "error", f"could not list PRs for {branch}\n{listed.stderr}"
-    try:
-        prs = json.loads(listed.stdout or "[]")
-    except json.JSONDecodeError:
-        return "error", f"could not parse PRs for {branch}"
-
-    open_pr = next((p for p in prs if p.get("state") == "OPEN"), None)
-    if open_pr:
-        return "reuse", open_pr.get("url", "")
-    if on_remote:
-        return "taken", ""
-    if local.returncode != 0:
-        return "create", ""
-    base_ref = default_branch_ref(_resolve_cfg(ctx, cfg))
-    merged = _run(ctx, ["git", "merge-base", "--is-ancestor", f"refs/heads/{branch}", base_ref])
-    if merged.returncode == 0:
-        return "recreate", ""
-    return ("rename", "") if prs else ("taken", "")
-
-
-def _choose_eval_branch(
-    ctx: RepoContext, date: str, cfg: AutoLoopConfig | None = None
-) -> tuple[str, str, str]:
-    """Return (branch, action, detail) for the first usable chore/eval-<date>[-N] branch."""
-    base = f"chore/eval-{date}"
-    for n in range(1, MAX_EVAL_BRANCH_SUFFIX + 1):
-        branch = base if n == 1 else f"{base}-{n}"
-        action, detail = _eval_branch_action(ctx, branch, cfg)
-        if action != "taken":
-            return branch, action, detail
-    return base, "error", f"no free branch name for {base}"
-
-
-def _keep_local_commits(ctx: RepoContext, branch: str) -> None:
-    """Rename an old local eval branch, which can have commits that are nowhere else."""
-    name = set_aside(branch, "local", ctx.repo_dir)
-    print(f"Kept the old local branch {branch} as {name}")
-    if name != branch and get_branch_commit(branch, ctx.repo_dir):
-        _run(ctx, ["git", "branch", "-D", branch])  # *name* already had its last commit
-
-
-def _restore_to_head(ctx: RepoContext, paths: list[Path]) -> None:
-    """Reset `paths` to their HEAD version; remove any that HEAD does not track."""
-    for path in paths:
-        rel = path.relative_to(ctx.repo_dir).as_posix()
-        if _run(ctx, ["git", "cat-file", "-e", f"HEAD:{rel}"]).returncode == 0:
-            _run(ctx, ["git", "checkout", "HEAD", "--", rel])
-        else:
-            _run(ctx, ["git", "rm", "--cached", "-q", "--ignore-unmatch", "--", rel])
-            path.unlink(missing_ok=True)
 
 
 def _publish_via_pr(
@@ -1466,113 +1386,15 @@ def _publish_via_pr(
     date: str,
     cfg: AutoLoopConfig | None = None,
 ) -> str:
-    """Commit the snapshot and EVAL.md on an eval branch and open (or update) its PR.
-
-    On failure both files are restored to their HEAD state on the default branch.
-    """
-    cfg = _resolve_cfg(ctx, cfg)
-    default_branch = default_branch_name(cfg)
-    paths = [snapshot_path, eval_path]
-    branch_name = ""
-    created = False
-    published = False
-    try:
-        branch_name, action, detail = _choose_eval_branch(ctx, date, cfg)
-        if action == "error":
-            return f"Error: {detail}"
-
-        if action == "reuse":
-            # The PR branch has its own EVAL.md and snapshot, so the default branch must be
-            # clean to switch.
-            contents = {p: p.read_bytes() for p in paths}
-            _restore_to_head(ctx, paths)
-            result = _run(ctx, ["git", "fetch", "origin", branch_name])
-            if result.returncode != 0:
-                return f"Error: could not fetch {branch_name}\n{result.stderr}"
-            # If the PR's branch already has a staged edit, git switches there and back
-            # without a word, and the edit is no longer staged.
-            diff = ["git", "diff", "--name-only", "--no-renames"]
-            staged = set(_run(ctx, [*diff, "--cached"]).stdout.splitlines())
-            differ = set(_run(ctx, [*diff, "HEAD", "FETCH_HEAD"]).stdout.splitlines())
-            if both := sorted(staged & differ):
-                return (
-                    f"Error: could not check out {branch_name}, which has other versions of "
-                    f"these staged files: {', '.join(both)}\nCommit or unstage them first."
-                )
-            pushed = ["git", "merge-base", "--is-ancestor", f"refs/heads/{branch_name}"]
-            if (
-                get_branch_commit(branch_name, ctx.repo_dir)
-                and _run(ctx, [*pushed, "FETCH_HEAD"]).returncode != 0
-            ):
-                _keep_local_commits(ctx, branch_name)
-            result = _run(ctx, ["git", "checkout", "-B", branch_name, "FETCH_HEAD"])
-            if result.returncode != 0:
-                return f"Error: could not check out {branch_name}"
-            for path, data in contents.items():
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
-        else:
-            if action == "recreate":
-                _run(ctx, ["git", "branch", "-D", branch_name])
-            elif action == "rename":
-                _keep_local_commits(ctx, branch_name)
-            result = _run(ctx, ["git", "checkout", "-b", branch_name])
-            if result.returncode != 0:
-                return f"Error: could not create branch {branch_name}"
-            created = True
-
-        names = [str(snapshot_path), str(eval_path)]
-        result = _run(ctx, ["git", "add", *names])
-        if result.returncode != 0:
-            return "Error: git add failed"
-
-        commit_msg = f"chore: update eval report ({date})"
-        # `--only` leaves out what a person has staged, and keeps it staged.
-        result = _run(ctx, ["git", "commit", "-m", commit_msg, "--only", "--", *names])
-        if result.returncode != 0:
-            return "Error: git commit failed"
-
-        result = _run(ctx, ["git", "push", "-u", "origin", branch_name])
-        if result.returncode != 0:
-            return f"Error: git push failed\n{result.stderr}"
-
-        if action == "reuse":
-            published = True
-            return f"PR updated: {detail}"
-
-        pr_title = f"chore: update eval report ({date})"
-        result = _run(
-            ctx,
-            [
-                "gh",
-                "pr",
-                "create",
-                "--title",
-                publishable(pr_title),
-                "--body",
-                "Automated eval report update.",
-            ],
-        )
-        if result.returncode != 0:
-            return f"Error: PR creation failed\n{result.stderr}"
-
-        published = True
-        return f"PR created: {result.stdout.strip()}"
-    except FileNotFoundError as e:
-        return f"Error: {e.filename or 'git'} not found"
-    except (GitUnclearError, subprocess.CalledProcessError) as e:
-        return f"Error: could not keep the old local branch {branch_name}\n{e}"
-    finally:
-        try:
-            if not published:
-                _restore_to_head(ctx, paths)
-            _run(ctx, ["git", "checkout", default_branch])
-            if not published:
-                _restore_to_head(ctx, paths)
-                if created:
-                    _run(ctx, ["git", "branch", "-D", branch_name])
-        except FileNotFoundError:
-            pass
+    """Move the new snapshot and EVAL.md to a pull request, or to the one already open today."""
+    return publish_report(
+        _resolve_cfg(ctx, cfg),
+        ctx.repo_dir,
+        f"chore/eval-{date}",
+        f"chore: update eval report ({date})",
+        "Automated eval report update.",
+        [snapshot_path, eval_path],
+    )
 
 
 def main(

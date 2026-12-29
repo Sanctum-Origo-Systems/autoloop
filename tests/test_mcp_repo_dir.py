@@ -1152,6 +1152,10 @@ def test_eval_publish_pr(mcp_tools, tmp_path):
         stdout = ""
         if cmd[:3] == ["gh", "pr", "create"]:
             stdout = "https://github.com/owner/repo/pull/55\n"
+        elif cmd[:3] == ["gh", "pr", "list"]:
+            stdout = "[]"
+        elif cmd[:3] == ["git", "diff", "--cached"]:
+            stdout = "EVAL.md\n"
         return type("R", (), {"returncode": 0, "stdout": stdout, "stderr": ""})()
 
     with (
@@ -1163,20 +1167,12 @@ def test_eval_publish_pr(mcp_tools, tmp_path):
     assert "PR created:" in result
     assert "https://github.com/owner/repo/pull/55" in result
 
-    md_path = tmp_path / "EVAL.md"
-    assert md_path.exists()
+    (create,) = [c for c in calls if c[:3] == ["gh", "pr", "create"]]
+    assert create[create.index("--head") + 1].startswith("chore/eval-")
 
-    checkouts = [c for c in calls if c[:3] == ["git", "checkout", "-b"]]
-    assert len(checkouts) == 1
-    assert checkouts[0][3].startswith("chore/eval-")
-
-    snap_adds = [c for c in calls if c[:2] == ["git", "add"]]
-    assert len(snap_adds) == 1
-    assert str(md_path) in snap_adds[0]
-    assert any("eval_snapshots" in arg for arg in snap_adds[0])
-
-    main_checkouts = [c for c in calls if c == ["git", "checkout", "main"]]
-    assert len(main_checkouts) == 1
+    (add,) = [c for c in calls if c[:2] == ["git", "add"]]
+    assert "EVAL.md" in add
+    assert any("eval_snapshots" in arg for arg in add)
 
 
 def test_eval_publish_commits_repo_snapshot_not_data_dir(mcp_tools, tmp_path):
@@ -1210,7 +1206,7 @@ def test_eval_publish_commits_repo_snapshot_not_data_dir(mcp_tools, tmp_path):
     snap_adds = [c for c in calls if c[:2] == ["git", "add"]]
     assert len(snap_adds) == 1
     snap_arg = next(arg for arg in snap_adds[0] if "eval_snapshots" in arg)
-    assert Path(snap_arg).parent == repo_dir.resolve() / "autoloop" / "eval_snapshots"
+    assert Path(snap_arg).parent == Path("autoloop") / "eval_snapshots"
     assert len(list((data_dir / "eval_snapshots").glob("*.json"))) == 1
 
 

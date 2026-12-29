@@ -517,7 +517,7 @@ def main():
             date = current["date"]
 
             if pr:
-                pr_msg = _publish_via_pr(ctx, snap_path, md_path, date)
+                pr_msg = _publish_via_pr(ctx, snap_path, md_path, date, cfg)
                 return result + f"\n\n{pr_msg}"
             else:
                 repo_dir_str = str(ctx.repo_dir)

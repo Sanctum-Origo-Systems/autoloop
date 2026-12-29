@@ -26,11 +26,7 @@ def ctx(tmp_path, monkeypatch):
         (ctx.repo_dir / name).write_text("old\n")
     _git(ctx, "add", ".")
     _git(ctx, "commit", "-q", "-m", "more files")
-    origin = tmp_path / "origin.git"
-    _REAL_RUN(["git", "clone", "-q", "--bare", str(ctx.repo_dir), str(origin)], check=True)
-    _git(ctx, "remote", "add", "origin", str(origin))
-    _git(ctx, "fetch", "-q", "origin")
-    _git(ctx, "branch", "-q", "--set-upstream-to=origin/main")
+    _git(ctx, "push", "-q", "origin", "main")
 
     (ctx.repo_dir / "private.txt").write_text(SECRET)
     (ctx.repo_dir / "edited.txt").write_text(SECRET)
@@ -47,12 +43,14 @@ def _index(ctx):
     return {command: _git(ctx, *command.split()) for command in commands}
 
 
-def _publish(ctx, monkeypatch, report, *, pr=True, open_pr=None, fail_gh=False):
+def _publish(ctx, monkeypatch, report, *, pr=True, open_pr=None, fail_gh=False, gh_exists=True):
     """Run the real command with real git; only `gh` is a stand-in."""
 
     def run(cmd, **kwargs):
         if cmd[0] != "gh":
             return _REAL_RUN(cmd, **kwargs)
+        if not gh_exists:
+            raise FileNotFoundError(2, "No such file or directory", "gh")
         if cmd[:3] == ["gh", "pr", "create"]:
             return subprocess.CompletedProcess(cmd, int(fail_gh), PR_URL + "\n", "no PR today")
         is_open = open_pr and open_pr in cmd
@@ -163,12 +161,14 @@ def test_mcp_publish_without_a_pull_request(ctx, monkeypatch, mcp_tools):  # noq
 def test_staged_edit_of_the_report_itself_is_not_published(ctx, monkeypatch, report):
     (ctx.repo_dir / REPORT_FILES[report][0]).write_text(SECRET)
     _git(ctx, "add", REPORT_FILES[report][0])
+    before = _index(ctx)
 
     _publish(ctx, monkeypatch, report)
 
     files, content = _on_origin(ctx)
     assert list(files.values()) == [REPORT_FILES[report]]
     assert SECRET not in content
+    assert _index(ctx) == before
 
 
 def _open_eval_pr(ctx, base):
@@ -193,7 +193,7 @@ def test_open_pull_request_gets_only_the_report(ctx, monkeypatch, capsys):
     assert _index(ctx) == before
 
 
-def test_staged_files_that_the_open_pull_request_would_unstage(ctx, monkeypatch, capsys):
+def test_staged_files_that_the_open_pull_request_has(ctx, monkeypatch, capsys):
     """Its branch is older than main, and what is staged takes main back to that version."""
     old = _git(ctx, "rev-parse", "main").strip()
     _git(ctx, "stash", "-q")
@@ -209,6 +209,196 @@ def test_staged_files_that_the_open_pull_request_would_unstage(ctx, monkeypatch,
 
     _publish(ctx, monkeypatch, "eval", open_pr=branch)
 
-    assert "staged files: added.txt, edited.txt\nCommit or unstage" in capsys.readouterr().out
-    assert _on_origin(ctx, earlier)[0] == {branch: []}
+    assert f"PR updated: {PR_URL}" in capsys.readouterr().out
+    assert _on_origin(ctx, earlier)[0] == {branch: REPORT_FILES["eval"]}
     assert _index(ctx) == before
+
+
+def test_file_that_became_a_folder_after_the_open_pull_request(clean, monkeypatch, capsys):
+    notes = clean.repo_dir / "notes"
+    notes.write_text("plan\n")
+    _git(clean, "add", "notes")
+    _git(clean, "commit", "-q", "-m", "a file")
+    branch, earlier = _open_eval_pr(clean, "main")
+    _git(clean, "rm", "-q", "notes")
+    notes.mkdir()
+    (notes / "plan.md").write_text("plan\n")
+    _git(clean, "add", "notes")
+    _git(clean, "commit", "-q", "-m", "a folder")
+    (notes / "draft.md").write_text(SECRET)
+    _git(clean, "add", "notes")
+    before = _index(clean)
+
+    _publish(clean, monkeypatch, "eval", open_pr=branch)
+
+    assert f"PR updated: {PR_URL}" in capsys.readouterr().out
+    files, content = _on_origin(clean, earlier)
+    assert files == {branch: REPORT_FILES["eval"]}
+    assert SECRET not in content
+    assert (notes / "draft.md").read_text() == SECRET
+    assert _index(clean) == before
+
+
+def _hook(ctx, text):
+    hook = ctx.repo_dir / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(f"#!/bin/sh\n{text}\n")
+    hook.chmod(0o755)
+
+
+@pytest.mark.parametrize("report", ["eval", "jev"])
+def test_hook_that_stages_every_edit(ctx, monkeypatch, capsys, report):
+    _hook(ctx, "git add -u")
+    before = _index(ctx)
+
+    _publish(ctx, monkeypatch, report)
+
+    assert "PR created:" in capsys.readouterr().out
+    files, content = _on_origin(ctx)
+    assert list(files.values()) == [REPORT_FILES[report]]
+    assert SECRET not in content
+    assert _index(ctx) == before
+
+
+# --- Scheduled runs in a clean checkout ---
+
+
+@pytest.fixture
+def clean(ctx):
+    """The same repo, without anything uncommitted. EVAL.md is tracked and JEV.md is new."""
+    _git(ctx, "stash", "-q")
+    _git(ctx, "stash", "drop", "-q")
+    _git(ctx, "rm", "-q", "JEV.md")
+    _git(ctx, "commit", "-q", "-m", "no JEV.md yet")
+    _git(ctx, "push", "-q", "origin", "main")
+    return ctx
+
+
+def _assert_clean(ctx, branches=("main",)):
+    assert _git(ctx, "status", "--porcelain") == ""
+    assert _git(ctx, "branch", "--format=%(refname:short)").split() == list(branches)
+    assert _git(ctx, "branch", "--show-current").strip() == "main"
+    assert len(_git(ctx, "worktree", "list").splitlines()) == 1
+
+
+@pytest.mark.parametrize("report", ["eval", "jev"])
+def test_formatting_hook_two_runs(clean, monkeypatch, capsys, report):
+    """The hook changes the report and adds it again, as lint-staged does."""
+    name = REPORT_FILES[report][0]
+    _hook(clean, f"echo formatted >> {name}\ngit add {name}")
+
+    _publish(clean, monkeypatch, report)
+
+    assert "PR created:" in capsys.readouterr().out
+    _assert_clean(clean)
+    files, content = _on_origin(clean)
+    ((branch, published),) = files.items()
+    assert published == REPORT_FILES[report]
+    assert content.count("formatted\n") == 1
+
+    _publish(clean, monkeypatch, report, open_pr=branch)
+
+    assert f"PR updated: {PR_URL}" in capsys.readouterr().out
+    _assert_clean(clean)
+    assert _on_origin(clean)[0] == {branch: REPORT_FILES[report]}
+
+
+@pytest.mark.parametrize("report", ["eval", "jev"])
+def test_first_report_ever(clean, monkeypatch, capsys, report):
+    _git(clean, "rm", "-q", "-r", "EVAL.md", "autoloop")
+    _git(clean, "commit", "-q", "-m", "no reports")
+    _git(clean, "push", "-q", "origin", "main")
+
+    _publish(clean, monkeypatch, report)
+
+    assert "PR created:" in capsys.readouterr().out
+    assert list(_on_origin(clean)[0].values()) == [REPORT_FILES[report]]
+    _assert_clean(clean)
+
+
+@pytest.mark.parametrize("report", ["eval", "jev"])
+def test_retry_after_a_refused_push(clean, monkeypatch, capsys, report):
+    hook = clean.repo_dir.parent / "origin.git" / "hooks" / "pre-receive"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    _publish(clean, monkeypatch, report)
+    assert "Error: git push failed\n" in capsys.readouterr().out
+    _assert_clean(clean)
+    hook.unlink()
+
+    _publish(clean, monkeypatch, report)
+
+    assert "PR created:" in capsys.readouterr().out
+    ((branch, files),) = _on_origin(clean)[0].items()
+    assert files == REPORT_FILES[report]
+    assert not branch.endswith("-2")
+    _assert_clean(clean)
+
+
+@pytest.mark.parametrize("report", ["eval", "jev"])
+def test_retry_after_a_failed_pr_create(clean, monkeypatch, capsys, report):
+    """The branch of the first run stays on origin. The next run takes another name."""
+    _publish(clean, monkeypatch, report, fail_gh=True)
+    assert "Error: PR creation failed\nno PR today\n" in capsys.readouterr().out
+    _assert_clean(clean)
+
+    _publish(clean, monkeypatch, report)
+
+    assert "PR created:" in capsys.readouterr().out
+    files = _on_origin(clean)[0]
+    first, second = files
+    assert second == f"{first}-2"
+    assert list(files.values()) == [REPORT_FILES[report]] * 2
+    _assert_clean(clean)
+
+
+@pytest.mark.parametrize("report", ["eval", "jev"])
+def test_leftover_local_branch(clean, monkeypatch, capsys, report):
+    """Earlier versions left one behind after every pull request."""
+    _publish(clean, monkeypatch, report, fail_gh=True)
+    ((branch, _),) = _on_origin(clean)[0].items()
+    _git(clean, "push", "-q", "origin", "--delete", branch)
+    _git(clean, "branch", branch)
+    capsys.readouterr()
+
+    _publish(clean, monkeypatch, report)
+
+    assert "PR created:" in capsys.readouterr().out
+    assert list(_on_origin(clean)[0]) == [f"{branch}-2"]
+    _assert_clean(clean, [branch, "main"])
+
+
+@pytest.mark.parametrize("report", ["eval", "jev"])
+def test_gh_is_missing(clean, monkeypatch, capsys, report):
+    _publish(clean, monkeypatch, report, gh_exists=False)
+
+    assert "Error: gh not found" in capsys.readouterr().out
+    assert _on_origin(clean)[0] == {}
+    _assert_clean(clean)
+
+
+def test_nothing_changed(clean, monkeypatch, capsys):
+    """The report on origin's default branch is the same, but this checkout is behind it."""
+    from autoloop.config import AutoLoopConfig
+    from autoloop.repo_pr import publish_report
+
+    report = clean.repo_dir / "EVAL.md"
+    report.write_text("# New\n")
+    _git(clean, "commit", "-q", "-a", "-m", "new report")
+    _git(clean, "push", "-q", "origin", "main")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda cmd, **kw: (
+            subprocess.CompletedProcess(cmd, 0, "[]", "")
+            if cmd[0] == "gh"
+            else _REAL_RUN(cmd, **kw)
+        ),
+    )
+
+    message = publish_report(AutoLoopConfig(), clean.repo_dir, "chore/x", "t", "b", [report])
+
+    assert message == "No change from origin/main, skipping publish"
+    assert _on_origin(clean)[0] == {}
+    _assert_clean(clean)
