@@ -279,7 +279,8 @@ def test_texts_that_autoloop_reads_back_are_unchanged(monkeypatch, posts):
         "Depends on: #12, #13\nParent issue: #7\nSpec: docs/spec.md#fox\n- [ ] `src/fox.py`\n",
         triage_issues.build_dependency_rewrite_comment(7, [8, 9]),
         triage_issues.build_sub_issue_summary_comment(7, [8, 9]),
-        implement_issue.build_kept_branch_comment(7, "autoloop/7-fox", "0123abcd" * 5),
+        implement_issue.build_timeout_comment(1, 1800),
+        f"- Branch: `autoloop/7-fox`\n- Commit: `{'0123abcd' * 5}`\n",
     ]
     for text in texts:
         assert implement_issue.publishable(text) == text
