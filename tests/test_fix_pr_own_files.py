@@ -4,6 +4,7 @@ Real git repos with a local bare origin. Only gh and Claude are fakes.
 """
 
 import os
+import signal
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -320,10 +321,16 @@ def _kill(*args):
 
 
 def _run_killed(world, findings=None):
-    """Run fix-pr in a process of its own that dies on the way."""
+    """Run fix-pr in a process of its own that dies on the way.
+
+    A fork copies only one thread. pytest's workers have several, so it could wait for a lock
+    forever. The alarm then ends it, and the test fails instead of hanging.
+    """
     pid = os.fork()
     if pid == 0:
         try:
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.alarm(120)
             world.fix(findings)
         finally:
             os._exit(0)
