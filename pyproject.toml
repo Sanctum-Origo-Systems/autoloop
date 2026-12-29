@@ -25,4 +25,9 @@ packages = ["src/autoloop"]
 line-length = 100
 
 [dependency-groups]
-dev = ["pytest", "pyyaml", "ruff"]
+dev = [
+    "pytest",
+    "pytest-xdist>=3.9.0",
+    "pyyaml",
+    "ruff",
+]
