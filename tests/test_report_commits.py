@@ -8,10 +8,12 @@ import pytest
 from autoloop import eval as eval_report
 from autoloop import jev_report
 from tests.test_eval import _REAL_RUN, _git, _make_split_ctx, _setup_publish_day
+from tests.test_mcp_repo_dir import mcp_tools  # noqa: F401
 
 SECRET = "The quick brown fox\n"
 PR_URL = "https://github.com/acme-corp/widget/pull/7"
-SNAPSHOT = "autoloop/eval_snapshots/2026-10-02.json"
+SNAPSHOTS = "autoloop/eval_snapshots"
+SNAPSHOT = f"{SNAPSHOTS}/2026-10-02.json"
 REPORT_FILES = {"eval": ["EVAL.md", SNAPSHOT], "jev": ["JEV.md"]}
 
 
@@ -135,6 +137,23 @@ def test_publish_without_a_pull_request(ctx, monkeypatch, report):
     _publish(ctx, monkeypatch, report, pr=False)
 
     assert _git(ctx, "diff", "--name-only", start, "origin/main").split() == REPORT_FILES[report]
+    assert SECRET not in _on_origin(ctx)[1]
+    assert _git(ctx, "diff", "--cached") == staged
+    assert _git(ctx, "status", "--porcelain") == status
+
+
+def test_mcp_publish_without_a_pull_request(ctx, monkeypatch, mcp_tools):  # noqa: F811
+    staged = _git(ctx, "diff", "--cached")
+    status = _git(ctx, "status", "--porcelain")
+    start = _git(ctx, "rev-parse", "main").strip()
+    monkeypatch.setattr("autoloop.mcp_server.RepoContext", lambda path: ctx)
+
+    result = mcp_tools["autoloop_eval"](publish=True, repo_dir=str(ctx.repo_dir))
+
+    assert "EVAL.md generated and committed" in result
+    files = _git(ctx, "diff", "--name-only", start, "origin/main").split()
+    today = [str(path.relative_to(ctx.repo_dir)) for path in ctx.repo_dir.glob(f"{SNAPSHOTS}/*")]
+    assert files == ["EVAL.md", max(today)]
     assert SECRET not in _on_origin(ctx)[1]
     assert _git(ctx, "diff", "--cached") == staged
     assert _git(ctx, "status", "--porcelain") == status

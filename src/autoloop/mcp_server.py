@@ -536,7 +536,9 @@ def main():
                 commit_msg = f"chore: update eval report ({date})"
                 try:
                     commit = subprocess.run(
-                        ["git", "commit", "-m", commit_msg],
+                        # `--only` leaves out what a person has staged, and keeps it staged.
+                        ["git", "commit", "-m", commit_msg]
+                        + ["--only", "--", str(snap_path), str(md_path)],
                         cwd=repo_dir_str,
                         capture_output=True,
                         text=True,
