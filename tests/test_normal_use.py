@@ -4,6 +4,7 @@ Clean worktrees are still removed, an issue can still be built again, and nothin
 repos with a local bare remote. Only gh, the agent and its reviewer are fakes.
 """
 
+import shutil
 import subprocess
 
 import pytest
@@ -264,29 +265,50 @@ def _never_clean(world) -> None:
 
 
 def _committed_without_its_filter(world) -> None:
-    """Like a large file that was committed without Git LFS."""
+    """Like a large file that was committed without Git LFS, but with a filter for the test."""
     (world.repo / "a.bin").write_text("Fox\n")
     _git(world.repo, "add", "a.bin")
     _git(world.repo, "commit", "-q", "-m", "without the filter")
-    _git(world.repo, "config", "filter.lfs.clean", "tr a-z A-Z")
-    _git(world.repo, "config", "filter.lfs.smudge", "cat")
-    (world.repo / ".gitattributes").write_text("*.bin filter=lfs\n")
+    _git(world.repo, "config", "filter.upper.clean", "tr a-z A-Z")
+    _git(world.repo, "config", "filter.upper.smudge", "cat")
+    (world.repo / ".gitattributes").write_text("*.bin filter=upper\n")
+
+
+HAS_LFS = shutil.which("git-lfs") is not None
+
+
+def _use_lfs(world) -> None:
+    for name in ("clean", "smudge"):
+        _git(world.repo, "config", f"filter.lfs.{name}", f"git-lfs {name} -- %f")
+    _git(world.repo, "config", "filter.lfs.process", "git-lfs filter-process")
+    _git(world.repo, "config", "filter.lfs.required", "true")
+    (world.repo / ".gitattributes").write_text("*.bin filter=lfs diff=lfs merge=lfs -text\n")
+    (world.repo / "a.bin").write_text("fox\n")
+
+
+def _committed_without_lfs(world) -> None:
+    (world.repo / "a.bin").write_text("fox\n")
+    _git(world.repo, "add", "a.bin")
+    _git(world.repo, "commit", "-q", "-m", "without LFS")
+    _use_lfs(world)
 
 
 CONVERSIONS = [
     _use_filter,
     _use_autocrlf,
     _use_autocrlf_with_other_line_ends,
-    _never_clean,
-    _committed_without_its_filter,
 ]
+NEVER_CLEAN = [_never_clean, _committed_without_its_filter]
+if HAS_LFS:  # as on GitHub's runners
+    CONVERSIONS.append(_use_lfs)
+    NEVER_CLEAN.append(_committed_without_lfs)
 
 
-@pytest.mark.parametrize("convert", CONVERSIONS)
+@pytest.mark.parametrize("convert", CONVERSIONS + NEVER_CLEAN)
 class TestConvertedFiles:
     def _set_up(self, world, convert) -> None:
         convert(world)
-        if convert in CONVERSIONS[3:]:  # these have committed a.bin, in the wrong form
+        if convert in NEVER_CLEAN:  # these have committed a.bin, in the wrong form
             _git(world.repo, "add", ".gitattributes")
         else:
             _git(world.repo, "add", ".")
@@ -305,7 +327,7 @@ class TestConvertedFiles:
         world.leave_edits = self._touch
         folder = _build_with_pr(world, "MERGED")
         self._touch(folder)
-        assert self._is_listed(folder) == (convert in CONVERSIONS[3:])
+        assert self._is_listed(folder) == (convert in NEVER_CLEAN)
         _assert_can_be_built_again(world, folder)
         assert not any("leftover" in name for name in world.branches())
         self._touch(folder)
@@ -329,7 +351,7 @@ class TestConvertedFiles:
         assert _build(off, 1) is True
         assert (off.repo / "a.bin").read_bytes() != edited
         # Git refuses to apply a stash to a file that it lists as changed for good.
-        assert "mine" in _git(off.repo, "show", "refs/stash:a.bin").lower()
+        assert "mine" in _git(off.repo, "cat-file", "--filters", "refs/stash:a.bin").lower()
 
 
 class TestFileThatEveryBuildChanges:
