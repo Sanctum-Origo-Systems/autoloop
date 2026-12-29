@@ -191,6 +191,13 @@ class TestSubmoduleThatIsNotCheckedOut:
         self._deinit(worktree)
         assert f"{name}: commits that are not on its remote" in unsaved_work(worktree)
 
+    def test_commit_in_another_worktree_of_the_submodule(self, worktree, submodule):
+        """Its commits are in the submodule's repo, which goes with the worktree."""
+        other = worktree.with_name("other")
+        _git(submodule, "worktree", "add", "-q", "--detach", str(other))
+        _git(other, "commit", "-q", "--allow-empty", "-m", "mine")
+        assert unsaved_work(worktree) == ["libs/objects: commits that are not on its remote"]
+
     def test_folder_deleted_by_hand(self, worktree, submodule):
         (submodule / "s.txt").write_text("staged\n")
         _git(submodule, "add", "s.txt")

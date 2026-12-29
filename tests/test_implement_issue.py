@@ -124,6 +124,7 @@ def _shell_via_subprocess_run(monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_stash(monkeypatch):
     """Most tests here fake git. A test with a real repo puts `stash_edits` back."""
+    monkeypatch.setattr(implement_issue, "save_leftovers", lambda *args: "")
     monkeypatch.setattr(implement_issue, "stash_edits", lambda folder, target: "")
     monkeypatch.setattr(implement_issue, "check_can_switch", lambda folder, target: None)
 
@@ -8656,7 +8657,7 @@ def test_ensure_worktree_path_under_worktree_dir(tmp_path):
 
 def test_reset_worktree_branch_runs_checkout(monkeypatch, tmp_path):
     """reset_worktree_branch cleans up, then runs git checkout -B, all in the worktree."""
-    monkeypatch.setattr(implement_issue, "unsaved_work", lambda folder: [])
+    monkeypatch.setattr(implement_issue, "unsaved_work", lambda *args: [])
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     calls = []
 
@@ -8686,7 +8687,7 @@ def test_resolve_working_dir_off_returns_cwd(monkeypatch, tmp_path):
 
 def test_resolve_working_dir_worktree_returns_worktree_path(monkeypatch, tmp_path):
     """resolve_working_dir creates/reuses worktree when isolation is 'worktree'."""
-    monkeypatch.setattr(implement_issue, "unsaved_work", lambda folder: [])
+    monkeypatch.setattr(implement_issue, "unsaved_work", lambda *args: [])
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path)
     calls = []
@@ -8707,7 +8708,7 @@ def test_resolve_working_dir_worktree_returns_worktree_path(monkeypatch, tmp_pat
 
 def test_resolve_working_dir_worktree_does_not_create_under_cwd(monkeypatch, tmp_path):
     """The worktree path should never be under cwd."""
-    monkeypatch.setattr(implement_issue, "unsaved_work", lambda folder: [])
+    monkeypatch.setattr(implement_issue, "unsaved_work", lambda *args: [])
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     data_dir = tmp_path / "data"
     cwd = tmp_path / "project"

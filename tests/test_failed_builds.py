@@ -364,6 +364,23 @@ class TestMarkedBranchWithAPR:
         world.age_branch(name, 31)
         assert world.prune()[name].removed
 
+    @pytest.mark.parametrize("prs", [["MERGED"], ["OPEN"], ["gh is down"], ["CLOSED"], []])
+    def test_the_comment_names_the_branch_as_the_next_build_does(self, world, prs):
+        """The PR is an older one of this issue, so it doesn't have the new commits."""
+        world.approved = False
+        world.pr_states[BRANCH] = prs
+        world.build()
+        [comment] = world.kept_comments()
+        first = world.last_commit
+        world.build()
+        [name] = [name for name, tip in world.branches().items() if tip == first]
+        usual, exception = comment.split("The exception:")
+        if prs in ([], ["CLOSED"]):
+            assert f"`{name}`" in usual and "30 days" in usual and "-failed-" in name
+        else:
+            assert f"`{name}`" in exception and "never deleted" in exception
+            assert "is open, or was merged without this commit, or GitHub can't" in exception
+
     def test_mark_stays_if_the_branch_cannot_be_renamed(self, world):
         world.approved = False
         world.build()

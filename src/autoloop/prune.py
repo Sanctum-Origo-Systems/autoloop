@@ -424,8 +424,9 @@ def _prune_branch(branch: str, ctx: RepoContext, cfg: AutoLoopConfig, dry_run: b
                 f"{pr_label}, {why}",
                 needs_review=True,
             )
+        what = "leftovers of a build" if "-leftover-" in branch else "failed build"
         pr_label += (
-            f", failed build, #{unfinished_issue} is closed, "
+            f", {what}, #{unfinished_issue} is closed, "
             f"last commit more than {KEEP_FAILED_DAYS} days old"
         )
     if dry_run:

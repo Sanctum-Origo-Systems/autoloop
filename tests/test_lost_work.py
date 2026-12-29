@@ -157,6 +157,17 @@ def submodule_replaced_by_file(world, folder, tracked):
     _write(folder / "sub")
 
 
+def tag_in_submodule(world, folder, tracked):
+    commit_in_submodule(world, folder, tracked)
+    _git(folder / "sub", "tag", "mine-too", "mine")
+    _git(folder / "sub", "branch", "-q", "-D", "mine")
+
+
+def untracked_in_a_worktree_inside(world, folder, tracked):
+    _git(folder, "worktree", "add", "-q", "-b", "inside", str(folder / "inside"), "main")
+    _write(folder / "inside" / "notes.txt")
+
+
 def extra_commit(world, folder, tracked):
     _write(folder / "extra.txt")
     _git(folder, "add", "extra.txt")
@@ -347,6 +358,8 @@ KINDS = [
     assume_unchanged_edit_in_a_sparse_checkout,
     untracked_outside_a_sparse_checkout,
     detached_commit_in_submodule,
+    tag_in_submodule,
+    untracked_in_a_worktree_inside,
     commit_in_deinitialized_submodule,
     detached_commit_in_deinitialized_submodule,
     commit_in_removed_submodule,
@@ -782,7 +795,9 @@ def test_kept_worktree_does_not_stop_the_next_build(world):
 def test_successful_build_says_what_it_left(world, capsys):
     world.leave_edits = lambda folder: _write(folder / "forgotten.txt")
     world.build()
-    assert "The build left unsaved work: forgotten.txt" in capsys.readouterr().out
+    name = f"{BRANCH}-leftover-{world.last_commit[:7]}"
+    assert f"They are on the branch {name}" in capsys.readouterr().out
+    assert _git(world.repo, "show", f"{name}:forgotten.txt") == WORK.strip()
 
 
 class TestWithoutIsolation:
@@ -803,7 +818,7 @@ class TestWithoutIsolation:
         assert off.build() is True
 
         out = capsys.readouterr().out
-        assert "Your uncommitted edits are in stash@{0}" in out
+        assert "The uncommitted edits in this checkout are in stash" in out
         assert _git(off.repo, "stash", "list").count("\n") == 0
         assert _git(off.repo, "log", "--format=%h", "-1", "refs/stash") in out
         # Not part of the build, and not touched by it.
@@ -847,7 +862,7 @@ class TestWithoutIsolation:
         assert [_git(off.repo, *command) for command in commands] == before
         assert _git(off.repo, "stash", "list") == "" and off.builds == 0
         assert _is_there(off)
-        assert "Your uncommitted edits are in" not in capsys.readouterr().out
+        assert "The uncommitted edits in this checkout are in" not in capsys.readouterr().out
 
     def test_ignored_file_in_the_place_of_a_tracked_one(self, off):
         (off.repo / ".git" / "info" / "exclude").write_text(".env\n")
@@ -876,7 +891,7 @@ class TestWithoutIsolation:
 
         assert off.build() is True
 
-        assert "Your uncommitted edits are in stash@{0}" in capsys.readouterr().out
+        assert "The uncommitted edits in this checkout are in stash" in capsys.readouterr().out
         _git(off.repo, "stash", "pop", "--index")
         assert _git(off.repo, "status", "--porcelain") == before
         assert (off.repo / "dir").read_text(encoding="utf-8") == WORK

@@ -42,6 +42,7 @@ from autoloop.edits import (
     keep_detached_commits,
     move_worktree_aside,
     save_edits,
+    save_leftovers,
     stash_edits,
     untracked_files,
 )
@@ -140,7 +141,7 @@ def ensure_worktree(ctx: RepoContext, branch: str) -> Path:
 
 def reset_worktree_branch(worktree_path: Path, branch: str) -> None:
     """Reset a worktree without unsaved work, and its branch, to the default branch."""
-    if work := unsaved_work(worktree_path):
+    if work := unsaved_work(worktree_path, default_branch_ref(cfg)):
         raise UnsavedEditsError(f"{worktree_path} has {describe_unsaved(work)}")
     subprocess.run(["git", "reset", "--hard"], cwd=worktree_path, check=True)
     subprocess.run(["git", "clean", "-fd"], cwd=worktree_path, check=True)
@@ -897,9 +898,8 @@ def make_room_for_build(wt_path: Path, branch: str, issue_number: int, repo_dir:
         except GitUnclearError as exc:
             raise BlockedWorktreeError(str(exc)) from exc
         try:
-            save_edits(
-                wt_path, branch, message=WIP_MESSAGE if is_failed_build else LEFTOVER_MESSAGE
-            )
+            message = WIP_MESSAGE if is_failed_build else LEFTOVER_MESSAGE
+            save_edits(wt_path, branch, message=message, reset_to=default_branch_ref(cfg))
         except UnsavedEditsError as exc:
             aside, number = move_worktree_aside(wt_path, repo_dir)
             print(f"  Moved the edits of an earlier build to {aside}: {exc}")
@@ -2000,7 +2000,7 @@ def ensure_clean_main(repo_dir: Path | None = None):
     """Check out the latest default branch. A person's uncommitted edits go to the stash first."""
     base = default_branch_name(cfg)
     if stash := stash_edits(repo_dir or Path.cwd(), base):
-        print(f"  Your uncommitted edits are in {stash}")
+        print(f"  The uncommitted edits in this checkout are in {stash}")
     subprocess.run(["git", "checkout", base], cwd=repo_dir)
     subprocess.run(["git", "pull", "--ff-only", "origin", base], cwd=repo_dir)
 
@@ -2066,6 +2066,23 @@ def _save_failed_build(
         logging.warning("Uncommitted edits stay in %s: %s", work_dir, exc)
         return KeptCode(folder=work_dir), False
     return KeptCode(edits=edits, only_edits=only_edits and bool(edits)), True
+
+
+def keep_leftovers(
+    branch: str, issue_number: int, work_dir: Path | None, earlier: Set[str] | None
+) -> None:
+    """Save what a finished build left uncommitted, so that it isn't in the way of the next one.
+
+    *earlier* is None in a worktree, and has a person's own untracked files in their checkout.
+    """
+    folder = work_dir or Path.cwd()
+    try:
+        name = save_leftovers(folder, branch, issue_number, earlier)
+    except UnsavedEditsError as exc:
+        logging.warning("What the build left uncommitted stays in %s: %s", folder, exc)
+        return
+    if name:
+        print(f"  The build left changes that it didn't commit. They are on the branch {name}")
 
 
 def leave_build_branch(branch: str, repo_dir: Path | None) -> None:
@@ -2152,7 +2169,10 @@ def build_kept_branch_comment(number: int, branch: str, kept: KeptCode) -> str:
         parts.append(
             f"The next build of this issue starts again and renames the branch to "
             f"`{branch}-failed-{kept.commit[:7]}`. `autoloop prune` deletes it when the issue is "
-            f"closed and its last commit is more than {KEEP_FAILED_DAYS} days old."
+            f"closed and its last commit is more than {KEEP_FAILED_DAYS} days old. The exception: "
+            "if a pull request from this branch is open, or was merged without this commit, or "
+            f"GitHub can't be asked, the new name is `{branch}-local-{kept.commit[:7]}` and the "
+            "branch is never deleted."
         )
     return "\n\n".join(parts)
 
@@ -3181,6 +3201,7 @@ def implement_single_issue(
         if cfg.auto_merge:
             print(f"  Auto-merge: {auto_merge_decision}")
 
+        keep_leftovers(branch, issue["number"], work_dir, earlier_files)
         if not use_worktree:
             leave_build_branch(branch, repo_dir)
 

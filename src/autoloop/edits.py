@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import subprocess
 import tempfile
 from collections.abc import Iterator, Set
 from pathlib import Path
 
+from autoloop.unfinished import mark_unfinished
 from autoloop.unsaved import (
     GitUnclearError,
     commits_on_no_branch,
@@ -16,13 +18,17 @@ from autoloop.unsaved import (
     git_output,
     hidden_edits,
     lock_reason,
+    nested_worktrees,
     operations_in_progress,
-    submodule_commits_on_no_branch,
+    is_bytecode,
+    submodule_commits_at_risk,
+    same_as_index,
     unsaved_work,
 )
 
 WIP_MESSAGE = "wip: uncommitted changes of a failed build"
 LEFTOVER_MESSAGE = "wip: uncommitted changes found before the next build"
+FINISHED_MESSAGE = "wip: uncommitted changes of a finished build"
 STAGED_MESSAGE = "wip: staged changes that were changed again later"
 STASH_MESSAGE = "autoloop: edits in this checkout before a build"
 
@@ -62,13 +68,32 @@ def untracked_files(work_dir: Path) -> set[str]:
     return {name for name in out.split("\0") if name}
 
 
+def _read(function, *args):
+    """Call a function of `unsaved.py`. If git can't say, raise UnsavedEditsError."""
+    try:
+        return function(*args)
+    except (GitUnclearError, OSError, ValueError) as exc:
+        raise UnsavedEditsError(f"git can't read {args[0]}: {exc}") from exc
+
+
+def _changed_files(root: Path) -> set[str]:
+    """Return the tracked files that differ from the last commit in more than what git writes."""
+    changed = set(_names(root, "diff", "--name-only", "--no-renames", "-z", "HEAD"))
+    if not changed:
+        return changed
+    staged = _names(root, "diff", "--cached", "--name-only", "--no-renames", "-z")
+    return changed - _read(same_as_index, root, sorted(changed.difference(staged)))
+
+
 def _find_edits(work_dir: Path, earlier: Set[str] | None) -> tuple[bool, set[str]]:
     """Return whether tracked files changed, and the untracked files that weren't there *earlier*.
 
     *earlier* is None in a worktree of our own, where every file is the build's.
     """
-    changed, _ = _run(["diff", "--quiet", "HEAD"], work_dir, ok=(0, 1))
-    new = untracked_files(work_dir)
+    root = Path(_run(["rev-parse", "--show-toplevel"], work_dir)[1].removesuffix("\n"))
+    changed = _changed_files(root)
+    # A worktree inside stays when git resets this one. `unsaved_work` looks into it.
+    new = untracked_files(root) - {f"{name}/" for name in _read(nested_worktrees, root)}
     if earlier is not None:
         # In a person's checkout. A repo in there can't be saved, but it isn't deleted either.
         new = {name for name in new - earlier if not name.endswith("/")}
@@ -82,18 +107,23 @@ def has_edits(work_dir: Path, earlier: Set[str] | None = None) -> bool:
 
 
 def save_edits(
-    work_dir: Path, branch: str, earlier: Set[str] | None = None, message: str = WIP_MESSAGE
+    work_dir: Path,
+    branch: str,
+    earlier: Set[str] | None = None,
+    message: str = WIP_MESSAGE,
+    reset_to: str | None = None,
 ) -> str:
     """Commit the uncommitted edits in *work_dir* to *branch*, which is checked out there.
 
     Return the commit ID, or "" if there was nothing to save. Ignored files are left out, and no
-    hooks run. Raise UnsavedEditsError if anything is, or may be, left behind.
+    hooks run. Raise UnsavedEditsError if anything is, or may be, left behind. The worktree is removed
+    next, or with *reset_to*, reset to that branch.
     """
     commit = _commit_edits(work_dir, branch, earlier, message)
     # A worktree of our own is removed or reset next. A person's checkout, with *earlier*, isn't.
     if earlier is None:
         root = Path(_run(["rev-parse", "--show-toplevel"], work_dir)[1].removesuffix("\n"))
-        if left := unsaved_work(root):
+        if left := unsaved_work(root, reset_to):
             raise UnsavedEditsError(describe_unsaved(left))
     return commit
 
@@ -161,11 +191,11 @@ def _is_on(folder: Path, setting: str) -> bool:
     return _run(args, folder)[1].strip() == "true"
 
 
-def _commits_at_risk(folder: Path) -> list[str]:
-    """Return the commits on no branch that checking out another branch in *folder* would drop."""
+def _commits_at_risk(folder: Path, target: str) -> list[str]:
+    """Return the commits on no branch that checking out *target* in *folder* would drop."""
     found = commits_on_no_branch(folder)
     if _is_on(folder, "submodule.recurse"):  # then git also moves the submodules
-        found += submodule_commits_on_no_branch(folder)
+        found += submodule_commits_at_risk(folder, target)
     return found
 
 
@@ -240,11 +270,8 @@ def check_can_switch(folder: Path, target: str) -> None:
     folder = Path(_run(["rev-parse", "--show-toplevel"], folder)[1].removesuffix("\n"))
     if found := repos_in_place_of_files(folder, target):
         raise UnsavedEditsError(f"git would delete {describe_names(found)}, a git repo")
-    try:
-        if found := _commits_at_risk(folder):
-            raise UnsavedEditsError(f"{folder} has {describe_names(found)}")
-    except (GitUnclearError, OSError, ValueError) as exc:
-        raise UnsavedEditsError(f"git can't read {folder}: {exc}") from exc
+    if found := _read(_commits_at_risk, folder, target):
+        raise UnsavedEditsError(f"{folder} has {describe_names(found)}")
     changed = ("diff", "--cached", "--name-only", "--no-renames", "-z")
     gone = set(_names(folder, *changed, "--diff-filter=D"))
     folders = {parent for name in gone for parent in _parents(name)}
@@ -264,7 +291,7 @@ def stash_edits(folder: Path, target: str) -> str:
     """
     try:
         folder = Path(git_output(folder, "rev-parse", "--show-toplevel").removesuffix("\n"))
-        if blockers := operations_in_progress(folder) + _commits_at_risk(folder):
+        if blockers := operations_in_progress(folder) + _commits_at_risk(folder, target):
             raise UnsavedEditsError(f"{folder} has {' and '.join(blockers)}")
         # `git stash` overwrites a file marked assume-unchanged with the committed version, and
         # doesn't save it. It leaves files marked skip-worktree alone.
@@ -282,6 +309,12 @@ def stash_edits(folder: Path, target: str) -> str:
         for option in options if hidden else ():
             _run(["update-index", "-z", option, "--stdin"], folder, input="\0".join(hidden))
 
+    if not _changed_files(folder):
+        # Git may still list files that it would write in the same way. It then doesn't switch.
+        if same := _names(folder, "diff", "--name-only", "-z", "HEAD"):
+            paths = "\0".join(f":(top,literal){name}" for name in same)
+            _run(["checkout", "--pathspec-from-file=-", "--pathspec-file-nul"], folder, input=paths)
+        return ""
     before = _newest_stash(folder)
     try:
         try:
@@ -309,16 +342,52 @@ def stash_edits(folder: Path, target: str) -> str:
         try:
             is_stashed = _newest_stash(folder) != before
         except UnsavedEditsError:
-            where = f"Your edits are in {folder} or in its stash: look at git stash list"
+            where = f"The edits are in {folder} or in its stash: look at git stash list"
             raise UnsavedEditsError(f"{exc}. {where}") from exc
         if is_stashed:
-            raise UnsavedEditsError(f"{exc}. Your edits are in stash@{{0}} of {folder}") from exc
+            raise UnsavedEditsError(
+                f"{exc}. The edits are in the newest stash of {folder}"
+            ) from exc
         raise
     if stash == before:
         raise UnsavedEditsError(f"git stash saved nothing, but there are edits in {folder}")
-    return (
-        f'stash@{{0}} ({stash[:7]}, "{STASH_MESSAGE}"). Get them back with: git stash pop --index'
-    )
+    # The number of a stash changes with the next one. `git stash pop` takes only a number.
+    return f"stash {stash[:12]}. Get them back with: git stash apply --index {stash}"
+
+
+def save_leftovers(
+    work_dir: Path, branch: str, issue_number: int, earlier: Set[str] | None = None
+) -> str:
+    """Move what a finished build left uncommitted to a branch of its own. Return its name, or "".
+
+    The branch is called `<branch>-leftover-<last commit of the build>` and has the mark of a failed
+    build, so prune deletes it some time after the issue is closed. The build's own branch stays as
+    it is in the pull request. Raise UnsavedEditsError if something can't be saved. It then stays in
+    *work_dir*.
+    """
+    changed, new = _find_edits(work_dir, earlier)
+    if not changed and all(is_bytecode(name) for name in new):
+        return ""
+    _, head = _run(["symbolic-ref", "--quiet", "HEAD"], work_dir, ok=(0, 1))
+    if head.strip() != f"refs/heads/{branch}":
+        raise UnsavedEditsError(f"{branch} is not checked out")
+    tip = _run(["rev-parse", "HEAD"], work_dir)[1].strip()
+    name = f"{branch}-leftover-{tip[:7]}"
+    _run(["branch", name], work_dir)
+    try:
+        # Both branches have the same commit, so no file changes.
+        _run(["symbolic-ref", "HEAD", f"refs/heads/{name}"], work_dir)
+        mark_unfinished(name, issue_number, work_dir)
+        save_edits(work_dir, name, earlier, FINISHED_MESSAGE)
+        check_can_switch(work_dir, branch)
+    except UnsavedEditsError:
+        # The files are as they were. If there is a commit, it stays on the other branch.
+        _run(["symbolic-ref", "HEAD", f"refs/heads/{branch}"], work_dir)
+        with contextlib.suppress(UnsavedEditsError):
+            _run(["update-ref", "-d", f"refs/heads/{name}", tip], work_dir)
+        raise
+    _run(["checkout", "--quiet", branch], work_dir)
+    return name
 
 
 def keep_detached_commits(folder: Path, branch: str) -> str:

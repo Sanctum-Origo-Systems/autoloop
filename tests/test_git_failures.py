@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from autoloop import implement_issue
-from autoloop.edits import BlockedWorktreeError, UnsavedEditsError
+from autoloop.edits import BlockedWorktreeError, UnsavedEditsError, save_leftovers
 from autoloop.unfinished import mark_unfinished
 from autoloop.unsaved import GitUnclearError
 from tests.test_failed_builds import BRANCH, ISSUE, _git
@@ -98,6 +98,10 @@ def _build_without_isolation(world):
     implement_issue.create_branch(ISSUE, world.repo)
 
 
+def _finish(world):
+    save_leftovers(world.ctx.worktree_dir / BRANCH, BRANCH, 42)
+
+
 def _old_worktree(world, *, marked=False, can_be_saved=True) -> list[str]:
     assert world.build() is True
     world.pr_states[BRANCH] = ["MERGED"]  # and it lacks the next commit
@@ -131,6 +135,7 @@ SCENARIOS = {
         lambda world: _old_worktree(world, can_be_saved=False),
         _rebuild,
     ),
+    "leftovers of a finished build": ("worktree", _old_worktree, _finish),
     "without isolation": ("off", _own_checkout, _build_without_isolation),
 }
 
@@ -162,7 +167,7 @@ def test_each_git_command_fails_once(make_world, monkeypatch, tmp_path, capfd, s
         lost = _find_lost(world, contents)
         assert not lost, f"call {number}, {failed}: {message}"
         output = capfd.readouterr().out + message
-        if "edits are in stash@{0}" in output:
+        if "are in stash" in output or "newest stash" in output:
             stashed = _git(world.repo, "show", "stash@{0}:README.md")
             assert stashed == "tracked edit", failed
         if not failed:

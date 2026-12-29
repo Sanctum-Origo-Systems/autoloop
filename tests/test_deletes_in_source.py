@@ -23,6 +23,8 @@ ALLOWED = {
     ("implement_issue.py", "reset_worktree_branch", "git clean"): "calls unsaved_work first",
     ("implement_issue.py", "mutation_gate", "git checkout --"): "puts the content back afterwards",
     ("implement_issue.py", "_drop_failed_branch", "git branch -D"): "has no commits of its own",
+    ("edits.py", "stash_edits", "git checkout --"): "the files hold what git writes",
+    ("edits.py", "save_leftovers", "git update-ref -d"): f"{OWN}, if it has no commit of its own",
     ("eval.py", "_publish_via_pr", "git branch -D"): f"merged, or {OWN}",
     ("eval.py", "_keep_local_commits", "git branch -D"): "another branch has the last commit",
     (
@@ -78,7 +80,11 @@ def _kinds(node: ast.AST) -> set[str]:
         kinds.add("git reset --hard")
     if _follows(words, "git", "clean"):
         kinds.add("git clean")
-    if "checkout" in words and "--" in words[words.index("checkout") :]:
+    if "update-ref" in words and {"-d", "--delete"} & {*words}:
+        kinds.add("git update-ref -d")
+    if "checkout" in words and {"--", "--pathspec-from-file=-"} & {
+        *words[words.index("checkout") :]
+    }:
         kinds.add("git checkout --")
     if {"checkout", "switch"} & {*words} and {"--force", "-f", "--discard-changes"} & {*words}:
         kinds.add("git checkout --force")
@@ -136,6 +142,8 @@ def test_the_list_has_no_old_entries():
         'subprocess.run(["git", "checkout", "--", "."])',
         'subprocess.run(["git", "checkout", commit, "--"] + files)',
         '_git_output(repo, "checkout", "--force", branch)',
+        '_run(["checkout", "--pathspec-from-file=-"], folder, input=names)',
+        '_run(["git", "update-ref", "-d", ref])',
         '_run(["git", "restore", "."])',
         '_run(["git", "stash", "drop"])',
         "shutil.rmtree(folder)",
