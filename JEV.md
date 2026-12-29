@@ -8,10 +8,10 @@
 
 ```mermaid
 xychart-beta
-    title "Triage: Jev vs Incumbent (n=201 live)"
+    title "Triage: Jev vs Incumbent (n=202 live)"
     x-axis ["Agreed", "Disagreed", "Uncertain (fell back)"]
-    y-axis "Decisions" 0 --> 170
-    bar [29, 3, 169]
+    y-axis "Decisions" 0 --> 171
+    bar [29, 3, 170]
 ```
 
 ```mermaid
@@ -32,16 +32,16 @@ xychart-beta
 
 ## Counts
 
-- **Total entries:** 615
-- **Live entries:** 503
+- **Total entries:** 618
+- **Live entries:** 506
 - **Backfilled entries:** 112
 - **Date range:** 2026-07-17 to 2026-12-28
 
 ## Triage Agreement
 
-- **Agreed:** 29 of 201
-- **Disagreed:** 3 of 201
-- **Uncertain (fell back):** 169 of 201
+- **Agreed:** 29 of 202
+- **Disagreed:** 3 of 202
+- **Uncertain (fell back):** 170 of 202
 - **When confident, agreed:** 29 of 32 — 91% (n=32 live)
 - **Disagreement breakdown:**
   - ready-vs-rejected: 3
@@ -59,7 +59,7 @@ xychart-beta
 | 11/23 | 9 | 0 | 8 | 17 |
 | 12/7 | 5 | 0 | 10 | 15 |
 | 12/21 | 7 | 0 | 36 | 43 |
-| 12/28 | 0 | 0 | 5 | 5 |
+| 12/28 | 0 | 0 | 6 | 6 |
 
 ## Auto-Merge Agreement
 
@@ -193,4 +193,4 @@ xychart-beta
 
 ---
 
-*Generated at 2026-12-28 05:40 UTC*
+*Generated at 2026-12-29 05:40 UTC*

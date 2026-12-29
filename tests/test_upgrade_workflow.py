@@ -474,10 +474,8 @@ def test_repo_from_v0_21_0_end_to_end(repo, commands, monkeypatch, capsys):
         'repo = "acme-corp/widget"\nimpl_model = "claude-old-1"  # Résumé — nicht ändern\n'
         'triage_labels = [\n    "ready",\n    "rejected",\n]\n'
     )
-    job = WORKFLOW_TEMPLATE.partition("  review-queue:\n")
-    unconditional = job[2].partition(f"{CONDITION_LINE}")[2]
-    workflow = f"{job[0]}  review-queue:\n{unconditional}".replace("@main", "@v0.21.0")
-    workflow = workflow.replace("@v0.21.0", "@v0.1.0", 1)
+    workflow = (Path(__file__).parent / "data" / "workflows" / "v0.21.0.yml").read_text()
+    workflow = workflow.replace("@main", "@v0.21.0").replace("@v0.21.0", "@v0.1.0", 1)
     _publish(repo, json.dumps(settings, indent=2), toml, workflow=workflow)
     before = _dirty_checkout(repo)
 

@@ -31,6 +31,7 @@ LEFTOVER_MESSAGE = "wip: uncommitted changes found before the next build"
 FINISHED_MESSAGE = "wip: uncommitted changes of a finished build"
 STAGED_MESSAGE = "wip: staged changes that were changed again later"
 STASH_MESSAGE = "autoloop: edits in this checkout before a build"
+CHECK_MESSAGE = "autoloop: files that the tests changed on the default branch"
 
 
 class UnsavedEditsError(RuntimeError):
@@ -280,7 +281,7 @@ def check_can_switch(folder: Path, target: str) -> None:
         raise UnsavedEditsError(f"git would delete {describe_names(found)}, which isn't committed")
 
 
-def stash_edits(folder: Path, target: str) -> str:
+def stash_edits(folder: Path, target: str, message: str = STASH_MESSAGE) -> str:
     """Put a person's uncommitted edits to tracked files in the stash. Untracked files stay.
 
     The branch *target* is checked out next.
@@ -321,7 +322,7 @@ def stash_edits(folder: Path, target: str) -> str:
             mark("--no-assume-unchanged", "--skip-worktree")
             # This makes the commit of a stash, but changes nothing in the folder.
             try:
-                draft = _run(["stash", "create", STASH_MESSAGE], folder)[1].strip()
+                draft = _run(["stash", "create", message], folder)[1].strip()
             except UnsavedEditsError as exc:
                 raise UnsavedEditsError(
                     f"{exc}. Commit the edits in {folder} first. Nothing was changed"
@@ -333,7 +334,7 @@ def stash_edits(folder: Path, target: str) -> str:
                     f"git stash would delete {describe_names(lost)} without saving it. Commit it "
                     f"or move it out of {folder} first. Nothing was changed"
                 )
-            _run(["stash", "push", "--quiet", "--message", STASH_MESSAGE], folder)
+            _run(["stash", "push", "--quiet", "--message", message], folder)
         finally:
             mark("--no-skip-worktree", "--assume-unchanged")
         stash = _newest_stash(folder)

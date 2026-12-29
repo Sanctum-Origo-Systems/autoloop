@@ -38,11 +38,12 @@ ALLOWED = {
     ("doctor.py", "check_live_probe", "git branch -D"): OWN,
     ("doctor.py", "check_live_probe", "rmtree"): COPY,
     ("mutation_copies.py", "_delete_tree", "rmtree"): COPY,
-    ("mutation_copies.py", "_remove_copy", "git worktree remove"): COPY,
+    ("mutation_copies.py", "remove_temporary_worktree", "git worktree remove"): COPY,
     ("repo_pr.py", "_clean_up", "git worktree remove"): COPY,
     ("repo_pr.py", "_clean_up", "git branch -D"): OWN,
     ("repo_pr.py", "_clean_up", "rmtree"): COPY,
-    ("fix_pr.py", "_handle_rebase", "git checkout --force"): "goes back after a failed rebase",
+    ("private_files.py", "put_back", "rmtree"): "its own copies, after the files are back",
+    ("fix_pr.py", "_put_branch_back", "git checkout --force"): "goes back after a failed rebase",
 }
 
 

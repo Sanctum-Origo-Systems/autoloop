@@ -7,6 +7,10 @@ Detects what's wrong with a PR and applies the appropriate fix:
 - Test failures: Claude fixes the code, verify, commit, push
 - Review findings: Claude addresses them, even when checks are green
 - Combinations: rebase first, then fix checks
+
+The folder can be a person's own checkout. Files that git didn't track before the run are never
+pushed and stay in the folder (see private_files.py). The run doesn't start if tracked files have
+uncommitted edits, or if the branch has commits that aren't on GitHub.
 """
 
 from __future__ import annotations
@@ -15,11 +19,22 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from autoloop.config import default_branch_name, default_branch_ref
+from autoloop.edits import UnsavedEditsError, untracked_files
+from autoloop.private_files import (
+    PrivateFiles,
+    PrivateFilesError,
+    changed_entries,
+    git_checked,
+    shown,
+    staged_entries,
+    tree_entries,
+)
 from autoloop.redact import publishable
 from autoloop.shell import run_shell
 
@@ -48,6 +63,8 @@ CONFLICT_MARKER_RE = re.compile(rb"^(?:<{7,}|\|{7,}|>{7,}|={7})(?: .*)?\r?$", re
 
 COMMENT_PREFIX = "**AutoLoop Fix-PR:**"
 
+KILLED = "An earlier run was killed here, so this can be from Claude."
+
 FIX_CHECKS_PROMPT = """\
 This PR branch has failing checks after rebasing on main. Fix the issues
 described below. Do not change the intent of the code — only fix what's broken.
@@ -56,7 +73,8 @@ Failing checks:
 {errors}
 {findings}
 After fixing, run `{verify_cmd}` and `{lint_cmd}` to confirm everything passes.
-Stage and commit the fixes with message: "{commit_msg}"
+Stage only the files you changed or created, by name, not with `git add -A` or `git add .`.
+Commit the fixes with message: "{commit_msg}"
 Do not run git push.
 """
 
@@ -70,6 +88,7 @@ Review findings:
 
 CHECKS_COMMIT_MSG = "fix: resolve failing checks after rebase"
 FINDINGS_COMMIT_MSG = "fix: address review findings"
+UNFINISHED_COMMIT_MSG = "wip: unfinished changes of a failed fix"
 
 
 @dataclass
@@ -133,9 +152,10 @@ def get_pr_info(pr_number: int, repo: str) -> PrState | None:
     )
 
 
-def checkout_branch(branch: str, repo_dir: Path) -> bool:
+def checkout_branch(branch: str, repo_dir: Path, *, fetch: bool = True) -> bool:
     """Fetch and checkout the PR branch."""
-    subprocess.run(["git", "fetch", "origin", branch], cwd=repo_dir, capture_output=True)
+    if fetch:
+        subprocess.run(["git", "fetch", "origin", branch], cwd=repo_dir, capture_output=True)
     result = subprocess.run(
         ["git", "checkout", branch], cwd=repo_dir, capture_output=True, text=True
     )
@@ -258,14 +278,26 @@ def _code_list(items: list[str]) -> str:
     return ", ".join("`" + item.replace("`", "'") + "`" for item in items)
 
 
-def _check_resolution(before: set[tuple[str, str]], conflicted: list[str], repo_dir: Path) -> str:
+def _check_resolution(
+    before: set[tuple[str, str]],
+    conflicted: list[str],
+    repo_dir: Path,
+    private: PrivateFiles | None = None,
+) -> str:
     """Return why a staged resolution must be refused, or "" if it is acceptable.
+
+    The answer is posted, so private files are only counted in it. Their names are printed.
 
     `before` is the snapshot taken at the stop. Marker-like lines that a side already had,
     such as a heading underline, are not leftovers.
     """
     after = _snapshot(repo_dir)
     unrelated = sorted({path for path, _ in before ^ after} - set(conflicted))
+    if hidden := [path for path in unrelated if private and private.has(path)]:
+        print(f"  Claude added files that are not part of the fix: {shown(hidden)}")
+        others = [path for path in unrelated if path not in hidden]
+        listed = [f"{len(hidden)} untracked file(s)", *([_code_list(others)] if others else [])]
+        return f"the resolution changed files that were not conflicted: {', '.join(listed)}"
     if unrelated:
         return f"the resolution changed files that were not conflicted: {_code_list(unrelated)}"
     marked = [
@@ -403,11 +435,171 @@ def has_staged_changes(repo_dir: Path) -> bool:
     return bool(result.stdout.strip())
 
 
-def commit_fixes(repo_dir: Path) -> bool:
-    """Stage all changes and commit."""
-    subprocess.run(["git", "add", "-A"], cwd=repo_dir, capture_output=True)
+def _edited_tracked_files(repo_dir: Path) -> list[str]:
+    """Return the tracked files with uncommitted edits, staged or not."""
+    output = git_checked(
+        repo_dir, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=dirty", "HEAD"
+    )
+    return [name for name in output.split("\0") if name]
+
+
+def _operation_in_progress(repo_dir: Path) -> str:
+    """Return what git is in the middle of, such as "rebase", or ""."""
+    if _rebase_in_progress(repo_dir):
+        return "rebase"
+    for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+        path = _git_output(repo_dir, "rev-parse", "--git-path", name).strip()
+        if path and (repo_dir / path).exists():
+            return name.removesuffix("_HEAD").lower().replace("_", "-")
+    return ""
+
+
+def _new_commits(repo_dir: Path, *revisions: str) -> list[str]:
+    """Return the commits in *revisions* that aren't on the remote."""
+    return git_checked(repo_dir, "rev-list", *revisions, "--not", "--remotes=origin").split()
+
+
+def _describe_commits(repo_dir: Path, commits: list[str], limit: int = 5) -> str:
+    """Return the short ID and subject of the first commits, one per line, for a message."""
+    log = _git_output(
+        repo_dir,
+        *("log", "--no-walk=unsorted", "--no-show-signature", "--format=    %h %s"),
+        *commits[:limit],
+    ).rstrip()
+    return log + (f"\n    and {len(commits) - limit} more" if len(commits) > limit else "")
+
+
+def _checked_commit_key(branch: str) -> str:
+    """Return the git setting with the last commit of a failed run that is safe to push later."""
+    return f"branch.{branch}.autoloopFixPr"
+
+
+def _uncommitted_work(repo_dir: Path, private: PrivateFiles) -> str:
+    """Return why the run must not start because of what is uncommitted, or ""."""
+    killed = private.is_leftover
+    if operation := _operation_in_progress(repo_dir):
+        text = f"  A {operation} is in progress in {repo_dir}. Finish or abort it, then try again."
+        if killed:
+            text += f"\n  {KILLED} Copies of your untracked files are in {private.store}."
+        return text
+    if edited := _edited_tracked_files(repo_dir):
+        text = f"  Uncommitted edits in {repo_dir}: {shown(edited, 3)}\n"
+        if killed:
+            return (
+                f"{text}  {KILLED}\n"
+                "  `git restore --staged .` takes new files out of the index and keeps them in the"
+                " folder. Then commit, stash or undo the edits, and try again."
+            )
+        return (
+            f"{text}  They would end up in the pull request. Commit or stash them, then try again."
+        )
+    return ""
+
+
+def _unpublished_work(repo_dir: Path, branch: str, private: PrivateFiles) -> str:
+    """Return why the run must not start because of commits or untracked files, or "".
+
+    Commits that aren't on the remote aren't from this run. They are somebody's own work, or were
+    left by a run that was killed before it could take private files out of them.
+    """
+    ref = f"refs/heads/{branch}"
+    local = git_checked(repo_dir, "for-each-ref", "--format=%(objectname)", ref).strip()
+    checked = _git_output(repo_dir, "config", "--get", _checked_commit_key(branch)).strip()
+    commits = _new_commits(repo_dir, ref) if local and local != checked else []
+    if saved := private.saved_names():
+        # Left by a run that was killed. Switching away from a commit deletes its files.
+        at_head = _new_commits(repo_dir, "HEAD")
+        if saved.intersection(path for path, _, _ in changed_entries(repo_dir, at_head)):
+            commits = list(dict.fromkeys(at_head + commits))
+    if commits:
+        text = (
+            f"  Commits in {repo_dir} that are not on GitHub:\n"
+            f"{_describe_commits(repo_dir, commits)}\n"
+            "  They can contain private files, so nothing is pushed. Look at them with"
+            " `git show --stat <commit>`.\n"
+            "  If they belong in the pull request, push them yourself. To drop them, run"
+        )
+        if private.is_leftover:
+            return (
+                f"{text} `git checkout -B {branch} origin/{branch}`.\n  {KILLED} Copies of your"
+                f" untracked files are in {private.store}. The next run puts back what is gone."
+            )
+        return f"{text} `git reset origin/{branch}` on {branch}, which keeps their files."
+
+    target = local or f"refs/remotes/origin/{branch}"
+    names = private.names and private.in_the_way(tree_entries(repo_dir, target), same_is_fine=True)
+    if names:
+        return (
+            f"  Untracked files in {repo_dir} that the pull request has too: {shown(names)}\n"
+            "  They would be overwritten. Move them away, then try again."
+        )
+    return ""
+
+
+def _submodules(repo_dir: Path, *commits: str) -> set[str]:
+    """Return the paths at which one of the commits has a submodule."""
+    entries = (entry for commit in commits for entry in tree_entries(repo_dir, commit))
+    return {path for path, mode, _ in entries if mode == "160000"}
+
+
+def _files_of_rebase(repo_dir: Path, cfg: AutoLoopConfig) -> list[tuple[str, str, str]]:
+    """Return every file that a rebase on the default branch may write into the folder."""
+    onto = default_branch_ref(cfg)
+    commits = git_checked(repo_dir, "rev-list", "HEAD", "--not", onto).split()
+    return tree_entries(repo_dir, onto) + changed_entries(repo_dir, commits)
+
+
+def _take_out_of_commits(repo_dir: Path, start: str, private: PrivateFiles) -> list[str]:
+    """Take private files out of the index and of the commits made since *start*.
+
+    Claude commits by itself, and can add too much. If a private file is in any of the commits, also
+    in one that a later commit undoes, the commits since *start* become one. The files stay in the
+    folder. Returns the names under which private files were added.
+    """
+    commits = _new_commits(repo_dir, "HEAD", f"^{start}")
+    leaked = private.find(changed_entries(repo_dir, commits))
+    base, message = "HEAD", ""
+    if leaked:
+        message = _git_output(repo_dir, "log", "-1", "--format=%B", commits[-1]).strip()
+        git_checked(repo_dir, "reset", "--soft", start)
+        base = start
+    staged = private.find(staged_entries(repo_dir, base))
+    if staged:
+        tree = {path: (mode, blob) for path, mode, blob in tree_entries(repo_dir, base)}
+        private.set_in_index({path for path, _ in staged}, tree)
+    if any(path in message for path, _ in leaked):
+        message = ""  # the name of a private file can be private too
+    if leaked and git_checked(repo_dir, "diff", "--cached", "--name-only"):
+        # These changes were committed before, so they passed the hooks.
+        git_checked(
+            repo_dir, "commit", "--quiet", "--no-verify", "-m", message or CHECKS_COMMIT_MSG
+        )
+    return sorted({path for path, _ in leaked | staged})
+
+
+def _checked_commit(repo_dir: Path, branch: str, private: PrivateFiles) -> str:
+    """Return the commit of the branch, after a look at every commit that a push would take along."""
+    ref = f"refs/heads/{branch}"
+    commit = git_checked(repo_dir, "rev-parse", ref).strip()
+    if leaked := private.find(changed_entries(repo_dir, _new_commits(repo_dir, commit))):
+        names = shown(path for path, _ in leaked)
+        raise PrivateFilesError(f"private files are in the commits: {names}")
+    return commit
+
+
+def commit_fixes(
+    repo_dir: Path, new_files: Collection[str] = (), message: str = "", *, hooks: bool = True
+) -> bool:
+    """Commit the changes to tracked files, and *new_files*. Returns False if there are none."""
+    subprocess.run(["git", "add", "--update", ":/"], cwd=repo_dir, capture_output=True)
+    if new_files:
+        git_checked(
+            repo_dir,
+            *("add", "--pathspec-from-file=-", "--pathspec-file-nul"),
+            input="\0".join(f":(top,literal){name}" for name in new_files),
+        )
     result = subprocess.run(
-        ["git", "commit", "-m", CHECKS_COMMIT_MSG],
+        ["git", "commit", "-m", message or CHECKS_COMMIT_MSG, *([] if hooks else ["--no-verify"])],
         cwd=repo_dir,
         capture_output=True,
         text=True,
@@ -415,10 +607,17 @@ def commit_fixes(repo_dir: Path) -> bool:
     return result.returncode == 0
 
 
-def force_push(branch: str, repo_dir: Path) -> bool:
-    """Force-push the rebased branch."""
+def _new_files(repo_dir: Path, private: PrivateFiles) -> list[str]:
+    """Return the files that the run made. A repo inside, with a slash at the end, can't be added."""
+    names = untracked_files(repo_dir)
+    return sorted(name for name in names if not name.endswith("/") and not private.has(name))
+
+
+def force_push(branch: str, repo_dir: Path, commit: str = "") -> bool:
+    """Force-push the rebased branch, or exactly *commit* to it."""
+    refspec = f"{commit}:refs/heads/{branch}" if commit else branch
     result = subprocess.run(
-        ["git", "push", "--force-with-lease", "origin", branch],
+        ["git", "push", "--force-with-lease", "origin", refspec],
         cwd=repo_dir,
         capture_output=True,
         text=True,
@@ -444,7 +643,12 @@ def restore_main(repo_dir: Path, cfg: AutoLoopConfig) -> None:
     subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir, capture_output=True)
 
 
-def _resolve_stop(conflicted: list[str], cfg: AutoLoopConfig, repo_dir: Path) -> str:
+def _resolve_stop(
+    conflicted: list[str],
+    cfg: AutoLoopConfig,
+    repo_dir: Path,
+    private: PrivateFiles | None = None,
+) -> str:
     """Have Claude resolve one conflict stop. Returns why it was refused, or ""."""
     head = _git_output(repo_dir, "rev-parse", "HEAD")
     before = _snapshot(repo_dir)
@@ -453,18 +657,24 @@ def _resolve_stop(conflicted: list[str], cfg: AutoLoopConfig, repo_dir: Path) ->
     elif _git_output(repo_dir, "rev-parse", "HEAD") != head:
         problem = "Claude moved the rebase on by itself, so its resolution could not be checked"
     else:
-        problem = _check_resolution(before, conflicted, repo_dir)
+        problem = _check_resolution(before, conflicted, repo_dir, private)
 
     if problem:
         # Aborting removes only staged files. A leftover untracked one could be committed by
         # the next run.
-        created = [path for path, state in _snapshot(repo_dir) - before if state == "??"]
+        created = [
+            path
+            for path, state in _snapshot(repo_dir) - before
+            if state == "??" and not (private and private.has(path))
+        ]
         if created:
             _git_output(repo_dir, "add", "--", *(f":(top,literal){path}" for path in created))
     return problem
 
 
-def _rebase_with_claude(cfg: AutoLoopConfig, repo_dir: Path) -> str:
+def _rebase_with_claude(
+    cfg: AutoLoopConfig, repo_dir: Path, private: PrivateFiles | None = None
+) -> str:
     """Rebase on main, resolving each conflict stop. Returns why it failed, or ""."""
     clean, conflicted = rebase_on_main(repo_dir, cfg)
     if clean:
@@ -482,7 +692,7 @@ def _rebase_with_claude(cfg: AutoLoopConfig, repo_dir: Path) -> str:
             problem = f"more than {MAX_REBASE_STOPS} commits conflict"
         else:
             print("  Resolving with Claude...")
-            problem = _resolve_stop(conflicted, cfg, repo_dir)
+            problem = _resolve_stop(conflicted, cfg, repo_dir, private)
         if not problem:
             if continue_rebase(repo_dir):
                 print("  Conflicts resolved.")
@@ -501,7 +711,25 @@ def _branch_and_commit(repo_dir: Path) -> tuple[str, str]:
     return branch, _git_output(repo_dir, "rev-parse", "HEAD").strip()
 
 
-def _handle_rebase(cfg: AutoLoopConfig, repo_dir: Path, problems: list[str] | None = None) -> bool:
+def _put_branch_back(
+    repo_dir: Path, branch: str, commit: str, private: PrivateFiles | None = None
+) -> None:
+    """End a rebase, and put the branch back as it was. Private files stay in the folder."""
+    if private:
+        # Both steps below delete what is in the index and not in the commit.
+        private.unstage()
+    abort_rebase(repo_dir)
+    # Aborting does nothing if Claude finished or quit the rebase itself.
+    if _branch_and_commit(repo_dir) != (branch, commit):
+        _git_output(repo_dir, "checkout", "--force", "-B", branch, commit)
+
+
+def _handle_rebase(
+    cfg: AutoLoopConfig,
+    repo_dir: Path,
+    problems: list[str] | None = None,
+    private: PrivateFiles | None = None,
+) -> bool:
     """Rebase on main, resolving conflicts if needed. Returns True on success.
 
     On failure the branch is put back as it was, and the reason is printed and added to
@@ -510,14 +738,11 @@ def _handle_rebase(cfg: AutoLoopConfig, repo_dir: Path, problems: list[str] | No
     original = _branch_and_commit(repo_dir)
     problem = "Rebase interrupted."
     try:
-        problem = _rebase_with_claude(cfg, repo_dir)
+        problem = _rebase_with_claude(cfg, repo_dir, private)
     finally:
         if problem:
             print(f"  {problem} Aborting.")
-            abort_rebase(repo_dir)
-            # Aborting does nothing if Claude finished or quit the rebase itself.
-            if _branch_and_commit(repo_dir) != original:
-                _git_output(repo_dir, "checkout", "--force", "-B", *original)
+            _put_branch_back(repo_dir, *original, private)
     if problem and problems is not None:
         problems.append(problem)
     return not problem
@@ -596,35 +821,100 @@ def fix_pr(
 
     print(f"  Branch: {pr.branch}")
 
-    if not checkout_branch(pr.branch, repo_dir):
-        print(f"  Could not checkout branch {pr.branch}.")
-        post_pr_comment(
-            pr_number,
-            cfg.repo,
-            f"{COMMENT_PREFIX} Failed — could not checkout branch `{pr.branch}`.",
-        )
+    # Nothing has been changed yet, so everything uncommitted here is somebody's own work.
+    try:
+        private = PrivateFiles(repo_dir)
+    except (RuntimeError, OSError) as exc:
+        print(f"  Could not tell what is uncommitted in {repo_dir}: {exc}")
         return False
+    try:
+        return _fix_in_folder(repo_dir, pr, cfg, findings, private)
+    finally:
+        private.close()
+
+
+def _prepare(repo_dir: Path, pr: PrState, private: PrivateFiles) -> str | None:
+    """Look for everything that stops the run, and make a second copy of the private files.
+
+    Returns the reason, "" to go on, or None if the branch can't be fetched. A reason is printed,
+    but not posted, because a file name can be private too.
+    """
+    private.restore()  # from the copy of a run that was killed
+    if reason := _uncommitted_work(repo_dir, private):
+        return reason
+    refspec = f"+refs/heads/{pr.branch}:refs/remotes/origin/{pr.branch}"
+    result = subprocess.run(["git", "fetch", "origin", refspec], cwd=repo_dir, capture_output=True)
+    if result.returncode != 0:
+        return None
+    if reason := _unpublished_work(repo_dir, pr.branch, private):
+        return reason
+    private.put_back()
+    private.save()
+    return ""
+
+
+def _fix_in_folder(
+    repo_dir: Path, pr: PrState, cfg: AutoLoopConfig, findings: str, private: PrivateFiles
+) -> bool:
+    """Fix the PR in *repo_dir*, and leave the folder as it was."""
+
+    def comment(text: str) -> None:
+        post_pr_comment(pr.number, cfg.repo, f"{COMMENT_PREFIX} {text}")
 
     try:
+        reason = _prepare(repo_dir, pr, private)
+    except (RuntimeError, OSError) as exc:
+        print(f"  Could not tell what is uncommitted in {repo_dir}: {exc}")
+        return False
+    if reason:
+        print(reason)
+        if cfg.implement_isolation == "worktree":
+            # Nobody looks into AutoLoop's own worktree, and often not at the output either.
+            comment(
+                "Stopped before it changed anything. The worktree of this branch has changes or"
+                " commits that are not on GitHub, or files in the way. Run"
+                f" `autoloop fix-pr {pr.number}` where AutoLoop runs: it lists them, and says what"
+                " to do."
+            )
+        return False
+
+    original: tuple[str, str] | None = None
+    start = ""
+    try:
+        if reason is None or not checkout_branch(pr.branch, repo_dir, fetch=False):
+            print(f"  Could not checkout branch {pr.branch}.")
+            comment(f"Failed — could not checkout branch `{pr.branch}`.")
+            return False
+        original = _branch_and_commit(repo_dir)
+        private.refresh()
+
         update_main(repo_dir, cfg)
         actions: list[str] = []
         needs_rebase = is_behind_main(pr.branch, repo_dir, cfg)
-        needs_check_fix = bool(pr.failing_checks)
+        # What a failed run left on the branch has to be checked and pushed too.
+        needs_check_fix = bool(pr.failing_checks or _new_commits(repo_dir, "HEAD"))
 
         if not needs_rebase and not needs_check_fix and not findings:
             print("  PR is up-to-date and checks pass. Nothing to fix.")
-            restore_main(repo_dir, cfg)
             return True
 
+        private.links = _submodules(repo_dir, "HEAD", default_branch_ref(cfg))
+        private.branch_files = {path for path, _, _ in tree_entries(repo_dir, "HEAD")}
         if needs_rebase:
             print(f"  Branch is behind main.{' Has conflicts.' if pr.has_conflicts else ''}")
+            failed = f"Failed — could not rebase branch `{pr.branch}` on main."
+            files = _files_of_rebase(repo_dir, cfg) if private.names else []
+            private.branch_files.update(path for path, _, _ in files)
+            if names := private.in_the_way(files):
+                print(f"  A rebase would overwrite untracked files in {repo_dir}: {shown(names)}")
+                print("  Move them away, then try again.")
+                comment(f"{failed} Untracked files in the folder are in the way.")
+                return False
             problems: list[str] = []
-            if not _handle_rebase(cfg, repo_dir, problems):
-                msg = f"{COMMENT_PREFIX} Failed — could not rebase branch `{pr.branch}` on main."
+            if not _handle_rebase(cfg, repo_dir, problems, private):
                 if pr.has_conflicts:
-                    msg += " Merge conflicts could not be resolved automatically."
-                post_pr_comment(pr_number, cfg.repo, " ".join([msg, *problems]))
-                restore_main(repo_dir, cfg)
+                    failed += " Merge conflicts could not be resolved automatically."
+                comment(" ".join([failed, *problems]))
                 return False
             actions.append(
                 "resolved merge conflicts and rebased on main"
@@ -633,19 +923,19 @@ def fix_pr(
             )
 
         print("  Running checks...")
-        if not _handle_checks(cfg, repo_dir, findings):
+        start = git_checked(repo_dir, "rev-parse", "HEAD").strip()
+        checks_pass = _handle_checks(cfg, repo_dir, findings)
+        if _is_elsewhere(repo_dir, original[0]):
+            raise RuntimeError(f"Claude left branch `{pr.branch}`, or something on it unfinished")
+        taken = _take_out_of_commits(repo_dir, start, private)
+        if not checks_pass:
             failing = ", ".join(pr.failing_checks) if pr.failing_checks else "lint/tests"
-            reason = (
+            failure = (
                 "could not address review findings"
                 if findings
                 else f"could not fix failing checks ({failing})"
             )
-            post_pr_comment(
-                pr_number,
-                cfg.repo,
-                f"{COMMENT_PREFIX} Failed — {reason}. Manual intervention required.",
-            )
-            restore_main(repo_dir, cfg)
+            comment(f"Failed — {failure}. Manual intervention required.")
             return False
 
         if findings:
@@ -653,34 +943,117 @@ def fix_pr(
 
         if has_staged_changes(repo_dir):
             print("  Committing fixes...")
-            commit_fixes(repo_dir)
-            actions.append("fixed failing checks")
+            if commit_fixes(repo_dir, _new_files(repo_dir, private)):
+                actions.append("fixed failing checks")
+                taken += _take_out_of_commits(repo_dir, start, private)
+            elif staged_entries(repo_dir):
+                raise RuntimeError("git refused to commit the fix, maybe because of a hook")
+        if taken:
+            print(f"  Left files out that git didn't track before: {shown(taken)}")
+        left_out = {path for path in taken if private.is_needed(path)}
+        if not git_checked(repo_dir, "diff", "--name-only", start, "HEAD"):
+            left_out |= private.changed_and_not_ignored()
+            if taken or left_out:
+                print("  Nothing else was changed, so there is no fix to push.")
+                comment(
+                    "Failed — the only changes were to files that git doesn't track, so there is"
+                    " no fix to push. Manual intervention required."
+                )
+                return False
 
         print("  Pushing...")
-        if not force_push(pr.branch, repo_dir):
+        commit = _checked_commit(repo_dir, pr.branch, private)
+        if not force_push(pr.branch, repo_dir, commit):
             print("  Push failed.")
-            post_pr_comment(
-                pr_number,
-                cfg.repo,
-                f"{COMMENT_PREFIX} Failed — force push to `{pr.branch}` was rejected.",
-            )
-            restore_main(repo_dir, cfg)
+            comment(f"Failed — force push to `{pr.branch}` was rejected.")
             return False
 
         summary = ", ".join(actions) if actions else "verified clean"
-        post_pr_comment(
-            pr_number,
-            cfg.repo,
-            f"{COMMENT_PREFIX} Successfully {summary}. CI should pass now.",
-        )
-        print(f"  PR #{pr_number} fixed and pushed.")
-        restore_main(repo_dir, cfg)
+        note = ""
+        if left_out:
+            note = (
+                f" {len(left_out)} new file(s) were left out, because they or their content were"
+                " there before, and git didn't track them. If CI fails, add them by hand."
+            )
+        comment(f"Successfully {summary}. CI should pass now.{note}")
+        print(f"  PR #{pr.number} fixed and pushed.")
         return True
     except Exception as exc:
-        post_pr_comment(
-            pr_number,
-            cfg.repo,
-            f"{COMMENT_PREFIX} Failed — unexpected error: {exc}",
-        )
-        restore_main(repo_dir, cfg)
+        print(f"  Unexpected error: {exc}")
+        is_public = not isinstance(exc, (PrivateFilesError, UnsavedEditsError))
+        shown_error = exc if is_public else "a git command failed. The output of the run says more."
+        comment(f"Failed — unexpected error: {shown_error}")
         return False
+    finally:
+        _finish(cfg, repo_dir, original, start, private)
+
+
+def _is_elsewhere(repo_dir: Path, branch: str) -> bool:
+    """True if another branch or no branch is checked out, or git is in the middle of something."""
+    return _branch_and_commit(repo_dir)[0] != branch or bool(_operation_in_progress(repo_dir))
+
+
+def _finish(
+    cfg: AutoLoopConfig,
+    repo_dir: Path,
+    original: tuple[str, str] | None,
+    start: str,
+    private: PrivateFiles,
+) -> None:
+    """Return to the default branch, with every private file in the folder and in no commit.
+
+    *original* is the branch with its commit from before the run, or None if it wasn't checked out.
+    The changes of a failed run stay on the branch for the next one, if they are safe to push.
+    """
+    try:
+        if original:
+            try:
+                _check_branch(repo_dir, original[0], start, private)
+            except (RuntimeError, OSError) as exc:
+                print(f"  Putting {original[0]} back as it was before the run: {exc}")
+                _put_branch_back(repo_dir, *original, private)
+                if _branch_and_commit(repo_dir) != original:
+                    raise PrivateFilesError(f"{original[0]} could not be put back") from exc
+            _leave_branch(cfg, repo_dir, private)
+        private.put_back()
+    except (RuntimeError, OSError) as exc:
+        print(f"  Could not clean up in {repo_dir}: {exc}")
+        if private.store.exists():
+            print(f"  Copies of the untracked files are in {private.store}.")
+        try:
+            private.restore()
+        except (RuntimeError, OSError) as error:
+            print(f"  {error}")
+
+
+def _check_branch(repo_dir: Path, branch: str, start: str, private: PrivateFiles) -> None:
+    """Take private files out of the index and the branch, and note that it is safe to push."""
+    if _is_elsewhere(repo_dir, branch):
+        raise PrivateFilesError("it is not checked out any more, or something is unfinished")
+    if start:
+        _take_out_of_commits(repo_dir, start, private)
+        new_files = _new_files(repo_dir, private)
+        if new_files or _edited_tracked_files(repo_dir):
+            # Uncommitted, they would stop the next run. Hooks may be why they are not committed.
+            print(f"  The unfinished changes are in a commit on {branch}, for the next run.")
+            commit_fixes(repo_dir, new_files, UNFINISHED_COMMIT_MSG, hooks=False)
+            _take_out_of_commits(repo_dir, start, private)
+            if _edited_tracked_files(repo_dir):
+                raise PrivateFilesError("its unfinished changes could not be committed")
+    else:
+        private.unstage()
+    commit = _checked_commit(repo_dir, branch, private)
+    if _new_commits(repo_dir, commit):
+        _git_output(repo_dir, "config", _checked_commit_key(branch), commit)
+
+
+def _leave_branch(cfg: AutoLoopConfig, repo_dir: Path, private: PrivateFiles) -> None:
+    """Return to the default branch, unless that would overwrite a private file."""
+    if private.names:
+        ref = f"refs/heads/{default_branch_name(cfg)}"
+        local = _git_output(repo_dir, "for-each-ref", "--format=%(objectname)", ref).strip()
+        entries = tree_entries(repo_dir, local or default_branch_ref(cfg))
+        if names := private.in_the_way(entries):
+            print(f"  Staying on this branch, to not overwrite untracked files: {shown(names)}")
+            return
+    restore_main(repo_dir, cfg)

@@ -855,9 +855,13 @@ REPO_WORKFLOW = (
 )
 
 # Fork pull requests get a read-only token, so the review-queue job can't edit the issue (#654).
+# pull_request_target is only for the jobs that run after a merge (#730).
 SKIP_FORKS_CONDITION = (
-    "github.event_name != 'pull_request'"
-    " || github.event.pull_request.head.repo.full_name == github.repository"
+    "github.event_name != 'pull_request_target' && (github.event_name != 'pull_request'"
+    " || github.event.pull_request.head.repo.full_name == github.repository)"
+)
+MERGED_CONDITION = (
+    "github.event_name == 'pull_request_target' && github.event.pull_request.merged == true"
 )
 
 
@@ -905,14 +909,13 @@ class TestReviewQueueJob:
 
     def test_existing_jobs_keep_merged_condition(self, tmp_path):
         jobs = _load_workflow(tmp_path)["jobs"]
-        assert jobs["cleanup"]["if"] == "github.event.pull_request.merged == true"
-        assert jobs["auto-close-parent"]["if"] == "github.event.pull_request.merged == true"
+        assert jobs["cleanup"]["if"] == MERGED_CONDITION
+        assert jobs["auto-close-parent"]["if"] == MERGED_CONDITION
 
     def test_review_queue_job_skips_fork_pull_requests(self, tmp_path):
         condition = _load_workflow(tmp_path)["jobs"]["review-queue"]["if"]
         assert condition == SKIP_FORKS_CONDITION
         assert "merged" not in condition
-        assert "pull_request_target" not in WORKFLOW_TEMPLATE
 
     def test_repo_workflow_skips_fork_pull_requests(self):
         import yaml
@@ -922,9 +925,8 @@ class TestReviewQueueJob:
         condition = jobs["review-queue"]["if"]
         assert condition == SKIP_FORKS_CONDITION
         assert "merged" not in condition
-        assert jobs["cleanup"]["if"] == "github.event.pull_request.merged == true"
-        assert jobs["auto-close-parent"]["if"] == "github.event.pull_request.merged == true"
-        assert "pull_request_target" not in content
+        assert jobs["cleanup"]["if"] == MERGED_CONDITION
+        assert jobs["auto-close-parent"]["if"] == MERGED_CONDITION
 
     def test_concurrency_does_not_cancel_in_progress(self, tmp_path):
         job = _load_workflow(tmp_path)["jobs"]["review-queue"]

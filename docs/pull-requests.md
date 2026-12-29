@@ -1,6 +1,6 @@
 # Reviewing and fixing pull requests
 
-autoloop opens PRs. You review and merge them. When a PR is merged, the cleanup workflow removes the labels and closes a parent issue once all its parts are done.
+autoloop opens PRs. You review and merge them. When a PR is merged, the cleanup workflow removes the labels and closes a parent issue once all its parts are done. See [After a merge](#after-a-merge).
 
 To see what to review next, open the pinned [Review Queue](review-queue.md) issue.
 
@@ -46,11 +46,51 @@ Detects and fixes:
 - **Lint failures**: runs ruff fix/format, falls back to Claude
 - **Test failures**: Claude fixes the code, re-verifies
 
+Only changes made by the run are pushed. Files that git didn't track before the run are private, also ignored ones such as `.env`. They never go into the pull request, not even in a commit that a later one undoes. A new file with the content that a private one had before the run isn't added either, and neither is a git repo inside the folder. If nothing is left of the fix then, the run fails, and otherwise the comment says how many new files were left out.
+
+Private files also stay in the folder. During the run, a second copy is in `.git/autoloop-fix-pr` of your main checkout. Whatever Claude or git removed is put back at the end, or at the start of the next run if this one was killed. In folders of tools, such as `.venv`, `node_modules` or `dist`, that is only what git took, and a folder that is gone as a whole.
+
+If a private file was changed during the run, the change stays, and the version from before is kept in `.git/autoloop-kept` of your main checkout. The run prints the folder. A version is removed when its content is back in the file. Of an ignored file, at most 5 versions stay, and after 30 days only the first and the newest. Versions of files that aren't ignored stay until you delete them. Files of tools and files over 10 MB are not copied, so there is no earlier version of them.
+
+If a fix fails, its unfinished changes stay in a local commit, and the next `fix-pr` goes on from there.
+
+`fix-pr` stops before it changes anything, and prints the names, if:
+
+- tracked files have uncommitted edits, or a rebase or merge is in progress
+- the PR's branch has local commits that aren't on GitHub. They are your own, or were left by a run that was killed
+- the pull request has a different file with the name of an untracked one, which would be overwritten
+
+In AutoLoop's own worktree, a comment on the pull request says that it stopped, without the names.
+
+Not covered: files that you create or edit while `fix-pr` runs, and private text that Claude types or copies into another file that the pull request has. Look at the pull request before you merge it.
+
 Pass `--findings-file PATH` to hand Claude a file of review findings. Claude addresses them even when the PR is up to date and its checks pass. Without the flag, or with an empty file, an up-to-date PR with passing checks is left alone. A missing or unreadable file exits with an error.
 
 ```bash
 autoloop fix-pr 42 --findings-file findings.md
 ```
+
+## After a merge
+
+Two jobs in `.github/workflows/autoloop-cleanup.yml` run when a PR is merged, **also when it comes from a fork**:
+
+- `cleanup` removes autoloop's labels from the issues that the PR closes. A label that an issue doesn't have is ignored. Any other error fails the job.
+- `auto-close-parent` closes a parent issue once all its sub-issues are done.
+
+GitHub says which issues a PR closes, so `Fixes #12` works as well as `Closes #12`. It only links issues for PRs into the default branch. Issues in other repos are left alone.
+
+### Why the jobs use `pull_request_target`
+
+GitHub gives `pull_request` runs from forks a read-only token, whatever `permissions:` says. On that event, the jobs couldn't change anything after a fork's PR was merged. `pull_request_target` runs the workflow file from your own repo, with a token that can write.
+
+That is only safe while nothing from the PR runs. In this workflow:
+
+- The jobs start only after someone with write access has merged the PR.
+- No job checks out the PR's code. `auto-close-parent` reads `autoloop.toml` from the default branch.
+- The PR's title, body and branch name are never put into a script. The jobs only use its number.
+- Each job has only the permissions it needs, and `review-queue` doesn't run on this event.
+
+**If you add a job to this file,** put `github.event_name != 'pull_request_target'` in its `if:`. Without it, the job also runs whenever a fork's PR is closed, merged or not, and its token may be able to write.
 
 ## Did it work well?
 

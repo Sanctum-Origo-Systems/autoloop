@@ -886,6 +886,52 @@ class TestUnmutatedRun:
         assert result.survived == 1
 
 
+class TestCheckUnmutatedTests:
+    @pytest.mark.parametrize(
+        ("test_timeout", "mutation_timeout", "expected"),
+        [
+            (300, 120, (300, "test_timeout")),
+            (120, 300, (300, "mutation.timeout")),
+            (120, 120, (120, "mutation.timeout")),
+        ],
+    )
+    def test_larger_timeout_counts(self, repo, test_timeout, mutation_timeout, expected):
+        cfg = AutoLoopConfig(
+            test_timeout=test_timeout, mutation_timeout=mutation_timeout, mutation_memory_limit=512
+        )
+        assert mutation.new_folder_timeout(cfg) == expected
+        with patch("autoloop.mutation.run_shell", side_effect=[TIMEOUT]) as run:
+            result = mutation.check_unmutated_tests(repo, cfg)
+        assert run.call_args.kwargs["timeout"] == expected[0]
+        assert run.call_args.kwargs["memory_limit"] == 512
+        assert f"within {expected[0]} seconds (`{expected[1]}`)" in result.reason
+
+    @pytest.mark.parametrize(
+        ("outcome", "failed", "stopped"),
+        [
+            (PASS, False, False),
+            (FAIL, True, False),
+            (TIMEOUT, False, True),
+            (OVER_MEMORY, False, True),
+        ],
+        ids=["passes", "fails", "times-out", "over-memory"],
+    )
+    def test_tells_failing_tests_from_a_stopped_run(self, repo, outcome, failed, stopped):
+        with patch("autoloop.mutation.run_shell", side_effect=[outcome]):
+            result = mutation.check_unmutated_tests(repo, AutoLoopConfig())
+        assert result.failed is failed
+        assert bool(result.reason) is (failed or stopped)
+
+    def test_sets_the_variables_of_the_mutation_check(self, repo):
+        cfg = AutoLoopConfig(
+            verify_cmd="exit 0",
+            mutation_test_cmd="echo $PYTHONDONTWRITEBYTECODE $PYTHONPYCACHEPREFIX; exit 1",
+        )
+        flag, folder = mutation.check_unmutated_tests(repo, cfg).output.split()
+        assert flag == "1"
+        assert "autoloop-pycache-" in folder
+
+
 class TestTestRunFailed:
     @pytest.mark.parametrize(("command", "failed"), [("exit 0", False), ("exit 1", True)])
     def test_exit_code(self, tmp_path, command, failed):
