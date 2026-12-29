@@ -44,6 +44,8 @@ triage_labels = [
     "needs-human",
     "review-queue",
     "external",
+    # Set by hand: a maintainer works on it. Without "ready", implement leaves it alone too.
+    "reserved",
 ]
 
 # Worktree isolation — run implement/review-pr/fix-pr in a persistent worktree
