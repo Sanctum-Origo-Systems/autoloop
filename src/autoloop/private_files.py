@@ -4,15 +4,14 @@ Private is every file that git didn't track before the run, also an ignored one.
 a person's own checkout, and Claude can add, commit, move or stash whatever is there. Aborting a
 rebase and switching branches delete what was added.
 
-During a run, the git directory holds a second copy of the private files. Small files are copied,
-the others are hard links, which take no space. A copy that is there at the start of a run was left
-by a run that was killed.
+During a run, the git directory of the main checkout holds a second copy of the private files. Files
+of tools and large files are hard links, which take no space, and the others are copied. A copy that
+is there at the start of a run was left by a run that was killed.
 """
 
 from __future__ import annotations
 
 import fcntl
-import filecmp
 import hashlib
 import os
 import re
@@ -21,8 +20,9 @@ import stat
 import subprocess
 import unicodedata
 from collections.abc import Collection, Iterable, Iterator
-from datetime import UTC, datetime
 from pathlib import Path
+
+from autoloop.kept_versions import KeptVersions, is_same
 
 STORE = "autoloop-fix-pr"
 KEPT = "autoloop-kept"
@@ -32,13 +32,17 @@ _MAX_COPY_BYTES = 10 * 1024 * 1024
 _MAX_COPIED_BYTES = 200 * 1024 * 1024
 # git may change the line ends of a file that it adds. Look for that in files up to this size.
 _MAX_TEXT_BYTES = 1024 * 1024
+# A folder that is ignored as a whole is taken for one of a tool if it has more files, or if a run
+# changes more of them.
+_MAX_OWN_FILES = 200
+_MAX_OWN_CHANGES = 20
 
 _LINK_MODE = "160000"  # a git repo inside another one
 
 # Folders that tools fill and clean up by themselves, if they are ignored.
 _TOOL_FOLDER = re.compile(
     r"(?:^|/)(?:\.?venv|node_modules|__pycache__|\.tox|\.nox|\.cache|\.\w+_cache|[^/]+\.egg-info"
-    r"|build|dist|target|htmlcov|coverage|\.next|\.gradle)/"
+    r"|build|dist|out|target|htmlcov|coverage|\.next|\.gradle)/"
 )
 
 # One file in a commit or in the index: path, mode and the ID of its content.
@@ -144,28 +148,41 @@ class PrivateFiles:
     def __init__(self, repo_dir: Path) -> None:
         self.repo_dir = repo_dir
         self.links: set[str] = set()  # repos inside that the branch has as a submodule
+        self.branch_files: set[str] = set()  # files that the branch has, or had in a commit
         output = git_checked(
             repo_dir, "config", "--type=bool", "--default=false", "--get", "core.ignorecase"
         )
         self._ignore_case = output.strip() == "true"
         self._set_names(files_outside_git(repo_dir))
-        self.top, git_dir = (
-            Path(git_checked(repo_dir, "rev-parse", option).rstrip("\n"))
-            for option in ("--show-toplevel", "--absolute-git-dir")
+        self.top, git_dir, common_dir = (
+            Path(git_checked(repo_dir, "rev-parse", *options).rstrip("\n"))
+            for options in (
+                ["--show-toplevel"],
+                ["--absolute-git-dir"],
+                ["--path-format=absolute", "--git-common-dir"],
+            )
         )
         self._hash_name = git_checked(repo_dir, "rev-parse", "--show-object-format").strip()
-        self.store, self._kept = git_dir / STORE, git_dir / KEPT
+        # `autoloop prune` deletes the git directory of a worktree, so nothing is kept in there.
+        folder = "main"
+        if git_dir != common_dir:
+            path_id = hashlib.sha256(os.fsencode(self.top)).hexdigest()[:8]
+            folder = f"{self.top.name}-{path_id}"
+        self.store = common_dir / STORE / folder
+        self._kept = KeptVersions(common_dir / KEPT / folder, self.top)
         self._copies, self._linked = self.store / "copies", self.store / "links"
         self._ignored: set[str] = set()  # folders that are ignored as a whole
-        self._copied: set[str] = set()  # private files whose content was found in a commit
+        self._stats: dict[str, tuple[int, int]] = {}  # of files that are not copied
+        self._venvs: set[str] = set()  # those of them that are virtual environments
         self._tracked: set[str] = set()  # files that the branch tracks, so they aren't private
         self.is_leftover = self.store.exists()
         self._lock = None
         if self.names or self.is_leftover:
-            self._take_lock(git_dir / f"{STORE}.lock")
+            self._take_lock(self.store.with_name(f"{folder}.lock"))
 
     def _take_lock(self, path: Path) -> None:
         """Refuse to work next to another run, which would take the copy for a leftover."""
+        path.parent.mkdir(mode=0o700, exist_ok=True)
         self._lock = open(path, "w")  # noqa: SIM115 - held until the end of the run
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -206,20 +223,26 @@ class PrivateFiles:
     def find(self, entries: Iterable[Entry]) -> set[tuple[str, str]]:
         """Return the (path, ID) pairs that are private: by name, as a repo inside, or by content.
 
-        Claude can copy or rename a private file, so its content is private under every name.
+        Claude can copy or rename a private file, so its content is private under a new name. The
+        content of a file that the branch has says nothing: a build or an earlier run can have
+        copied it to where git doesn't track it.
         """
         found, others = set(), {}
         for path, mode, blob in entries:
             if self.has(path) or (mode == _LINK_MODE and path not in self.links):
                 found.add((path, blob))
-            elif mode != _LINK_MODE:
+            elif mode != _LINK_MODE and path not in self.branch_files:
                 others.setdefault(blob, set()).add(path)
         for blob in self._with_private_content(others):
             found.update((path, blob) for path in others[blob])
         return found
 
     def _with_private_content(self, blobs: Collection[str]) -> set[str]:
-        """Return the IDs whose content is that of a private file, and isn't public already."""
+        """Return the IDs whose content a private file had before the run, and that isn't public.
+
+        Only that content counts, because the checks can write the fix into a private file. Files
+        of tools don't count, because a build has copies of new files too.
+        """
         if not blobs or not self.names:
             return set()
         output = git_checked(
@@ -229,32 +252,43 @@ class PrivateFiles:
         )
         sizes = {int(line.split(" ")[1]) for line in output.splitlines()}
         found: set[str] = set()
-        for name in self._files():
-            if name not in self.names or self._is_in_ignored_folder(name):
-                paths, max_text = (self._linked / name, self.top / name), 0
+        for name in self._own_files():
+            if name in self._stats:
+                if self._stats[name][0] not in sizes:
+                    continue
+                saved = self._linked / name
+                path = next((p for p in (saved, self._copies / name) if p.exists()), None)
+                path = path or self.top / name
+                if self._stat(path) == self._stats[name]:
+                    found |= self._blob_ids(path, sizes)
             else:
-                paths, max_text = (self._copies / name, self.top / name), _MAX_TEXT_BYTES
-            hits = {blob for path in paths for blob in self._blob_ids(path, sizes, max_text)}
-            if hits := hits.intersection(blobs):
-                found |= hits
-                self._copied.add(name)
+                found |= self._blob_ids(self._copies / name, sizes, _MAX_TEXT_BYTES)
+        found.intersection_update(blobs)
         return found - self._public(found)
 
-    def _files(self) -> Iterator[str]:
-        """Return the private files, with those of the git repos inside."""
+    @staticmethod
+    def _stat(path: Path | str) -> tuple[int, int] | None:
+        """Return the size and time of a file, which change when it is written."""
+        try:
+            status = os.lstat(path)
+        except OSError:
+            return None
+        return status.st_size, status.st_mtime_ns
+
+    def _own_files(self) -> Iterator[str]:
+        """Return the private files without those of tools, and with those of git repos inside."""
         for name in self.names:
             if not name.endswith("/"):
-                yield name
+                if not _TOOL_FOLDER.search(name) and not self._is_in_venv(name):
+                    yield name
                 continue
             for parent, folders, files in os.walk(self.top / name):
-                if ".git" in folders:
-                    folders.remove(".git")
-                yield from (
-                    (Path(parent) / file).relative_to(self.top).as_posix() for file in files
-                )
+                folders[:] = [x for x in folders if x != ".git" and not _TOOL_FOLDER.match(x + "/")]
+                start = os.path.relpath(parent, self.top)
+                yield from (f"{start}/{file}" for file in files)
 
-    def _is_in_ignored_folder(self, name: str) -> bool:
-        return not self._ignored.isdisjoint(_parents(name))
+    def _is_in_venv(self, name: str) -> bool:
+        return bool(self._venvs) and not self._venvs.isdisjoint(_parents(name))
 
     def _public(self, blobs: Collection[str]) -> set[str]:
         """Return the IDs whose content is on the remote already."""
@@ -353,7 +387,7 @@ class PrivateFiles:
         return git_checked(self.top, "hash-object", "--", name).strip()
 
     def save(self) -> None:
-        """Make the second copy. A folder that is ignored as a whole gets only links."""
+        """Make the second copy."""
         if not self.names:
             return
         output = git_checked(
@@ -361,46 +395,78 @@ class PrivateFiles:
             *("ls-files", "--others", "--ignored", "--exclude-standard", "--directory"),
             *("--full-name", "-z", ":/"),
         )
-        self._ignored = {name.rstrip("/") for name in output.split("\0") if name.endswith("/")}
+        ignored = {name for name in output.split("\0") if name}
+        self._ignored = {name.rstrip("/") for name in ignored if name.endswith("/")}
+        self._venvs = {f for f in self._ignored if (self.top / f / "pyvenv.cfg").exists()}
+        by_folder: dict[str, list[str]] = {}
+        for name in self.names:
+            if name.endswith("/"):
+                continue  # nothing here deletes a repo inside
+            by_folder.setdefault(name.rpartition("/")[0], []).append(name)
+        in_ignored: dict[str, list[str]] = {}
+        own: list[str] = []
+        for folder, names in by_folder.items():
+            top = next((f for f in (folder, *_parents(folder)) if f in self._ignored), None)
+            (own if top is None else in_ignored.setdefault(top, [])).extend(names)
+        tools: list[str] = []
+        for names in in_ignored.values():
+            of_tool = [n for n in names if _TOOL_FOLDER.search(n) or self._is_in_venv(n)]
+            rest = [] if len(of_tool) == len(names) else [*{*names}.difference(of_tool)]
+            tools += of_tool
+            (tools if len(rest) > _MAX_OWN_FILES else own).extend(rest)
+        ignored_files = {name for name in own if name in ignored} | {
+            name for name in own if not self._ignored.isdisjoint(_parents(name))
+        }
         try:
-            self.store.mkdir(mode=0o700, exist_ok=True)
+            self.store.mkdir(mode=0o700, parents=True, exist_ok=True)
             text = "\0".join(sorted(self._ignored))
             (self.store / "folders").write_text(text, "utf-8", "surrogateescape")
+            text = "\0".join(sorted(ignored_files))
+            (self.store / "ignored").write_text(text, "utf-8", "surrogateescape")
             left = _MAX_COPIED_BYTES
-            for name in self.names:
-                if name.endswith("/"):
-                    continue  # nothing here deletes a repo inside
-                if self._is_in_ignored_folder(name):
-                    self._save_link(name)
-                else:
-                    left -= self._save_copy(name, left)
+            for name in own:
+                left -= self._save_copy(name, left)
+            self._save_links(tools)
+            for name in self._own_files():
+                if name not in self.names and (state := self._stat(self.top / name)):
+                    self._stats[name] = state
         except OSError as exc:
             raise PrivateFilesError(f"could not copy the untracked files: {exc}") from exc
 
-    def _save_link(self, name: str) -> None:
-        """Link a file of a tool, such as a virtual environment. One that can't be is left out."""
-        target = self._linked / name
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.unlink(missing_ok=True)
-        try:
-            os.link(self.top / name, target, follow_symlinks=False)
-        except (OSError, NotImplementedError):
-            pass
+    def _save_links(self, names: Iterable[str]) -> None:
+        """Link the files of tools. One that can't be linked is left out."""
+        source, target = f"{self.top}/", f"{self._linked}/"
+        made: set[str] = set()
+        for name in names:
+            folder = name.rpartition("/")[0]
+            if folder not in made:
+                os.makedirs(target + folder, exist_ok=True)
+                made.add(folder)
+            try:
+                try:
+                    os.link(source + name, target + name, follow_symlinks=False)
+                except FileExistsError:  # from a run that was killed
+                    os.unlink(target + name)
+                    os.link(source + name, target + name, follow_symlinks=False)
+            except (OSError, NotImplementedError):
+                pass
+            if state := self._stat(source + name):
+                self._stats[name] = state
 
     def _save_copy(self, name: str, left: int) -> int:
         """Copy a file, or link it if it is large. Return how many bytes were copied."""
         source, target = self.top / name, self._copies / name
-        try:
-            size = source.lstat().st_size
-        except FileNotFoundError:
+        state = self._stat(source)
+        if not state:
             return 0  # gone already, such as the temporary file of another program
         target.parent.mkdir(parents=True, exist_ok=True)
         new = self.store / "new"
         new.unlink(missing_ok=True)
-        if size > min(_MAX_COPY_BYTES, left):
+        if state[0] > min(_MAX_COPY_BYTES, left):
             try:
                 os.link(source, new, follow_symlinks=False)
                 os.replace(new, target)
+                self._stats[name] = state
                 return 0
             except (OSError, NotImplementedError):
                 pass
@@ -409,7 +475,7 @@ class PrivateFiles:
         except (PermissionError, FileNotFoundError):
             return 0  # git can't read it either, so it can't be added
         os.replace(new, target)
-        return size
+        return state[0]
 
     def saved_names(self) -> set[str]:
         """Return the files that the second copy holds."""
@@ -419,12 +485,9 @@ class PrivateFiles:
         """Put back every private file that is gone from the folder."""
         if not self.store.exists():
             return
-        self._copied.update(self._taken_by_git())
         back, failed = [], []
-        for part, name in [*self._to_restore()]:
+        for part, name in self._missing():
             target = self.top / name
-            if os.path.lexists(target):
-                continue
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if (part / name).lstat().st_nlink > 1:
@@ -447,59 +510,100 @@ class PrivateFiles:
         If a file was changed, the change stays, and the version from before is kept elsewhere.
         """
         self.restore()
-        if not self.store.exists():
-            return
         try:
-            if changed := [
-                name
-                for name in self._saved(self._copies)
-                if name not in self._tracked
-                and self._is_changed(self._copies / name, self.top / name)
-            ]:
-                self._keep(changed)
-            shutil.rmtree(self.store)
+            if self.store.exists():
+                self._keep(self.changed(also_tool_output=False))
+                shutil.rmtree(self.store)
+            self._kept.tidy()
         except OSError as exc:
             raise PrivateFilesError(
                 f"{exc}. Copies of untracked files are in {self.store}"
             ) from exc
 
-    def _to_restore(self) -> Iterator[tuple[Path, str]]:
-        """Return the part of the second copy and the name of every file to put back if it's gone.
+    def changed(self, *, also_tool_output: bool = True) -> set[str]:
+        """Return the copied files that have other content now.
+
+        If many files of an ignored folder were changed, they are the output of a tool.
+        """
+        names = {
+            name
+            for name in self._saved(self._copies)
+            if name not in self._tracked and not is_same(self._copies / name, self.top / name)
+        }
+        if also_tool_output:
+            return names
+        by_folder: dict[str, set[str]] = {}
+        folders = self._names_in("folders")
+        for name in names:
+            if folder := next((f for f in _parents(name) if f in folders), None):
+                by_folder.setdefault(folder, set()).add(name)
+        many = [files for files in by_folder.values() if len(files) > _MAX_OWN_CHANGES]
+        return names.difference(*many)
+
+    def changed_and_not_ignored(self) -> set[str]:
+        """Return changed files that git would list, so that they can be meant as a fix."""
+        return self.changed() - self._names_in("ignored") if self.names else set()
+
+    def _names_in(self, file: str) -> set[str]:
+        """Return the names in one of the lists that `save` wrote."""
+        try:
+            text = (self.store / file).read_text("utf-8", "surrogateescape")
+        except FileNotFoundError:
+            return set()
+        return {name for name in text.split("\0") if name}
+
+    def is_needed(self, path: str) -> bool:
+        """True if a file that was taken out of the commits can be a part of the fix.
+
+        That is a new file with the content of a private one, or a private one that was changed.
+        """
+        if (self.top / path).is_dir():
+            return False
+        return not self.has(path) or path in self.changed()
+
+    def _missing(self) -> list[tuple[Path, str]]:
+        """Return the part of the second copy and the name of every file to put back.
 
         Tools replace the files in their own folders, and old ones would break them. There, only
-        what git or a rename took is put back, and a folder that is gone as a whole.
+        what git took is put back, and a folder that is gone as a whole.
         """
-        for name in self._saved(self._copies):
-            yield self._copies, name
-        try:
-            text = (self.store / "folders").read_text("utf-8", "surrogateescape")
-        except FileNotFoundError:
-            return
-        folders = {name for name in text.split("\0") if name}
+        top = f"{self.top}/"
+        missing = [
+            (self._copies, name)
+            for name in self._saved(self._copies)
+            if not os.path.lexists(top + name)
+        ]
+        linked = [name for name in self._saved(self._linked) if not os.path.lexists(top + name)]
+        if not linked:
+            return missing
+        folders = self._names_in("folders")
         gone = {name for name in folders if not (self.top / name).exists()}
-        venvs = {name for name in folders if (self._linked / name / "pyvenv.cfg").exists()}
-        for name in self._saved(self._linked):
-            is_of_tool = _TOOL_FOLDER.search(name) or not venvs.isdisjoint(_parents(name))
-            taken = name in self._copied or name in self._tracked
-            if not is_of_tool or taken or not gone.isdisjoint(_parents(name)):
-                yield self._linked, name
+        self._venvs |= {f for f in folders if (self._linked / f / "pyvenv.cfg").exists()}
+        taken = self._taken_by_git(linked) | self._tracked
+        return missing + [
+            (self._linked, name)
+            for name in linked
+            if name in taken
+            or not gone.isdisjoint(_parents(name))
+            or not (_TOOL_FOLDER.search(name) or self._is_in_venv(name))
+        ]
 
     @staticmethod
     def _saved(folder: Path) -> Iterator[str]:
         """Return the names of the files in a part of the second copy."""
         for parent, folders, files in os.walk(folder):
-            links = [name for name in folders if (Path(parent) / name).is_symlink()]
+            links = [name for name in folders if os.path.islink(f"{parent}/{name}")]
+            start = parent[len(str(folder)) + 1 :]
             for file in files + links:
-                yield (Path(parent) / file).relative_to(folder).as_posix()
+                yield f"{start}/{file}" if start else file
 
-    def _taken_by_git(self) -> set[str]:
-        """Return the files from ignored folders that are gone, and whose content git has."""
+    def _taken_by_git(self, names: Iterable[str]) -> set[str]:
+        """Return the files among *names* whose content git has, and the remote doesn't."""
         blobs: dict[str, set[str]] = {}
-        for name in self._saved(self._linked):
+        for name in names:
             saved = self._linked / name
-            if not os.path.lexists(self.top / name):
-                for blob in self._blob_ids(saved, {saved.lstat().st_size}):
-                    blobs.setdefault(blob, set()).add(name)
+            for blob in self._blob_ids(saved, {saved.lstat().st_size}):
+                blobs.setdefault(blob, set()).add(name)
         if not blobs:
             return set()
         output = git_checked(
@@ -508,20 +612,9 @@ class PrivateFiles:
         known = {line.split(" ")[0] for line in output.splitlines() if " blob " in line}
         return set().union(*(blobs[blob] for blob in known - self._public(known)))
 
-    @staticmethod
-    def _is_changed(saved: Path, current: Path) -> bool:
-        if saved.is_symlink() or current.is_symlink():
-            both = saved.is_symlink() and current.is_symlink()
-            return not both or os.readlink(saved) != os.readlink(current)
-        return not current.is_file() or not filecmp.cmp(saved, current, shallow=False)
-
-    def _keep(self, names: list[str]) -> None:
-        """Move the earlier version of changed files to a place where no run removes it."""
-        self._kept.mkdir(mode=0o700, exist_ok=True)
-        folder = self._kept / datetime.now(UTC).strftime("%Y-%m-%d-%H%M%S-%f")
-        for name in names:
-            target = folder / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            os.replace(self._copies / name, target)
-        print(f"  Untracked files changed during the run: {shown(names)}")
-        print(f"  They stay as they are. The versions from before are in {folder}")
+    def _keep(self, names: set[str]) -> None:
+        """Keep the earlier version of changed files where neither a run nor prune deletes it."""
+        if names:
+            folder = self._kept.add(self._copies, names, self._names_in("ignored"))
+            print(f"  Untracked files changed during the run: {shown(names)}")
+            print(f"  They stay as they are. The versions from before are in {folder}")

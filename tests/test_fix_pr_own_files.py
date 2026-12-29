@@ -37,6 +37,7 @@ class World:
             self.folder = self.ctx.worktree_dir / "pr"
             _git(self.repo, "worktree", "add", "--detach", str(self.folder))
         self.commits = False
+        self.verify_cmd = "test -f fixed.txt"
         self.stage = None
         self.pushed_before = _git(tmp_path / "origin.git", "rev-parse", "pr")
 
@@ -65,7 +66,7 @@ class World:
             patch("autoloop.claude_runner.run_claude", self.claude),
             patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a[2])),
         ):
-            cfg = _cfg(implement_isolation=self.isolation, verify_cmd="test -f fixed.txt")
+            cfg = _cfg(implement_isolation=self.isolation, verify_cmd=self.verify_cmd)
             result = fix_pr(self.ctx, 42, cfg, findings)
         return result, comments
 
@@ -87,6 +88,13 @@ def world(request, tmp_path, monkeypatch):
     # rmtree deletes by bare name, which conftest's WriteGuard takes as relative to the cwd.
     monkeypatch.chdir(tmp_path)
     return World(tmp_path, request.param)
+
+
+def _is_stop(world, outcome) -> bool:
+    """True if the run stopped. Only from AutoLoop's own worktree, that is posted."""
+    result, comments = outcome
+    posted = [comment for comment in comments if "Stopped before it changed anything" in comment]
+    return result is False and comments == posted and bool(posted) == (world.isolation != "off")
 
 
 OWN = {"fixed.txt", "drafts/fixed — neu.txt", "cat.txt"}
@@ -142,9 +150,9 @@ def test_a_commit_with_only_private_files_leaves_no_commit(world):
 
     world.claude = claude
     result, _ = world.fix("- please look")
-    assert result is True
+    assert result is False
     assert "fixed.txt" not in world.pushed_files()
-    assert world.pushed("log", "-1", "--format=%s", "pr") == "feat: cat"
+    assert _git(world.repo, "log", "-1", "--format=%s", "pr") == "feat: cat"
 
 
 @pytest.mark.parametrize("how", ["ignore-file", "ignore-file, commits", "force", "force, commits"])
@@ -190,12 +198,12 @@ def test_uncommitted_edit_from_before_stops_the_run(world, capsys, staged):
         _git(world.folder, "add", "fox.txt")
     before = [_git(world.folder, *a.split()) for a in ("status", "rev-parse HEAD", "stash list")]
 
-    result, comments = world.fix()
+    outcome = world.fix()
 
-    assert result is False
+    assert _is_stop(world, outcome)
     assert "fox.txt" in capsys.readouterr().out
-    # A file name can be private too, so the public pull request gets no comment about it.
-    assert comments == []
+    # A file name can be private too, so it isn't in a comment on the public pull request.
+    assert "fox.txt" not in "".join(outcome[1])
     after = [_git(world.folder, *a.split()) for a in ("status", "rev-parse HEAD", "stash list")]
     assert after == before
     assert (world.folder / "fox.txt").read_text() == "half done\n"
@@ -290,12 +298,12 @@ def _kill(*args):
     os._exit(9)
 
 
-def _run_killed(world):
+def _run_killed(world, findings=None):
     """Run fix-pr in a process of its own that dies on the way."""
     pid = os.fork()
     if pid == 0:
         try:
-            world.fix()
+            world.fix(findings)
         finally:
             os._exit(0)
     assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
@@ -389,7 +397,7 @@ def test_different_file_of_a_name_that_the_pr_tracks_stops_the_run(world, capsys
     """git overwrites an ignored file at a checkout without asking."""
     _track_env_in_pr(world)
     world.write_private(**{".env": "OF_THE_PERSON=1\n"})
-    assert world.fix() == (False, [])
+    assert _is_stop(world, world.fix())
     assert ".env" in capsys.readouterr().out
     assert (world.folder / ".env").read_text() == "OF_THE_PERSON=1\n"
     assert world.pushed("rev-parse", "pr") == world.pushed_before
@@ -405,9 +413,8 @@ def test_commits_of_a_killed_run_are_not_pushed(world, capsys, branch_first):
     capsys.readouterr()
 
     _claude(world)
-    result, comments = world.fix()
+    assert _is_stop(world, world.fix())
 
-    assert (result, comments) == (False, [])
     assert "half-of-it" in capsys.readouterr().out
     _assert_private(world)
     assert world.pushed("rev-parse", "pr") == world.pushed_before
@@ -482,8 +489,6 @@ SECRETS = {"secrets/key.txt": "private key\n", "windows.txt": "private\r\nlines\
             "rm copy.txt",
             "commit -m b",
         ],
-        [_copy("notes.txt", "cat.txt")],
-        [_copy("notes.txt", "cat.txt"), "add -A", "commit -m a"],
         [_copy("windows.txt", "copy.txt"), "-c core.autocrlf=input add copy.txt", "commit -m a"],
         ["stash -a"],
         ["add -f -A", "stash"],
@@ -623,7 +628,7 @@ def test_own_local_commit_stops_the_run(world, capsys):
     _git(world.repo, "commit", "--allow-empty", "-m", "not finished")
     _git(world.repo, "checkout", "--quiet", "main")
     tip = _git(world.repo, "rev-parse", "pr")
-    assert world.fix() == (False, [])
+    assert _is_stop(world, world.fix())
     out = capsys.readouterr().out
     assert "not finished" in out and "git reset origin/pr" in out
     assert _git(world.repo, "rev-parse", "pr") == tip
@@ -643,7 +648,7 @@ def test_failing_look_at_the_local_branch_stops_the_run(world, monkeypatch):
 def test_operation_in_progress_stops_the_run(world, capsys):
     _git(world.folder, "checkout", "--quiet", "--detach", "main")
     _git(world.folder, "merge", "--quiet", "--no-commit", "--no-ff", "pr")
-    assert world.fix() == (False, [])
+    assert _is_stop(world, world.fix())
     assert "A merge is in progress" in capsys.readouterr().out
 
 
@@ -683,10 +688,9 @@ def test_change_to_a_private_file_stays_and_the_old_version_is_kept(world, capsy
     _claude(world, lambda folder: (folder / "notes.txt").write_text("changed\n"))
     assert world.fix()[0] is True
     assert (world.folder / "notes.txt").read_text() == "changed\n"
-    git_dir = Path(_git(world.folder, "rev-parse", "--absolute-git-dir"))
-    [kept] = (git_dir / "autoloop-kept").rglob("notes.txt")
+    [kept] = _kept_files(world)
     assert kept.read_text(encoding="utf-8") == PRIVATE["notes.txt"]
-    assert str(kept.parent) in capsys.readouterr().out
+    assert str(kept.parent.parent) in capsys.readouterr().out
 
 
 def test_file_that_a_tool_removed_from_its_own_folder_stays_gone(world):
@@ -697,8 +701,9 @@ def test_file_that_a_tool_removed_from_its_own_folder_stays_gone(world):
     assert world.fix()[0] is True
     assert not (world.folder / ".venv" / "old.py").exists()
     assert (world.folder / ".venv" / "same.py").exists()
-    git_dir = Path(_git(world.folder, "rev-parse", "--absolute-git-dir"))
-    assert not (git_dir / "autoloop-fix-pr").exists()
+    # The second copy is gone at the end.
+    left = (world.repo / ".git" / "autoloop-fix-pr").rglob("*")
+    assert {path.suffix for path in left} == {".lock"}
 
 
 def test_two_runs_in_one_folder(world, capsys):
@@ -713,7 +718,7 @@ def test_two_runs_in_one_folder(world, capsys):
 def test_error_with_the_name_of_a_private_file_is_not_posted(world, monkeypatch, capsys):
     world.write_private()
 
-    def commit_fixes(*args):
+    def commit_fixes(*args, **kwargs):
         raise PrivateFilesError("git add failed: notes.txt")
 
     monkeypatch.setattr("autoloop.fix_pr.commit_fixes", commit_fixes)
@@ -726,3 +731,233 @@ def test_error_with_the_name_of_a_private_file_is_not_posted(world, monkeypatch,
 def test_name_that_is_not_utf8_can_be_shown():
     assert shown(["b\udcff.txt", "a.txt"]) == "a.txt, b�.txt"
     assert shown("abc", 2) == "a, b and 1 more"
+
+
+# --- What a normal check run does to files that git doesn't track ---
+
+
+def _better_cat(world, *steps, new_file=True):
+    """Make Claude fix the tracked file cat.txt, and maybe add a new file, and run each step."""
+
+    def fix(repo_dir):
+        (repo_dir / "cat.txt").write_text("a better cat\n")
+        if not new_file:
+            (repo_dir / "fixed.txt").unlink()
+
+    _claude(world, fix, *steps)
+
+
+@pytest.mark.parametrize("steps", [[], ["add -A", "commit -m fix"]], ids=["edits", "commits"])
+@pytest.mark.parametrize(
+    "check",
+    [
+        "cp cat.txt dist/cat.txt",
+        "cp cat.txt public/cat.txt",
+        "cp cat.txt bundle.txt",
+        "cp cat.txt cat.txt.orig",
+        "cp cat.txt tmp && mv tmp bundle.txt",
+        "cp fixed.txt dist/fixed.txt; cp fixed.txt public/fixed.txt; cp fixed.txt bundle.txt",
+        "rm -rf dist public && mkdir dist public && cp cat.txt fixed.txt dist && cp cat.txt public",
+        "rm -f bundle.txt; date > .coverage; date > public/report.html",
+        "cat cat.txt fixed.txt > dist/all.txt; echo cache > __pycache__/cat.pyc",
+        "printf 'generated\\n' > made.txt; cp made.txt public/made.txt",
+    ],
+)
+def test_fix_arrives_whatever_the_checks_do_to_ignored_files(world, check, steps):
+    """Regression: the fixed file counted as private, because a build had copied it."""
+    ignored = "dist/\npublic/\nbundle.txt\n.coverage\n__pycache__/\n"
+    (world.repo / ".git" / "info" / "exclude").write_text(ignored)
+    old = ("dist/cat.txt", "public/cat.txt", "bundle.txt", "cat.txt.orig", ".coverage")
+    world.write_private(**dict.fromkeys(old, "an older build\n"), **{"__pycache__/cat.pyc": "1\n"})
+    world.verify_cmd = f"test -f fixed.txt && {{ {check}; }}"
+    _better_cat(world, *steps)
+
+    result, [comment] = world.fix()
+
+    assert result is True, comment
+    assert world.pushed("show", "pr:cat.txt") == "a better cat"
+    assert world.pushed("show", "pr:fixed.txt") == "fixed"
+    assert (world.folder / "notes.txt").exists()
+    assert not world.pushed_files() & {*PRIVATE, *old}
+
+
+def test_fix_arrives_when_an_untracked_file_has_the_same_content_already(world):
+    """The build of an earlier run has the fix already, and the branch doesn't."""
+    (world.repo / ".git" / "info" / "exclude").write_text("dist/\npublic/\n")
+    better = dict.fromkeys(["dist/cat.txt", "public/cat.txt", "cat.txt.orig"], "a better cat\n")
+    world.write_private(**better, **{"dist/fixed.txt": "fixed\n"})
+    _better_cat(world, "add cat.txt fixed.txt", "commit -m fix")
+    assert world.fix()[0] is True
+    assert world.pushed("show", "pr:cat.txt") == "a better cat"
+    assert "fixed.txt" in world.pushed_files()
+
+
+@pytest.mark.parametrize("steps", [[], ["add -A", "commit -m fix"]], ids=["edits", "commits"])
+def test_formatter_that_changes_everything(world, steps):
+    """It rewrites tracked and untracked files. The fix arrives, and the rest is kept."""
+    world.write_private()
+    world.verify_cmd = "test -f fixed.txt && for f in *.txt; do echo formatted >> $f; done"
+    _better_cat(world, *steps)
+    assert world.fix()[0] is True
+    assert world.pushed("show", "pr:cat.txt").startswith("a better cat")
+    assert not world.pushed_files() & {*PRIVATE}
+    assert _kept(world)["notes.txt"] == [PRIVATE["notes.txt"]]
+
+
+@pytest.mark.parametrize("copy", [False, True])
+def test_no_success_without_a_fix(world, copy):
+    """Everything that Claude committed was private, so the pull request isn't fixed."""
+    world.write_private(**{"fixed.txt": "already here, so the checks pass\n"})
+    steps = [_copy("notes.txt", "copy.txt"), "add copy.txt"] if copy else ["add -A"]
+    _claude(world, lambda folder: (folder / "fixed.txt").write_text("fixed\n"), *steps)
+    result, [comment] = world.fix("- please look")
+    assert result is False
+    assert "Successfully" not in comment and "notes.txt" not in comment
+    assert world.pushed("rev-parse", "pr") == world.pushed_before
+
+
+def test_comment_says_that_a_new_file_was_left_out(world):
+    world.write_private()
+    _better_cat(world, _copy("notes.txt", "copy.txt"), "add copy.txt", "commit -m fix")
+    result, [comment] = world.fix()
+    assert result is True
+    assert "1 new file(s) were left out" in comment and "copy.txt" not in comment
+
+
+def test_refused_commit_is_not_a_success(world):
+    hook = world.repo / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text("#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    _better_cat(world)
+    result, [comment] = world.fix()
+    assert result is False and "refused" in comment
+    assert world.pushed("rev-parse", "pr") == world.pushed_before
+
+
+# --- A retry after a failed fix ---
+
+
+@pytest.mark.parametrize("stage", [None, "add -A"])
+@pytest.mark.parametrize("success", [True, False], ids=["checks-fail", "claude-fails"])
+def test_retry_after_a_failed_fix_works(world, stage, success):
+    """Regression: the edits of the failed run stopped every later one."""
+    world.write_private()
+
+    def half(folder):
+        (folder / "cat.txt").write_text("half a cat\n")
+        (folder / "half.txt").write_text("half\n")
+        (folder / "fixed.txt").unlink()
+
+    _claude(world, half, *([stage] if stage else []), success=success)
+    assert world.fix()[0] is False
+    assert world.pushed("rev-parse", "pr") == world.pushed_before
+    assert _git(world.folder, "status", "--porcelain", "--untracked-files=no") == ""
+
+    _claude(world)
+    result, [comment] = world.fix()
+    assert result is True, comment
+    assert world.pushed("show", "pr:cat.txt") == "half a cat"
+    assert {"half.txt", "fixed.txt"} <= world.pushed_files()
+    _assert_private(world)
+
+
+def test_stop_is_posted_if_nobody_sees_the_output(world):
+    """In AutoLoop's own worktree, the pull request says what to do, without names."""
+    (world.folder / "fox.txt").write_text("half done\n")
+    result, comments = world.fix()
+    assert result is False
+    if world.isolation == "off":
+        assert comments == []
+    else:
+        assert "autoloop fix-pr 42" in comments[0] and "fox.txt" not in comments[0]
+
+
+# --- Earlier versions of changed files ---
+
+
+def _kept_files(world) -> list[Path]:
+    files = (world.repo / ".git" / "autoloop-kept").rglob("*")
+    return sorted(path for path in files if path.is_file())
+
+
+def _kept(world) -> dict[str, list[str]]:
+    """The contents of the kept versions, oldest first, for each file name."""
+    kept: dict[str, list[str]] = {}
+    for path in _kept_files(world):
+        kept.setdefault(path.name, []).append(path.read_text(encoding="utf-8"))
+    return kept
+
+
+def _run_that_writes(world, texts, number=[0]):  # noqa: B006 - counts the calls
+    """Run fix-pr, with checks that write *texts* into files."""
+
+    def write(folder):
+        for name, text in texts.items():
+            (folder / name).write_text(text, encoding="utf-8")
+
+    number[0] += 1
+    _claude(world, write, lambda folder: (folder / "fixed.txt").write_text(f"{number[0]}\n"))
+    assert world.fix("- go on")[0] is True
+
+
+def test_kept_versions_of_an_ignored_file_are_limited(world):
+    """Regression: every run that rewrote `.coverage` left another copy."""
+    (world.repo / ".git" / "info" / "exclude").write_text(".coverage\n")
+    world.write_private(**{".coverage": "run 0\n"})
+    for number in range(1, 9):
+        _run_that_writes(world, {".coverage": f"run {number}\n"})
+    # The first one can be a person's own, and the last one is the newest that is not there.
+    assert _kept(world) == {".coverage": [f"run {n}\n" for n in (0, 4, 5, 6, 7)]}
+
+
+def test_old_kept_versions_are_removed_but_never_the_last_one(world):
+    (world.repo / ".git" / "info" / "exclude").write_text(".coverage\n.env\n")
+    world.write_private(**{".coverage": "run 0\n", ".env": "OF_THE_PERSON=1\n"})
+    _run_that_writes(world, {".coverage": "run 1\n", ".env": "OF_CLAUDE=1\n"})
+    _run_that_writes(world, {".coverage": "run 2\n"})
+    _run_that_writes(world, {".coverage": "run 3\n"})
+    folders = {
+        path.relative_to(world.repo / ".git" / "autoloop-kept") for path in _kept_files(world)
+    }
+    for folder in {world.repo / ".git" / "autoloop-kept" / Path(*f.parts[:2]) for f in folders}:
+        old = folder.name.replace(folder.name[:4], str(int(folder.name[:4]) - 1), 1)
+        folder.rename(folder.with_name(old))
+    world.fix("- go on")
+    assert _kept(world) == {".coverage": ["run 0\n", "run 2\n"], ".env": ["OF_THE_PERSON=1\n"]}
+
+
+def test_kept_version_goes_when_the_original_is_back(world):
+    world.write_private()
+    _run_that_writes(world, {"notes.txt": "of claude\n"})
+    assert _kept(world) == {"notes.txt": [PRIVATE["notes.txt"]]}
+    (world.folder / "notes.txt").write_text(PRIVATE["notes.txt"], encoding="utf-8")
+    _claude(world)
+    world.fix()
+    assert _kept(world) == {}
+    assert (world.folder / "notes.txt").read_text(encoding="utf-8") == PRIVATE["notes.txt"]
+
+
+def test_kept_versions_of_a_file_that_is_not_ignored_all_stay(world):
+    """It is most likely somebody's work."""
+    world.write_private()
+    for number in range(8):
+        (world.folder / "notes.txt").write_text(f"draft {number}\n")
+        _run_that_writes(world, {"notes.txt": "of claude\n"})
+    assert _kept(world)["notes.txt"] == [f"draft {number}\n" for number in range(8)]
+
+
+def test_copies_survive_the_removal_of_the_worktree(world, capsys):
+    """`autoloop prune` removes a worktree with its git folder."""
+    if world.isolation == "off":
+        pytest.skip("no worktree")
+    world.write_private()
+    _run_that_writes(world, {"notes.txt": "of claude\n"})
+    assert str(_kept_files(world)[0].parent.parent) in capsys.readouterr().out
+    _claude(world, "stash -u", _kill)
+    _run_killed(world, "- go on")
+    _git(world.repo, "worktree", "remove", "--force", str(world.folder))
+    assert _kept(world)["notes.txt"] == [PRIVATE["notes.txt"]]
+    copies = {path.name: path for path in (world.repo / ".git" / "autoloop-fix-pr").rglob("*")}
+    assert copies["notes.txt"].read_text() == "of claude\n"
+    assert copies["plan.txt"].read_text() == PRIVATE["drafts/plan.txt"]

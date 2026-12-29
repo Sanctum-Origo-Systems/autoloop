@@ -88,6 +88,7 @@ Review findings:
 
 CHECKS_COMMIT_MSG = "fix: resolve failing checks after rebase"
 FINDINGS_COMMIT_MSG = "fix: address review findings"
+UNFINISHED_COMMIT_MSG = "wip: unfinished changes of a failed fix"
 
 
 @dataclass
@@ -564,7 +565,8 @@ def _take_out_of_commits(repo_dir: Path, start: str, private: PrivateFiles) -> l
         base = start
     staged = private.find(staged_entries(repo_dir, base))
     if staged:
-        _undo_staged(repo_dir, {path for path, _ in staged}, base, private)
+        tree = {path: (mode, blob) for path, mode, blob in tree_entries(repo_dir, base)}
+        private.set_in_index({path for path, _ in staged}, tree)
     if any(path in message for path, _ in leaked):
         message = ""  # the name of a private file can be private too
     if leaked and git_checked(repo_dir, "diff", "--cached", "--name-only"):
@@ -573,22 +575,6 @@ def _take_out_of_commits(repo_dir: Path, start: str, private: PrivateFiles) -> l
             repo_dir, "commit", "--quiet", "--no-verify", "-m", message or CHECKS_COMMIT_MSG
         )
     return sorted({path for path, _ in leaked | staged})
-
-
-def _undo_staged(repo_dir: Path, paths: set[str], base: str, private: PrivateFiles) -> None:
-    """Give files in the index the version of *base*.
-
-    If a tracked file was overwritten with a private one, it gets that version in the folder too.
-    """
-    tree = {path: (mode, blob) for path, mode, blob in tree_entries(repo_dir, base)}
-    edited = git_checked(repo_dir, "diff-files", "--name-only", "-z").split("\0")
-    private.set_in_index(paths, tree)
-    if overwritten := [path for path in paths if path in tree and path not in edited]:
-        git_checked(
-            private.top,
-            *("checkout-index", "--force", "-z", "--stdin"),
-            input="\0".join(overwritten),
-        )
 
 
 def _checked_commit(repo_dir: Path, branch: str, private: PrivateFiles) -> str:
@@ -601,7 +587,9 @@ def _checked_commit(repo_dir: Path, branch: str, private: PrivateFiles) -> str:
     return commit
 
 
-def commit_fixes(repo_dir: Path, new_files: Collection[str] = ()) -> bool:
+def commit_fixes(
+    repo_dir: Path, new_files: Collection[str] = (), message: str = "", *, hooks: bool = True
+) -> bool:
     """Commit the changes to tracked files, and *new_files*. Returns False if there are none."""
     subprocess.run(["git", "add", "--update", ":/"], cwd=repo_dir, capture_output=True)
     if new_files:
@@ -611,12 +599,18 @@ def commit_fixes(repo_dir: Path, new_files: Collection[str] = ()) -> bool:
             input="\0".join(f":(top,literal){name}" for name in new_files),
         )
     result = subprocess.run(
-        ["git", "commit", "-m", CHECKS_COMMIT_MSG],
+        ["git", "commit", "-m", message or CHECKS_COMMIT_MSG, *([] if hooks else ["--no-verify"])],
         cwd=repo_dir,
         capture_output=True,
         text=True,
     )
     return result.returncode == 0
+
+
+def _new_files(repo_dir: Path, private: PrivateFiles) -> list[str]:
+    """Return the files that the run made. A repo inside, with a slash at the end, can't be added."""
+    names = untracked_files(repo_dir)
+    return sorted(name for name in names if not name.endswith("/") and not private.has(name))
 
 
 def force_push(branch: str, repo_dir: Path, commit: str = "") -> bool:
@@ -874,6 +868,14 @@ def _fix_in_folder(
         return False
     if reason:
         print(reason)
+        if cfg.implement_isolation == "worktree":
+            # Nobody looks into AutoLoop's own worktree, and often not at the output either.
+            comment(
+                "Stopped before it changed anything. The worktree of this branch has changes or"
+                " commits that are not on GitHub, or files in the way. Run"
+                f" `autoloop fix-pr {pr.number}` where AutoLoop runs: it lists them, and says what"
+                " to do."
+            )
         return False
 
     original: tuple[str, str] | None = None
@@ -889,17 +891,21 @@ def _fix_in_folder(
         update_main(repo_dir, cfg)
         actions: list[str] = []
         needs_rebase = is_behind_main(pr.branch, repo_dir, cfg)
-        needs_check_fix = bool(pr.failing_checks)
+        # What a failed run left on the branch has to be checked and pushed too.
+        needs_check_fix = bool(pr.failing_checks or _new_commits(repo_dir, "HEAD"))
 
         if not needs_rebase and not needs_check_fix and not findings:
             print("  PR is up-to-date and checks pass. Nothing to fix.")
             return True
 
         private.links = _submodules(repo_dir, "HEAD", default_branch_ref(cfg))
+        private.branch_files = {path for path, _, _ in tree_entries(repo_dir, "HEAD")}
         if needs_rebase:
             print(f"  Branch is behind main.{' Has conflicts.' if pr.has_conflicts else ''}")
             failed = f"Failed — could not rebase branch `{pr.branch}` on main."
-            if names := private.names and private.in_the_way(_files_of_rebase(repo_dir, cfg)):
+            files = _files_of_rebase(repo_dir, cfg) if private.names else []
+            private.branch_files.update(path for path, _, _ in files)
+            if names := private.in_the_way(files):
                 print(f"  A rebase would overwrite untracked files in {repo_dir}: {shown(names)}")
                 print("  Move them away, then try again.")
                 comment(f"{failed} Untracked files in the folder are in the way.")
@@ -921,8 +927,7 @@ def _fix_in_folder(
         checks_pass = _handle_checks(cfg, repo_dir, findings)
         if _is_elsewhere(repo_dir, original[0]):
             raise RuntimeError(f"Claude left branch `{pr.branch}`, or something on it unfinished")
-        if leaked := _take_out_of_commits(repo_dir, start, private):
-            print(f"  Took files out of the commit that are not part of the fix: {shown(leaked)}")
+        taken = _take_out_of_commits(repo_dir, start, private)
         if not checks_pass:
             failing = ", ".join(pr.failing_checks) if pr.failing_checks else "lint/tests"
             failure = (
@@ -938,16 +943,23 @@ def _fix_in_folder(
 
         if has_staged_changes(repo_dir):
             print("  Committing fixes...")
-            # A repo inside, listed with a slash at the end, can't be committed.
-            new_files = sorted(
-                name
-                for name in untracked_files(repo_dir)
-                if not name.endswith("/") and not private.has(name)
-            )
-            if commit_fixes(repo_dir, new_files):
+            if commit_fixes(repo_dir, _new_files(repo_dir, private)):
                 actions.append("fixed failing checks")
-                if leaked := _take_out_of_commits(repo_dir, start, private):
-                    print(f"  Took copies of private files out of the commit: {shown(leaked)}")
+                taken += _take_out_of_commits(repo_dir, start, private)
+            elif staged_entries(repo_dir):
+                raise RuntimeError("git refused to commit the fix, maybe because of a hook")
+        if taken:
+            print(f"  Left files out that git didn't track before: {shown(taken)}")
+        left_out = {path for path in taken if private.is_needed(path)}
+        if not git_checked(repo_dir, "diff", "--name-only", start, "HEAD"):
+            left_out |= private.changed_and_not_ignored()
+            if taken or left_out:
+                print("  Nothing else was changed, so there is no fix to push.")
+                comment(
+                    "Failed — the only changes were to files that git doesn't track, so there is"
+                    " no fix to push. Manual intervention required."
+                )
+                return False
 
         print("  Pushing...")
         commit = _checked_commit(repo_dir, pr.branch, private)
@@ -957,7 +969,13 @@ def _fix_in_folder(
             return False
 
         summary = ", ".join(actions) if actions else "verified clean"
-        comment(f"Successfully {summary}. CI should pass now.")
+        note = ""
+        if left_out:
+            note = (
+                f" {len(left_out)} new file(s) were left out, because they or their content were"
+                " there before, and git didn't track them. If CI fails, add them by hand."
+            )
+        comment(f"Successfully {summary}. CI should pass now.{note}")
         print(f"  PR #{pr.number} fixed and pushed.")
         return True
     except Exception as exc:
@@ -985,7 +1003,7 @@ def _finish(
     """Return to the default branch, with every private file in the folder and in no commit.
 
     *original* is the branch with its commit from before the run, or None if it wasn't checked out.
-    Commits of a failed run stay on the branch for the next one, if they are safe to push.
+    The changes of a failed run stay on the branch for the next one, if they are safe to push.
     """
     try:
         if original:
@@ -1014,6 +1032,14 @@ def _check_branch(repo_dir: Path, branch: str, start: str, private: PrivateFiles
         raise PrivateFilesError("it is not checked out any more, or something is unfinished")
     if start:
         _take_out_of_commits(repo_dir, start, private)
+        new_files = _new_files(repo_dir, private)
+        if new_files or _edited_tracked_files(repo_dir):
+            # Uncommitted, they would stop the next run. Hooks may be why they are not committed.
+            print(f"  The unfinished changes are in a commit on {branch}, for the next run.")
+            commit_fixes(repo_dir, new_files, UNFINISHED_COMMIT_MSG, hooks=False)
+            _take_out_of_commits(repo_dir, start, private)
+            if _edited_tracked_files(repo_dir):
+                raise PrivateFilesError("its unfinished changes could not be committed")
     else:
         private.unstage()
     commit = _checked_commit(repo_dir, branch, private)
