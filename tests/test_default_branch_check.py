@@ -6,6 +6,7 @@ fakes.
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -187,7 +188,8 @@ def test_failure_is_not_remembered(checked):
 @pytest.mark.parametrize(
     ("command", "output"),
     [
-        (".venv/bin/python tests/check.py", "not found"),
+        # The text depends on the shell: dash on Linux, bash on macOS.
+        (".venv/bin/python tests/check.py", "not found|No such file or directory"),
         (f'"{sys.executable}" -m pytest -q tests', "no tests ran"),
     ],
     ids=["ignored-folder-missing", "no-tests-yet"],
@@ -201,7 +203,7 @@ def test_healthy_default_branch_that_cannot_pass_is_still_built(checked, capsys,
 
     assert checked.built == [42]
     out = capsys.readouterr().out
-    assert output in out
+    assert re.search(output, out)
     assert "Warning: the tests fail on main" in out
 
 
