@@ -21,6 +21,11 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/autoloop"]
 
+[tool.pytest.ini_options]
+# One run writes several hundred thousand small files. Keep only those of failed tests, once.
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 1
+
 [tool.ruff]
 line-length = 100
 

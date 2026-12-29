@@ -16,7 +16,7 @@ test_timeout = 600
 pr_reviewer = "andywidjaja"
 
 # Verification
-verify_cmd = "uv run pytest -n auto"
+verify_cmd = "uv run pytest -n auto --maxprocesses 8"
 
 # Retry / truncation limits
 max_retries = 3
