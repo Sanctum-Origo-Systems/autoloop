@@ -10,6 +10,8 @@ import pytest
 
 from autoloop.cli import main
 
+pytestmark = pytest.mark.usefixtures("own_pr")
+
 
 def _mock_ctx(repo_dir=None, data_dir=None):
     ctx = SimpleNamespace()

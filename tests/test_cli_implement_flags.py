@@ -7,6 +7,8 @@ import pytest
 
 from autoloop.cli import build_parser, main
 
+pytestmark = pytest.mark.usefixtures("own_pr")
+
 
 def test_implement_auto_fix_flag():
     parser = build_parser()

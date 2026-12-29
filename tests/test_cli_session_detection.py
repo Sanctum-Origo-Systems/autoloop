@@ -9,6 +9,8 @@ import pytest
 
 from autoloop.cli import main
 
+pytestmark = pytest.mark.usefixtures("own_pr")
+
 
 def _cfg(**overrides):
     defaults = {

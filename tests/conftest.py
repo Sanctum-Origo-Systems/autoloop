@@ -221,6 +221,12 @@ def orphan_probe(tmp_path: Path):
 
 
 @pytest.fixture()
+def own_pr(monkeypatch) -> None:
+    """Every pull request is from the configured repo. See test_outside_prs.py for the others."""
+    monkeypatch.setattr("autoloop.repo_pr.outside_pr_problem", lambda cfg, pr_number: "")
+
+
+@pytest.fixture()
 def autoloop_toml(tmp_path: Path) -> Path:
     """Write a minimal autoloop.toml and return its path."""
     toml_path = tmp_path / "autoloop.toml"
