@@ -124,12 +124,13 @@ def _delete_tree(path: Path) -> None:
                     directory.chmod(0o700)
         shutil.rmtree(path)
     except OSError as exc:
-        logging.warning("Could not delete the mutation testing copy %s: %s", path, exc)
+        logging.warning("Could not delete the temporary worktree %s: %s", path, exc)
 
 
-def _remove_copy(repo_dir: Path, path: Path) -> None:
-    """Remove a copy's directory and its worktree entry, whichever of them exist.
+def remove_temporary_worktree(repo_dir: Path, path: Path) -> None:
+    """Remove a worktree's directory and its entry in git, whichever of them exist.
 
+    `path` must have its symlinks resolved, as git lists it. Nothing in it is saved.
     Problems are logged, not raised, so they can't hide the error that led here.
     """
     # Git accepts a worktree whose directory is gone, but not one that was damaged in use.
@@ -177,7 +178,7 @@ def mutation_copies(repo_dir: Path, count: int) -> Iterator[list[Path]]:
         yield list(paths)
     finally:
         for path in paths:
-            _remove_copy(repo_dir, path)
+            remove_temporary_worktree(repo_dir, path)
 
 
 def remove_leftover_copies(repo_dir: Path) -> None:
@@ -192,4 +193,4 @@ def remove_leftover_copies(repo_dir: Path) -> None:
     for path in sorted(found):
         match = pattern.fullmatch(path.name)
         if match and not _is_running(int(match[1]), match[2]):
-            _remove_copy(repo_dir, path)
+            remove_temporary_worktree(repo_dir, path)

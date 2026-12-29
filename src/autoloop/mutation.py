@@ -334,7 +334,7 @@ def _mutant_target(repo_dir: Path, path: str) -> Path | None:
     return target
 
 
-def _test_command(config: AutoLoopConfig) -> str:
+def mutation_test_command(config: AutoLoopConfig) -> str:
     """Return the command that tests a mutant."""
     return config.mutation_test_cmd or config.verify_cmd
 
@@ -403,7 +403,7 @@ def _run_mutant(
         except OSError:
             return _Outcome.ERRORED
         failed = _test_run_failed(
-            _test_command(config),
+            mutation_test_command(config),
             repo_dir,
             config.mutation_timeout,
             config.mutation_memory_limit,
@@ -423,7 +423,7 @@ _OUTPUT_TAIL_BYTES = 64 * 1024
 
 
 @dataclass(frozen=True)
-class _UnmutatedRun:
+class UnmutatedRun:
     """What the tests did on the unmutated code.
 
     If the tests didn't pass, `reason` says why no mutant can be scored, and `output` is the
@@ -435,6 +435,11 @@ class _UnmutatedRun:
     warning: str = ""
     output: str = ""
     hint: str = ""
+
+    @property
+    def failed(self) -> bool:
+        """True if the tests themselves failed, not if a limit stopped them."""
+        return bool(self.hint)
 
 
 def _repeat_hint(command: str) -> str:
@@ -460,9 +465,13 @@ def _read_tail(file: IO[bytes]) -> str:
 
 
 def _check_unmutated_run(
-    command: str, repo_dir: Path, timeout: int, memory_limit: int
-) -> _UnmutatedRun:
-    """Run the tests once on the unmutated code, under the same limits as a mutant."""
+    command: str,
+    repo_dir: Path,
+    timeout: int,
+    memory_limit: int,
+    timeout_setting: str = "mutation.timeout",
+) -> UnmutatedRun:
+    """Run the tests once on the unmutated code. `timeout_setting` says where `timeout` is set."""
     reason = hint = ""
     started = time.monotonic()
     with tempfile.TemporaryFile(prefix="autoloop-output-") as output:
@@ -472,21 +481,36 @@ def _check_unmutated_run(
         except subprocess.TimeoutExpired:
             unit = "second" if timeout == 1 else "seconds"
             reason = (
-                f"the unmutated tests don't finish within {timeout} {unit} (`mutation.timeout`)"
+                f"the unmutated tests don't finish within {timeout} {unit} (`{timeout_setting}`)"
             )
         except MemoryLimitExceeded:
             reason = (
                 f"the unmutated tests use more than {memory_limit} MB (`mutation.memory_limit`)"
             )
         if reason:
-            return _UnmutatedRun(reason, output=_read_tail(output), hint=hint)
+            return UnmutatedRun(reason, output=_read_tail(output), hint=hint)
     elapsed = time.monotonic() - started
     if elapsed <= timeout / 2:
-        return _UnmutatedRun()
+        return UnmutatedRun()
     suggested = math.ceil(elapsed * 3 / 10) * 10
-    return _UnmutatedRun(
+    return UnmutatedRun(
         warning=f"the unmutated tests took {elapsed:.1f} seconds, more than half of "
-        f"`mutation.timeout` ({timeout}). Set `mutation.timeout` to {suggested}."
+        f"`{timeout_setting}` ({timeout}). Set `{timeout_setting}` to {suggested}."
+    )
+
+
+def new_folder_timeout(config: AutoLoopConfig) -> tuple[int, str]:
+    """Return the timeout of a run that may first install packages, and the setting it is from."""
+    if config.test_timeout > config.mutation_timeout:
+        return config.test_timeout, "test_timeout"
+    return config.mutation_timeout, "mutation.timeout"
+
+
+def check_unmutated_tests(repo_dir: Path, config: AutoLoopConfig) -> UnmutatedRun:
+    """Run the tests once, as before the first mutant, but allow `new_folder_timeout`."""
+    timeout, setting = new_folder_timeout(config)
+    return _check_unmutated_run(
+        mutation_test_command(config), repo_dir, timeout, config.mutation_memory_limit, setting
     )
 
 
@@ -622,7 +646,7 @@ def _find_proven_files(
         # lock file behind that makes all later runs fail.
         try:
             failed = _test_run_failed(
-                _test_command(config),
+                mutation_test_command(config),
                 copies[copy_number],
                 timeout,
                 memory_limit,
@@ -668,7 +692,10 @@ def _check_tests_notice_break(files: list[str], copy: Path, config: AutoLoopConf
     with _replaced_files({target: _break_source(target.read_bytes()) for target in targets}):
         try:
             failed = _test_run_failed(
-                _test_command(config), copy, config.mutation_timeout, config.mutation_memory_limit
+                mutation_test_command(config),
+                copy,
+                config.mutation_timeout,
+                config.mutation_memory_limit,
             )
         except (subprocess.TimeoutExpired, MemoryLimitExceeded):
             return  # They passed in this copy before, so they did notice.
@@ -772,10 +799,10 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
     memory_limit = config.mutation_memory_limit
     budget = max(config.mutation_max_mutants, 0)
     to_run = mutants[:budget]
-    unmutated = _UnmutatedRun()
+    unmutated = UnmutatedRun()
     if to_run:
         unmutated = _check_unmutated_run(
-            _test_command(config), repo_dir, config.mutation_timeout, memory_limit
+            mutation_test_command(config), repo_dir, config.mutation_timeout, memory_limit
         )
     not_scored = unmutated.reason
     if not_scored:
