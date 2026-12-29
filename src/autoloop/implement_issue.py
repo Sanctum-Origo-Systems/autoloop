@@ -7,6 +7,7 @@ via load_config().
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import logging
 import os
@@ -15,7 +16,8 @@ import re
 import subprocess
 import tempfile
 import time
-from collections.abc import Set
+from collections.abc import Iterator, Set
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,10 +52,14 @@ from autoloop.mutation import (
     Mutant,
     MutationResult,
     Survivor,
+    check_unmutated_tests,
     collect_diff,
     generate_mutants,
+    mutation_test_command,
+    new_folder_timeout,
     run_mutants,
 )
+from autoloop.mutation_copies import remove_temporary_worktree
 from autoloop.prune import delete_branch, format_report, prune, remove_worktree
 from autoloop.redact import clean_output, code_block, publishable
 from autoloop.review_queue import (
@@ -1207,6 +1213,15 @@ def summarize_mutation_result(result: MutationResult) -> str:
     return f"{result.killed}/{tested} mutants killed ({result.kill_rate:.0%}), {others}"
 
 
+def print_unmutated_output(output: str, hint: str) -> None:
+    """Print the end of what the unmutated tests printed, and how to repeat the run."""
+    if output:
+        log_lines = output.splitlines()[-LOG_OUTPUT_LINES:]
+        print("  End of the output of the unmutated tests:\n" + "\n".join(log_lines))
+    if hint:
+        print(f"  {hint}")
+
+
 def run_changed_lines_stage(branch: str, repo_dir: Path | None = None) -> MutationReport:
     """Mutate the lines changed on `branch`, run the tests on each mutant, print the outcome."""
     base = repo_dir or Path()
@@ -1216,11 +1231,7 @@ def run_changed_lines_stage(branch: str, repo_dir: Path | None = None) -> Mutati
     print(f"  Changed-lines mutation: {summarize_mutation_result(result)}")
     for mutant in result.timed_out:
         print(f"  Mutant timed out: {describe_mutant(mutant)}")
-    if result.test_output:
-        log_lines = result.test_output.splitlines()[-LOG_OUTPUT_LINES:]
-        print("  End of the output of the unmutated tests:\n" + "\n".join(log_lines))
-    if result.hint:
-        print(f"  {result.hint}")
+    print_unmutated_output(result.test_output, result.hint)
     return MutationReport(
         result,
         skipped_files,
@@ -1364,6 +1375,188 @@ def mutation_gate(
     if not report.result.passed:
         raise MutationGateError(report, cfg.mutation_threshold)
     return report
+
+
+# --- Default branch check: do its tests pass under the mutation settings? ---
+
+
+def needs_default_branch_check() -> bool:
+    """True if tests that fail on the default branch would fail builds at the mutation check."""
+    return bool(
+        cfg.mutation_mode == "changed-lines"
+        and cfg.mutation_threshold > 0
+        # Without these, no build gets as far as running the unmutated tests.
+        and cfg.test_pattern
+        and cfg.mutation_max_mutants > 0
+    )
+
+
+def _is_protected(issue: dict) -> bool:
+    """True if the issue names a file in `protected_paths`, so that it is never built."""
+    from autoloop.config import touches_protected_path
+    from autoloop.create_issue import extract_files_from_spec
+
+    return touches_protected_path(
+        extract_files_from_spec(issue.get("body") or ""), cfg.protected_paths
+    )
+
+
+def has_issue_to_build(number: int | None = None) -> bool:
+    """True if this run would build issue *number*, or any issue if None. Changes nothing.
+
+    A batch run also builds blocked issues whose dependencies are met, after unblocking them.
+    """
+    if number is not None:
+        issue = get_issue_by_number(number)
+        return issue is not None and not _is_protected(issue) and dependencies_met(issue)
+
+    def is_buildable(issue: dict) -> bool:
+        return not _is_protected(issue) and open_pr_block_reason(issue["number"]) is None
+
+    skipped: set[int] = set()
+    while issue := get_top_ready_issue(exclude=skipped):
+        if is_buildable(issue):
+            return True
+        skipped.add(issue["number"])
+    return any(
+        is_buildable(issue)
+        for issue in find_unblocked_issues()
+        if not PARKED_LABELS & {lbl["name"] for lbl in issue.get("labels", [])}
+    )
+
+
+def _default_branch_pass(commit: str) -> dict:
+    """Return what is remembered when the tests pass on *commit*."""
+    return {
+        "commit": commit,
+        "command": mutation_test_command(cfg),
+        "timeout": new_folder_timeout(cfg)[0],
+        "memory_limit": cfg.mutation_memory_limit,
+        "isolation": cfg.implement_isolation,
+    }
+
+
+def _default_branch_pass_file(ctx: RepoContext) -> Path:
+    return ctx.data_dir / "default_branch_check.json"
+
+
+def has_default_branch_passed(commit: str, ctx: RepoContext) -> bool:
+    """True if the check passed for *commit* with the command and settings of now."""
+    try:
+        text = _default_branch_pass_file(ctx).read_text(encoding="utf-8")
+        return json.loads(text) == _default_branch_pass(commit)
+    except (OSError, ValueError):
+        return False
+
+
+def _remember_default_branch_pass(commit: str, ctx: RepoContext) -> None:
+    try:
+        ctx.data_dir.mkdir(parents=True, exist_ok=True)
+        text = json.dumps(_default_branch_pass(commit))
+        _default_branch_pass_file(ctx).write_text(text, encoding="utf-8")
+    except OSError as exc:
+        logging.warning("Could not save that the default branch passes its tests: %s", exc)
+
+
+def _update_default_branch(ctx: RepoContext) -> str | None:
+    """Get the latest default branch, as a build does. Returns its commit, or None if unknown.
+
+    With worktree isolation, the main checkout stays as it is.
+    """
+    if cfg.implement_isolation == "worktree":
+        subprocess.run(
+            ["git", "fetch", "origin", default_branch_name(cfg)],
+            cwd=ctx.repo_dir,
+            capture_output=True,
+        )
+        return _get_commit_sha(default_branch_ref(cfg), ctx.repo_dir)
+    ensure_clean_main(ctx.repo_dir)
+    commit = _get_commit_sha("HEAD", ctx.repo_dir)
+    # They differ if git could not switch to the default branch.
+    is_default = commit == _get_commit_sha(default_branch_name(cfg), ctx.repo_dir)
+    return commit if is_default else None
+
+
+@contextmanager
+def _default_branch_folder(commit: str, ctx: RepoContext) -> Iterator[Path]:
+    """Yield a folder like the one of a build, with *commit* checked out.
+
+    With worktree isolation this is a temporary worktree, otherwise the main checkout.
+    """
+    if cfg.implement_isolation != "worktree":
+        yield ctx.repo_dir
+        return
+    # Clones of one repo share worktree_dir. The lock allows one run per clone, so a folder
+    # with this name is left over from a run that was killed.
+    clone_id = hashlib.sha256(os.fsencode(ctx.repo_dir)).hexdigest()[:8]
+    path = ctx.worktree_dir.resolve() / f"default-branch-check-{clone_id}"
+    remove_temporary_worktree(ctx.repo_dir, path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "worktree", "add", "--quiet", "--detach", str(path), commit],
+            cwd=ctx.repo_dir,
+            check=True,
+        )
+        yield path
+    finally:
+        remove_temporary_worktree(ctx.repo_dir, path)
+
+
+def check_default_branch(ctx: RepoContext) -> bool:
+    """Run the tests on the latest default branch as the mutation check does before the mutants.
+
+    Returns False only if they fail twice in a row. If they can't be run, or are stopped by the
+    timeout or the memory limit, a warning is printed. A pass is remembered.
+    """
+    commit = _update_default_branch(ctx)
+    if commit is None:
+        print("Warning: could not check the default branch: git can't find or check it out.")
+        return True
+    name = f"{default_branch_name(cfg)} ({commit[:7]})"
+    if has_default_branch_passed(commit, ctx):
+        return True
+    print(f"Running the tests on {name} under the mutation settings...")
+    try:
+        with _default_branch_folder(commit, ctx) as folder:
+            run = check_unmutated_tests(folder, cfg)
+            if run.failed:
+                print("  They fail. Running them once more, in case a test is flaky...")
+                run = check_unmutated_tests(folder, cfg)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"Warning: could not check the default branch: {exc}")
+        return True
+    print_unmutated_output(run.output, run.hint)
+    if run.failed:
+        print(f"The tests fail on {name}, so the fault is on the default branch.")
+        return False
+    if run.reason:
+        print(f"Warning: could not check the default branch: {run.reason}.")
+        return True
+    print("  They pass.")
+    _remember_default_branch_pass(commit, ctx)
+    return True
+
+
+def describe_default_branch_pass(
+    branch: str, repo_dir: Path | None, ctx: RepoContext | None
+) -> str:
+    """Say that the tests pass on the commit that *branch* starts from, or "" if not known."""
+    if ctx is None or not needs_default_branch_check():
+        return ""
+    result = subprocess.run(
+        ["git", "merge-base", default_branch_ref(cfg), branch],
+        capture_output=True,
+        text=True,
+        cwd=repo_dir,
+    )
+    commit = (result.stdout or "").strip()
+    if result.returncode != 0 or not has_default_branch_passed(commit, ctx):
+        return ""
+    return (
+        f"The default branch passes the same tests (commit {commit[:7]}), "
+        "so the cause is in the change."
+    )
 
 
 def scan_test_integrity_violations(diff_text: str, patterns: list[str]) -> list[str]:
@@ -2081,8 +2274,8 @@ def create_pr(
     return None
 
 
-def unblock_ready_issues():
-    """Re-check blocked issues and restore ready label if deps are met."""
+def find_unblocked_issues() -> Iterator[dict]:
+    """Yield the open issues labeled `blocked` whose dependencies are now met."""
     result = subprocess.run(
         [
             "gh",
@@ -2104,23 +2297,27 @@ def unblock_ready_issues():
     )
     if result.returncode != 0:
         return
-    for issue in json.loads(result.stdout):
-        if dependencies_met(issue):
-            subprocess.run(
-                [
-                    "gh",
-                    "issue",
-                    "edit",
-                    str(issue["number"]),
-                    "--repo",
-                    cfg.repo,
-                    "--remove-label",
-                    "blocked",
-                    "--add-label",
-                    "ready",
-                ],
-            )
-            print(f"  Unblocked #{issue['number']}: {issue['title']}")
+    yield from filter(dependencies_met, json.loads(result.stdout))
+
+
+def unblock_ready_issues():
+    """Re-check blocked issues and restore ready label if deps are met."""
+    for issue in find_unblocked_issues():
+        subprocess.run(
+            [
+                "gh",
+                "issue",
+                "edit",
+                str(issue["number"]),
+                "--repo",
+                cfg.repo,
+                "--remove-label",
+                "blocked",
+                "--add-label",
+                "ready",
+            ],
+        )
+        print(f"  Unblocked #{issue['number']}: {issue['title']}")
 
 
 def cleanup_merged_labels():
@@ -2587,12 +2784,7 @@ def implement_single_issue(
     """Implement one issue end-to-end. Returns True if PR created successfully."""
     repo_dir = ctx.repo_dir if ctx else None
     try:
-        from autoloop.config import touches_protected_path
-        from autoloop.create_issue import extract_files_from_spec
-
-        body = issue.get("body") or ""
-        mentioned_files = extract_files_from_spec(body)
-        if touches_protected_path(mentioned_files, cfg.protected_paths):
+        if _is_protected(issue):
             print(f"  #{issue['number']}: touches protected path, skipping.")
             subprocess.run(
                 [
@@ -2718,6 +2910,11 @@ def implement_single_issue(
                     print(f"  Mutation gate error: {gate_report.result.not_scored}")
                 else:
                     print(f"  {gate_msg}")
+                if gate_report is not None and gate_report.result.hint:
+                    # The unmutated tests failed.
+                    if note := describe_default_branch_pass(branch, work_dir, ctx):
+                        print(f"  {note}")
+                        gate_msg += f"\n{note}"
                 last_errors = gate_msg + build_mutation_fix_section(gate_report, auto_fix)
                 post_attempt_failure(issue["number"], attempt, gate_msg)
                 if gate_report is not None and gate_report.result.not_scored:
@@ -3065,7 +3262,10 @@ def main(
     auto_fix=False,
     ignore_open_prs=False,
 ):
-    """Implement *issue*, or a batch of ready issues. *ignore_open_prs* only affects *issue*."""
+    """Implement *issue*, or a batch of ready issues. *ignore_open_prs* only affects *issue*.
+
+    A batch run raises SystemExit(1) if the default branch's own tests would fail every build.
+    """
     global cfg
     if cfg is None:
         cfg = load_config()
@@ -3093,6 +3293,17 @@ def main(
         # --issue run must change nothing.
         if issue is not None and not ignore_open_prs and targeted_issue_blocked(issue):
             return
+
+        # Also before the housekeeping: a batch run that stops here must change no labels.
+        if (
+            needs_default_branch_check()
+            and has_issue_to_build(issue)
+            and not check_default_branch(ctx)
+        ):
+            if issue is None:
+                print("Stopped before the first build. No labels were changed.")
+                raise SystemExit(1)
+            print(f"Warning: building #{issue} anyway, because it may be the fix.")
 
         cleanup_merged_labels()
         unblock_ready_issues()

@@ -34,6 +34,18 @@ The first run differs from the normal test run (`verify_cmd`) in three ways:
 
 The log shows the last 40 lines of the test output, and the comment the last 1,500 characters. If the tests failed, both also give the command that repeats the run with the two variables.
 
+### The default branch is checked first
+
+If the default branch's own tests fail this way, builds fail too, whatever the agent does. So with `mutation.threshold` above `0`, implement runs these tests once on the latest default branch before the first build of a run, and before it changes any label. If nothing is ready to build, it skips the check.
+
+- **The tests fail:** they run once more, in case a test is flaky. If they fail again, a batch run stops with exit code 1. No agent starts, and no label or comment changes. The log names the default branch as the cause and shows the end of the test output and the command to repeat the run. `autoloop implement --issue N` only prints this as a warning and builds the issue, because it may be the one that fixes the tests.
+- **The tests time out or go over the memory limit:** a warning, and the run goes on. The timeout is the larger of `test_timeout` and `mutation.timeout`, because a new folder may first have to install its packages.
+- **The tests pass:** the run goes on. The pass is remembered, so the next run skips the check until the default branch has a new commit, or the test command, the timeout, the memory limit or `implement.isolation` changes.
+
+With [worktree isolation](how-it-works.md#worktree-isolation), the check uses a temporary worktree and leaves your checkout alone. Without it, the check resets your checkout to the default branch, as each build does.
+
+If the default branch passed and the tests then fail in a build, the comment on the issue says so: the cause is in the change.
+
 ### Private data in comments
 
 Comments can be public. AutoLoop cleans the test output before it puts it in one, also when the normal tests fail. The work folder is shown as `.`, and [what AutoLoop cleans everywhere](how-it-works.md#what-autoloop-posts-in-public) applies too. The log on your machine shows the output of the first run unchanged.
