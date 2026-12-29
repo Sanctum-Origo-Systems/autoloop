@@ -105,6 +105,8 @@ class Checked:
 def real_builds(world, tmp_path, monkeypatch):
     checked = Checked(world, tmp_path, monkeypatch)
     world.gh = checked.gh
+    # rmtree deletes by bare name, which conftest's WriteGuard takes as relative to the cwd.
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(implement_issue, "detect_active_claude_session", lambda *a: False)
     monkeypatch.setattr(implement_issue, "_refresh_review_queue_safely", lambda: None)
     monkeypatch.setattr(implement_issue, "open_pr_block_reason", lambda number: None)
