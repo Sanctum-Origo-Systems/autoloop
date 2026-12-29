@@ -59,8 +59,11 @@ If a fix fails, its unfinished changes stay in a local commit, and the next `fix
 - tracked files have uncommitted edits, or a rebase or merge is in progress
 - the PR's branch has local commits that aren't on GitHub. They are your own, or were left by a run that was killed
 - the pull request has a different file with the name of an untracked one, which would be overwritten
+- the branch has newer commits on GitHub, and the unfinished fix of an earlier run here
 
 In AutoLoop's own worktree, a comment on the pull request says that it stopped, without the names.
+
+Commits that somebody else pushes to the branch are never overwritten. `fix-pr` starts from the newest commit on GitHub. If the branch gets another one during the run, nothing is pushed: the fix stays checked out on a local branch `<branch>-unpushed-<commit>`, and a comment says so. Run `fix-pr` again to fix the newer state.
 
 Not covered: files that you create or edit while `fix-pr` runs, and private text that Claude types or copies into another file that the pull request has. Look at the pull request before you merge it.
 

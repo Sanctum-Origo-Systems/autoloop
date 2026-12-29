@@ -11,6 +11,9 @@ Detects what's wrong with a PR and applies the appropriate fix:
 The folder can be a person's own checkout. Files that git didn't track before the run are never
 pushed and stay in the folder (see private_files.py). The run doesn't start if tracked files have
 uncommitted edits, or if the branch has commits that aren't on GitHub.
+
+Commits that somebody else pushes to the branch are never overwritten. The run starts from the
+commit that it fetched, and pushes only if the branch still has that commit.
 """
 
 from __future__ import annotations
@@ -470,7 +473,10 @@ def _describe_commits(repo_dir: Path, commits: list[str], limit: int = 5) -> str
 
 
 def _checked_commit_key(branch: str) -> str:
-    """Return the git setting with the last commit of a failed run that is safe to push later."""
+    """Return the git setting for the commits of a failed run that are safe to push later.
+
+    The value is the last commit, and the commit that the remote branch had at that time.
+    """
     return f"branch.{branch}.autoloopFixPr"
 
 
@@ -496,15 +502,30 @@ def _uncommitted_work(repo_dir: Path, private: PrivateFiles) -> str:
     return ""
 
 
-def _unpublished_work(repo_dir: Path, branch: str, private: PrivateFiles) -> str:
+def _is_ancestor(repo_dir: Path, commit: str, other: str) -> bool:
+    """True if *commit* is *other* or one of the commits before it."""
+    result = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", commit, other],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode > 1:
+        raise RuntimeError(f"git merge-base failed: {result.stderr.strip()}")
+    return result.returncode == 0
+
+
+def _unpublished_work(repo_dir: Path, branch: str, fetched: str, private: PrivateFiles) -> str:
     """Return why the run must not start because of commits or untracked files, or "".
 
     Commits that aren't on the remote aren't from this run. They are somebody's own work, or were
-    left by a run that was killed before it could take private files out of them.
+    left by a run that was killed before it could take private files out of them. *fetched* is the
+    commit of the remote branch.
     """
     ref = f"refs/heads/{branch}"
     local = git_checked(repo_dir, "for-each-ref", "--format=%(objectname)", ref).strip()
-    checked = _git_output(repo_dir, "config", "--get", _checked_commit_key(branch)).strip()
+    value = _git_output(repo_dir, "config", "--get", _checked_commit_key(branch))
+    checked, _, checked_with = value.strip().partition(" ")
     commits = _new_commits(repo_dir, ref) if local and local != checked else []
     if saved := private.saved_names():
         # Left by a run that was killed. Switching away from a commit deletes its files.
@@ -526,8 +547,20 @@ def _unpublished_work(repo_dir: Path, branch: str, private: PrivateFiles) -> str
             )
         return f"{text} `git reset origin/{branch}` on {branch}, which keeps their files."
 
-    target = local or f"refs/remotes/origin/{branch}"
-    names = private.names and private.in_the_way(tree_entries(repo_dir, target), same_is_fine=True)
+    # A failed run can have rebased the branch. Then the remote commit isn't in it, and isn't newer.
+    is_same = local == checked and fetched == checked_with
+    if local and not is_same and not _is_ancestor(repo_dir, fetched, local):
+        if not _is_ancestor(repo_dir, local, fetched):
+            return (
+                f"  {branch} has newer commits on GitHub, and other ones in {repo_dir}, such as an"
+                " unfinished fix. They can't be combined without a merge.\n"
+                f"  To keep the local ones on another branch, run `git branch -m {branch}"
+                f" {branch}-old`, then try again."
+            )
+    names: set[str] = set()
+    for commit in filter(None, (local, fetched)):
+        if private.names:
+            names |= private.in_the_way(tree_entries(repo_dir, commit), same_is_fine=True)
     if names:
         return (
             f"  Untracked files in {repo_dir} that the pull request has too: {shown(names)}\n"
@@ -613,16 +646,47 @@ def _new_files(repo_dir: Path, private: PrivateFiles) -> list[str]:
     return sorted(name for name in names if not name.endswith("/") and not private.has(name))
 
 
-def force_push(branch: str, repo_dir: Path, commit: str = "") -> bool:
-    """Force-push the rebased branch, or exactly *commit* to it."""
+def force_push(branch: str, repo_dir: Path, commit: str = "", expected: str = "") -> bool:
+    """Force-push the rebased branch, or exactly *commit* to it.
+
+    git refuses if the branch on the remote isn't at *expected*. Without that, git compares with
+    what was fetched last, which can include a commit that is newer than the work.
+    """
+    lease = f"--force-with-lease={branch}:{expected}" if expected else "--force-with-lease"
     refspec = f"{commit}:refs/heads/{branch}" if commit else branch
     result = subprocess.run(
-        ["git", "push", "--force-with-lease", "origin", refspec],
+        ["git", "push", lease, "origin", refspec],
         cwd=repo_dir,
         capture_output=True,
         text=True,
     )
     return result.returncode == 0
+
+
+def _bring_up_to_date(repo_dir: Path, fetched: str) -> None:
+    """Add newer commits of the remote branch to the checked-out one, which can be older."""
+    if _is_ancestor(repo_dir, "HEAD", fetched):
+        git_checked(repo_dir, "merge", "--ff-only", "--quiet", fetched)
+
+
+def _fetch_branch(repo_dir: Path, branch: str) -> str | None:
+    """Fetch the branch, and return its commit on the remote, or None if that failed."""
+    ref = f"refs/remotes/origin/{branch}"
+    result = subprocess.run(
+        ["git", "fetch", "origin", f"+refs/heads/{branch}:{ref}"], cwd=repo_dir, capture_output=True
+    )
+    return git_checked(repo_dir, "rev-parse", ref).strip() if result.returncode == 0 else None
+
+
+def _move_to_own_branch(repo_dir: Path, branch: str, commit: str, newest: str) -> str:
+    """Leave the fix checked out on a branch of its own, and return its name.
+
+    The PR's branch gets the *newest* commit of the remote, so that the next run can start there.
+    """
+    name = f"{branch}-unpushed-{commit[:7]}"
+    git_checked(repo_dir, "checkout", "--quiet", "--no-track", "-b", name)
+    git_checked(repo_dir, "branch", "--force", branch, newest)
+    return name
 
 
 def post_pr_comment(pr_number: int, repo: str, message: str) -> None:
@@ -833,24 +897,23 @@ def fix_pr(
         private.close()
 
 
-def _prepare(repo_dir: Path, pr: PrState, private: PrivateFiles) -> str | None:
+def _prepare(repo_dir: Path, pr: PrState, private: PrivateFiles) -> tuple[str | None, str]:
     """Look for everything that stops the run, and make a second copy of the private files.
 
-    Returns the reason, "" to go on, or None if the branch can't be fetched. A reason is printed,
-    but not posted, because a file name can be private too.
+    Returns the reason, "" to go on, or None if the branch can't be fetched, and the commit that
+    was fetched. A reason is printed, but not posted, because a file name can be private too.
     """
     private.restore()  # from the copy of a run that was killed
     if reason := _uncommitted_work(repo_dir, private):
-        return reason
-    refspec = f"+refs/heads/{pr.branch}:refs/remotes/origin/{pr.branch}"
-    result = subprocess.run(["git", "fetch", "origin", refspec], cwd=repo_dir, capture_output=True)
-    if result.returncode != 0:
-        return None
-    if reason := _unpublished_work(repo_dir, pr.branch, private):
-        return reason
+        return reason, ""
+    fetched = _fetch_branch(repo_dir, pr.branch)
+    if fetched is None:
+        return None, ""
+    if reason := _unpublished_work(repo_dir, pr.branch, fetched, private):
+        return reason, fetched
     private.put_back()
     private.save()
-    return ""
+    return "", fetched
 
 
 def _fix_in_folder(
@@ -862,7 +925,7 @@ def _fix_in_folder(
         post_pr_comment(pr.number, cfg.repo, f"{COMMENT_PREFIX} {text}")
 
     try:
-        reason = _prepare(repo_dir, pr, private)
+        reason, fetched = _prepare(repo_dir, pr, private)
     except (RuntimeError, OSError) as exc:
         print(f"  Could not tell what is uncommitted in {repo_dir}: {exc}")
         return False
@@ -885,6 +948,8 @@ def _fix_in_folder(
             print(f"  Could not checkout branch {pr.branch}.")
             comment(f"Failed — could not checkout branch `{pr.branch}`.")
             return False
+        original = _branch_and_commit(repo_dir)
+        _bring_up_to_date(repo_dir, fetched)
         original = _branch_and_commit(repo_dir)
         private.refresh()
 
@@ -963,7 +1028,19 @@ def _fix_in_folder(
 
         print("  Pushing...")
         commit = _checked_commit(repo_dir, pr.branch, private)
-        if not force_push(pr.branch, repo_dir, commit):
+        if not force_push(pr.branch, repo_dir, commit, fetched):
+            newest = _fetch_branch(repo_dir, pr.branch)
+            if newest and newest != fetched:
+                name = _move_to_own_branch(repo_dir, pr.branch, commit, newest)
+                original = None  # so that the fix stays checked out
+                newer = f"`{pr.branch}` got newer commits during the run, so nothing was pushed."
+                print(f"  {newer}\n  The fix is on the local branch {name}, in {repo_dir}.")
+                comment(
+                    f"Failed — {newer} The fix is on the local"
+                    f" branch `{name}` where AutoLoop runs. Run `autoloop fix-pr {pr.number}`"
+                    " again to fix the newer state."
+                )
+                return False
             print("  Push failed.")
             comment(f"Failed — force push to `{pr.branch}` was rejected.")
             return False
@@ -985,7 +1062,7 @@ def _fix_in_folder(
         comment(f"Failed — unexpected error: {shown_error}")
         return False
     finally:
-        _finish(cfg, repo_dir, original, start, private)
+        _finish(cfg, repo_dir, original, start, fetched, private)
 
 
 def _is_elsewhere(repo_dir: Path, branch: str) -> bool:
@@ -998,17 +1075,18 @@ def _finish(
     repo_dir: Path,
     original: tuple[str, str] | None,
     start: str,
+    fetched: str,
     private: PrivateFiles,
 ) -> None:
     """Return to the default branch, with every private file in the folder and in no commit.
 
-    *original* is the branch with its commit from before the run, or None if it wasn't checked out.
+    *original* is the branch with its commit from before the run, or None to leave the branch alone.
     The changes of a failed run stay on the branch for the next one, if they are safe to push.
     """
     try:
         if original:
             try:
-                _check_branch(repo_dir, original[0], start, private)
+                _check_branch(repo_dir, original[0], start, fetched, private)
             except (RuntimeError, OSError) as exc:
                 print(f"  Putting {original[0]} back as it was before the run: {exc}")
                 _put_branch_back(repo_dir, *original, private)
@@ -1026,7 +1104,9 @@ def _finish(
             print(f"  {error}")
 
 
-def _check_branch(repo_dir: Path, branch: str, start: str, private: PrivateFiles) -> None:
+def _check_branch(
+    repo_dir: Path, branch: str, start: str, fetched: str, private: PrivateFiles
+) -> None:
     """Take private files out of the index and the branch, and note that it is safe to push."""
     if _is_elsewhere(repo_dir, branch):
         raise PrivateFilesError("it is not checked out any more, or something is unfinished")
@@ -1044,7 +1124,7 @@ def _check_branch(repo_dir: Path, branch: str, start: str, private: PrivateFiles
         private.unstage()
     commit = _checked_commit(repo_dir, branch, private)
     if _new_commits(repo_dir, commit):
-        _git_output(repo_dir, "config", _checked_commit_key(branch), commit)
+        _git_output(repo_dir, "config", _checked_commit_key(branch), f"{commit} {fetched}")
 
 
 def _leave_branch(cfg: AutoLoopConfig, repo_dir: Path, private: PrivateFiles) -> None:
