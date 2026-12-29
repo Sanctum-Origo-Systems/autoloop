@@ -455,6 +455,7 @@ def test_edit_after_a_closed_pr_is_on_a_local_branch_that_never_expires(world):
     [name] = [name for name in world.branches() if name != BRANCH]
     assert name == f"{BRANCH}-local-{world.branches()[name][:7]}"
     assert _git(world.repo, "rev-parse", f"{name}~1") == first
+    assert "before the next build" in _git(world.repo, "log", "-1", "--format=%s", name)
     for path in ("README.md", "notes.txt"):
         assert _git(world.repo, "show", f"{name}:{path}") == WORK.strip()
     assert "autoloopissue" not in (world.repo / ".git" / "config").read_text()

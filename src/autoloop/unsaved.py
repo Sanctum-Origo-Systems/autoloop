@@ -88,12 +88,12 @@ def hidden_edits(folder: Path) -> dict[str, str]:
             flags[entry[2:]] = entry[0]
     if not flags:
         return {}
-    index = git_output(folder, "rev-parse", "--path-format=absolute", "--git-path", "index")
+    index = git_output(folder, "rev-parse", "--git-path", "index").removesuffix("\n")
     handle, copy = tempfile.mkstemp(prefix="autoloop-index-")
     os.close(handle)
     try:
         # Take the marks off in a copy of the index, and let git compare.
-        shutil.copyfile(index.removesuffix("\n"), copy)
+        shutil.copyfile(folder / index, copy)
         env, plain = {"GIT_INDEX_FILE": copy}, ("-c", "core.sparseCheckout=false")
         names = "\0".join(flags)
         for option in ("--no-assume-unchanged", "--no-skip-worktree"):

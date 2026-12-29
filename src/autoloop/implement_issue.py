@@ -32,6 +32,7 @@ from autoloop.config import (
 )
 from autoloop.context import resolve_section
 from autoloop.edits import (
+    LEFTOVER_MESSAGE,
     WIP_MESSAGE,
     BlockedWorktreeError,
     UnsavedEditsError,
@@ -893,7 +894,10 @@ def make_room_for_build(wt_path: Path, branch: str, issue_number: int, repo_dir:
     if wt_path.exists():
         check_not_locked(wt_path)
         try:
-            save_edits(wt_path, branch)
+            is_failed_build = get_unfinished_issue(branch, repo_dir) is not None
+            save_edits(
+                wt_path, branch, message=WIP_MESSAGE if is_failed_build else LEFTOVER_MESSAGE
+            )
         except UnsavedEditsError as exc:
             aside, number = move_worktree_aside(wt_path, repo_dir)
             print(f"  Moved the edits of an earlier build to {aside}: {exc}")

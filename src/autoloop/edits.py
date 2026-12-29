@@ -19,7 +19,8 @@ from autoloop.unsaved import (
 )
 
 WIP_MESSAGE = "wip: uncommitted changes of a failed build"
-STAGED_MESSAGE = "wip: staged changes of a failed build"
+LEFTOVER_MESSAGE = "wip: uncommitted changes found before the next build"
+STAGED_MESSAGE = "wip: staged changes that were changed again later"
 STASH_MESSAGE = "autoloop: edits in this checkout before a build"
 
 
@@ -77,13 +78,15 @@ def has_edits(work_dir: Path, earlier: Set[str] | None = None) -> bool:
     return changed or bool(new)
 
 
-def save_edits(work_dir: Path, branch: str, earlier: Set[str] | None = None) -> str:
+def save_edits(
+    work_dir: Path, branch: str, earlier: Set[str] | None = None, message: str = WIP_MESSAGE
+) -> str:
     """Commit the uncommitted edits in *work_dir* to *branch*, which is checked out there.
 
     Return the commit ID, or "" if there was nothing to save. Ignored files are left out, and no
     hooks run. Raise UnsavedEditsError if anything is, or may be, left behind.
     """
-    commit = _commit_edits(work_dir, branch, earlier)
+    commit = _commit_edits(work_dir, branch, earlier, message)
     # A worktree of our own is removed or reset next. A person's checkout, with *earlier*, isn't.
     if earlier is None:
         root = Path(_run(["rev-parse", "--show-toplevel"], work_dir)[1].removesuffix("\n"))
@@ -116,7 +119,7 @@ def _has_version_only_in_index(work_dir: Path) -> bool:
     return bool(both)
 
 
-def _commit_edits(work_dir: Path, branch: str, earlier: Set[str] | None) -> str:
+def _commit_edits(work_dir: Path, branch: str, earlier: Set[str] | None, message: str) -> str:
     changed, new = _find_edits(work_dir, earlier)
     _, head = _run(["symbolic-ref", "--quiet", "HEAD"], work_dir, ok=(0, 1))
     is_on_branch = head.strip() == f"refs/heads/{branch}"
@@ -134,7 +137,7 @@ def _commit_edits(work_dir: Path, branch: str, earlier: Set[str] | None) -> str:
     if new:
         paths = "\0".join(f":(top,literal){name}" for name in sorted(new))
         _run(["add", "--pathspec-from-file=-", "--pathspec-file-nul"], work_dir, input=paths)
-    _commit(work_dir, WIP_MESSAGE)
+    _commit(work_dir, message)
     if has_edits(work_dir, earlier):
         raise UnsavedEditsError("some edits are still not committed")
     return _run(["rev-parse", "HEAD"], work_dir)[1].strip()
