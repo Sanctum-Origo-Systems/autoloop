@@ -128,20 +128,18 @@ worktree_only = pytest.mark.parametrize("world", ["worktree"], indirect=True)
 off_only = pytest.mark.parametrize("world", ["off"], indirect=True)
 
 
-def test_batch_run_stops_before_it_changes_anything(checked, capsys):
+@pytest.mark.parametrize("issue", [None, 42])
+def test_failure_gives_a_warning_and_the_run_goes_on(checked, capsys, issue):
     commit = checked.push("fail")
 
-    with pytest.raises(SystemExit) as stopped:
-        checked.run_batch(max_issues=5)
+    checked.run_batch(issue=issue)
 
-    assert stopped.value.code == 1
-    assert checked.built == []
-    assert checked.changes() == []
+    assert checked.built == [42]
     assert len(checked.runs) == 2
     assert checked.worktrees() == 0
     out = capsys.readouterr().out
     assert "tests/check.py::test_fox" in out
-    assert f"The tests fail on main ({commit[:7]}), so the fault is on the default branch." in out
+    assert f"Warning: the tests fail on main ({commit[:7]}), before any change." in out
     assert f'PYTHONDONTWRITEBYTECODE=1 PYTHONPYCACHEPREFIX="$(mktemp -d)" {COMMAND}' in out
     assert not (checked.repo / ".autoloop.lock").exists()
 
@@ -149,22 +147,29 @@ def test_batch_run_stops_before_it_changes_anything(checked, capsys):
 def test_failure_is_not_remembered(checked):
     checked.push("fail")
     for expected_runs in (2, 4):
-        with pytest.raises(SystemExit):
-            checked.run_batch()
+        checked.run_batch()
         assert len(checked.runs) == expected_runs
 
 
-def test_targeted_run_warns_and_goes_on(checked, capsys):
-    checked.push("fail")
+@pytest.mark.parametrize(
+    ("command", "output"),
+    [
+        (".venv/bin/python tests/check.py", "not found"),
+        (f'"{sys.executable}" -m pytest -q tests', "no tests ran"),
+    ],
+    ids=["ignored-folder-missing", "no-tests-yet"],
+)
+@worktree_only
+def test_healthy_default_branch_that_cannot_pass_is_still_built(checked, capsys, command, output):
+    checked.push("pass")
+    checked.cfg.verify_cmd = command
 
-    checked.run_batch(issue=42)
+    checked.run_batch()
 
     assert checked.built == [42]
-    assert len(checked.runs) == 2
     out = capsys.readouterr().out
-    assert "tests/check.py::test_fox" in out
-    assert "the fault is on the default branch" in out
-    assert "Warning: building #42 anyway" in out
+    assert output in out
+    assert "Warning: the tests fail on main" in out
 
 
 def test_flaky_test_does_not_stop_the_run(checked):
@@ -288,11 +293,11 @@ def test_folder_of_a_killed_run_is_replaced(checked, monkeypatch):
     checked.push("fail")
     with monkeypatch.context() as patched:
         patched.setattr(implement_issue, "remove_temporary_worktree", lambda *a: None)
-        assert check_default_branch(checked.ctx) is False
+        check_default_branch(checked.ctx)
     assert checked.worktrees() == 1
 
     checked.push("pass")
-    assert check_default_branch(checked.ctx) is True
+    check_default_branch(checked.ctx)
 
     assert len(set(checked.runs)) == 1
     assert checked.worktrees() == 0
@@ -303,7 +308,7 @@ def test_git_failure_gives_only_a_warning(checked, capsys):
     checked.push("fail")
     checked.ctx.worktree_dir.parent.mkdir(parents=True, exist_ok=True)
     checked.ctx.worktree_dir.write_text("a file is in the way\n")
-    assert check_default_branch(checked.ctx) is True
+    check_default_branch(checked.ctx)
     assert "Warning: could not check the default branch" in capsys.readouterr().out
     assert checked.runs == []
 
@@ -315,7 +320,7 @@ def test_other_branch_is_not_taken_for_the_default_branch(checked, capsys, monke
     _git(checked.repo, "checkout", "-q", "-b", "other")
     _git(checked.repo, "commit", "-q", "--allow-empty", "-m", "other work")
     monkeypatch.setattr(implement_issue, "ensure_clean_main", lambda repo_dir: None)
-    assert check_default_branch(checked.ctx) is True
+    check_default_branch(checked.ctx)
     assert "Warning: could not check the default branch" in capsys.readouterr().out
     assert checked.runs == []
 
@@ -359,12 +364,7 @@ def test_batch_run_with_nothing_to_build_skips_the_check(
     assert checked.changes() == []
 
     checked.push("fail")
-    if expected:
-        with pytest.raises(SystemExit):
-            checked.run_batch()
-        assert checked.changes() == []
-    else:
-        checked.run_batch()
+    checked.run_batch()
     assert bool(checked.runs) is expected
 
 
@@ -402,7 +402,7 @@ def _agent_breaks_tests(world):
     return agent
 
 
-def test_comment_says_that_the_cause_is_in_the_change(real_builds, monkeypatch, capsys):
+def test_comment_says_that_the_default_branch_passed(real_builds, monkeypatch, capsys):
     commit = real_builds.push("pass")
     monkeypatch.setattr(implement_issue, "implement", _agent_breaks_tests(real_builds.world))
 
@@ -410,8 +410,8 @@ def test_comment_says_that_the_cause_is_in_the_change(real_builds, monkeypatch, 
 
     assert real_builds.world.builds == 1
     note = (
-        f"The default branch passes the same tests (commit {commit[:7]}), "
-        "so the cause is in the change."
+        f"The default branch passed the same tests (commit {commit[:7]}), "
+        "so the cause is probably in the change."
     )
     [comment] = [c[-1] for c in real_builds.changes() if "Attempt 1 failed" in c[-1]]
     assert "tests/check.py::test_fox" in comment
@@ -424,9 +424,9 @@ def test_comment_says_that_the_cause_is_in_the_change(real_builds, monkeypatch, 
 
 def test_note_only_for_the_commit_that_passed(checked):
     checked.push("pass")
-    assert check_default_branch(checked.ctx)
+    check_default_branch(checked.ctx)
     _git(checked.repo, "branch", "fox", "origin/main")
-    assert "The default branch passes" in describe_default_branch_pass(
+    assert "The default branch passed" in describe_default_branch_pass(
         "fox", checked.repo, checked.ctx
     )
     assert describe_default_branch_pass("fox", checked.repo, None) == ""
