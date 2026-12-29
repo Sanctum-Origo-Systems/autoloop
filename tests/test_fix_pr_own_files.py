@@ -215,3 +215,29 @@ def test_only_known_places_add_everything():
     found = subprocess.run(cmd, capture_output=True, text=True).stdout.splitlines()
     # A temporary worktree of the default branch, with nobody else's files in it.
     assert [line.removeprefix(source + "/").split(":")[0] for line in found] == ["repo_pr.py"]
+
+
+@pytest.mark.parametrize("how", ["checks still fail", "claude fails", "error"])
+def test_failed_run_does_not_leave_a_private_file_for_the_next_one(world, monkeypatch, how):
+    """Claude commits everything, and the run fails. The next run pushes the branch."""
+    world.write_private()
+
+    def claude(*args, repo_dir, **kwargs):
+        (repo_dir / "half.txt").write_text("half fixed\n")
+        _git(repo_dir, "add", "-A")
+        _git(repo_dir, "commit", "-m", "fix: half of it")
+        if how == "error":
+            raise subprocess.TimeoutExpired("claude", 1)
+        return SimpleNamespace(success=how != "claude fails")
+
+    good = world.claude
+    monkeypatch.setattr(world, "claude", claude)
+    assert world.fix()[0] is False
+    assert world.pushed("rev-parse", "pr") == world.pushed_before
+
+    monkeypatch.setattr(world, "claude", good)
+    assert world.fix("- fix the cat")[0] is True
+
+    assert world.pushed_files() & {*PRIVATE} == set()
+    assert {"half.txt", *OWN} <= world.pushed_files()
+    assert (world.folder / "notes.txt").exists()

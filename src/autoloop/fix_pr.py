@@ -720,7 +720,13 @@ def fix_pr(
 
         print("  Running checks...")
         start = _git_output(repo_dir, "rev-parse", "HEAD").strip()
-        if not _handle_checks(cfg, repo_dir, findings):
+        try:
+            checks_pass = _handle_checks(cfg, repo_dir, findings)
+        finally:
+            # Also after a failure, because the next run would push these commits.
+            if leaked := _take_out_of_commits(repo_dir, start, private):
+                print(f"  Took files out of the commit that are not part of the fix: {leaked}")
+        if not checks_pass:
             failing = ", ".join(pr.failing_checks) if pr.failing_checks else "lint/tests"
             reason = (
                 "could not address review findings"
@@ -738,8 +744,6 @@ def fix_pr(
         if findings:
             actions.append("addressed review findings")
 
-        if leaked := _take_out_of_commits(repo_dir, start, private):
-            print(f"  Took files out of the commit that are not part of the fix: {leaked}")
         if has_staged_changes(repo_dir):
             print("  Committing fixes...")
             staged = _git_checked(repo_dir, "diff", "--cached", "--name-only", "-z", "--no-renames")
