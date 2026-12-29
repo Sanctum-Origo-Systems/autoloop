@@ -253,6 +253,12 @@ def publish_report(
         for name, content in contents.items():
             (worktree / name).parent.mkdir(parents=True, exist_ok=True)
             (worktree / name).write_bytes(content)
+        # Commit hooks often run tools from there. Git ignores it, so a new worktree has none.
+        tools, linked = repo_dir / "node_modules", worktree / "node_modules"
+        if tools.is_dir() and not linked.exists():
+            linked.mkdir()  # not a link itself, which the pattern `node_modules/` doesn't ignore
+            for tool in tools.iterdir():
+                (linked / tool.name).symlink_to(tool)
 
     name = branch
     try:

@@ -304,6 +304,28 @@ def test_formatting_hook_two_runs(clean, monkeypatch, capsys, report):
 
 
 @pytest.mark.parametrize("report", ["eval", "jev"])
+def test_hook_with_a_tool_from_node_modules(clean, monkeypatch, capsys, report):
+    (clean.repo_dir / ".gitignore").write_text("node_modules/\n")
+    _git(clean, "add", ".gitignore")
+    _git(clean, "commit", "-q", "-m", "ignore")
+    _git(clean, "push", "-q", "origin", "main")
+    tool = clean.repo_dir / "node_modules" / ".bin" / "fmt"
+    tool.parent.mkdir(parents=True)
+    tool.write_text('#!/bin/sh\necho formatted >> "$1"\n')
+    tool.chmod(0o755)
+    _hook(clean, f"node_modules/.bin/fmt {REPORT_FILES[report][0]} && git add --all")
+
+    _publish(clean, monkeypatch, report)
+
+    assert "PR created:" in capsys.readouterr().out
+    files, content = _on_origin(clean)
+    assert list(files.values()) == [REPORT_FILES[report]]
+    assert "formatted\n" in content
+    assert tool.exists()
+    _assert_clean(clean)
+
+
+@pytest.mark.parametrize("report", ["eval", "jev"])
 def test_first_report_ever(clean, monkeypatch, capsys, report):
     _git(clean, "rm", "-q", "-r", "EVAL.md", "autoloop")
     _git(clean, "commit", "-q", "-m", "no reports")
