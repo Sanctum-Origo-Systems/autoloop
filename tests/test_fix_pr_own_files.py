@@ -3,13 +3,16 @@
 Real git repos with a local bare origin. Only gh and Claude are fakes.
 """
 
+import os
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
 from autoloop.fix_pr import fix_pr
+from autoloop.private_files import PrivateFiles, PrivateFilesError, shown
 from tests.test_fix_pr import _build_repo, _cfg, _ctx, _fake_pr_info, _git
 
 PRIVATE = {
@@ -241,3 +244,483 @@ def test_failed_run_does_not_leave_a_private_file_for_the_next_one(world, monkey
     assert world.pushed_files() & {*PRIVATE} == set()
     assert {"half.txt", *OWN} <= world.pushed_files()
     assert (world.folder / "notes.txt").exists()
+
+
+# --- Found in testing ---
+
+
+def _claude(world, *steps, success=True):
+    """Make Claude fix the check, and run each step: git arguments, or a function."""
+
+    def claude(*args, repo_dir, **kwargs):
+        (repo_dir / "fixed.txt").write_text("fixed\n")
+        for step in steps:
+            if callable(step):
+                step(repo_dir)
+            else:
+                _git(repo_dir, *step.split())
+        return SimpleNamespace(success=success)
+
+    world.claude = claude
+
+
+def _pushed_content(world) -> list[str]:
+    """The content of every file in the remote, whether or not a branch still has it."""
+    objects = world.pushed("cat-file", "--batch-all-objects", "--batch-check").splitlines()
+    return [
+        world.pushed("cat-file", "blob", line.split()[0]) for line in objects if " blob " in line
+    ]
+
+
+def _assert_private(world, **more):
+    """Nothing private is in any object of the remote, and all of it is still in the folder."""
+    texts = {**PRIVATE, **more}
+    pushed = _pushed_content(world)
+    for name, text in texts.items():
+        assert text.strip() not in pushed, name
+        assert (world.folder / name).read_text(encoding="utf-8") == text
+    names = world.pushed("log", "--all", "--format=", "--name-only", "--no-renames", "-m")
+    assert not {*texts} & {*names.splitlines()}
+
+
+def _kill(*args):
+    """Stand-in for SIGKILL: ends the process without any clean-up. See `_run_killed`."""
+    os._exit(9)
+
+
+def _run_killed(world):
+    """Run fix-pr in a process of its own that dies on the way."""
+    pid = os.fork()
+    if pid == 0:
+        try:
+            world.fix()
+        finally:
+            os._exit(0)
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 9
+
+
+def test_file_that_was_only_in_the_history_is_not_pushed(world):
+    """Regression: the end state was clean, but both commits were pushed."""
+    world.write_private()
+    add = "add fixed.txt notes.txt"
+    _claude(world, add, "commit -m first", "rm --cached notes.txt", "commit -m second")
+    assert world.fix()[0] is True
+    _assert_private(world)
+    assert "fixed.txt" in world.pushed_files()
+
+
+def _conflicting_world(world):
+    """Make the PR conflict with the default branch in cat.txt."""
+    _git(world.repo, "checkout", "--quiet", "main")
+    (world.repo / "cat.txt").write_text("a cat from elsewhere\n")
+    _git(world.repo, "add", "cat.txt")
+    _git(world.repo, "commit", "-m", "another cat")
+    _git(world.repo, "push", "origin", "main")
+    if world.isolation == "worktree":
+        _git(world.folder, "checkout", "--quiet", "--detach", "main")
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        ["add -A"],
+        ["add -A", "commit -m by-itself"],
+        ["add -A", "-c core.editor=true rebase --continue"],
+        ["add -A", "mv notes.txt other.txt"],
+    ],
+    ids=str,
+)
+def test_refused_conflict_resolution_keeps_private_files(world, capsys, steps):
+    """Regression: aborting the rebase deleted every file that Claude had staged."""
+    _conflicting_world(world)
+    world.write_private()
+    _claude(world, "checkout --theirs cat.txt", *steps)
+
+    result, [comment] = world.fix()
+
+    assert result is False
+    _assert_private(world)
+    assert world.pushed("rev-parse", "pr") == world.pushed_before
+    assert _git(world.repo, "rev-parse", "pr") == world.pushed_before
+    # The comment is public.
+    assert "notes.txt" not in comment
+    if steps == ["add -A"]:
+        assert "notes.txt" in capsys.readouterr().out
+
+
+def _track_env_in_pr(world, text="FROM_PR=1\n"):
+    """`.env` is ignored on the default branch, and tracked on the PR's branch."""
+    _git(world.repo, "checkout", "--quiet", "main")
+    (world.repo / ".gitignore").write_text(".env\n")
+    _git(world.repo, "add", ".gitignore")
+    _git(world.repo, "commit", "-m", "ignore .env")
+    _git(world.repo, "push", "origin", "main")
+    _git(world.repo, "checkout", "--quiet", "pr")
+    (world.repo / ".env").write_text(text)
+    _git(world.repo, "add", "-f", ".env")
+    _git(world.repo, "commit", "-m", "feat: track .env")
+    _git(world.repo, "push", "origin", "pr")
+    _git(world.repo, "checkout", "--quiet", "main")
+    if world.isolation == "worktree":
+        _git(world.folder, "checkout", "--quiet", "--detach", "main")
+    world.pushed_before = world.pushed("rev-parse", "pr")
+
+
+def _edit_env(repo_dir):
+    (repo_dir / ".env").write_text("FROM_PR=2\n")
+
+
+@pytest.mark.parametrize("steps", [[], ["add -A", "commit -m fix"]], ids=["edits", "commits"])
+def test_file_that_the_pr_tracks_is_not_private(world, steps):
+    """Regression: the pushed commit deleted `.env`, because the default branch ignores it."""
+    _track_env_in_pr(world)
+    (world.folder / ".env").write_text("FROM_PR=1\n")
+    world.write_private()
+    _claude(world, _edit_env, *steps)
+    assert world.fix()[0] is True
+    _assert_private(world)
+    assert world.pushed("show", "pr:.env") == "FROM_PR=2"
+    assert (world.folder / ".env").exists()
+
+
+def test_different_file_of_a_name_that_the_pr_tracks_stops_the_run(world, capsys):
+    """git overwrites an ignored file at a checkout without asking."""
+    _track_env_in_pr(world)
+    world.write_private(**{".env": "OF_THE_PERSON=1\n"})
+    assert world.fix() == (False, [])
+    assert ".env" in capsys.readouterr().out
+    assert (world.folder / ".env").read_text() == "OF_THE_PERSON=1\n"
+    assert world.pushed("rev-parse", "pr") == world.pushed_before
+
+
+@pytest.mark.parametrize("branch_first", [None, "checkout --detach", "checkout -b elsewhere"])
+def test_commits_of_a_killed_run_are_not_pushed(world, capsys, branch_first):
+    """Regression: the next run took them for a part of the branch."""
+    world.write_private()
+    steps = [branch_first] if branch_first else []
+    _claude(world, *steps, "add -A", "commit -m half-of-it", _kill)
+    _run_killed(world)
+    capsys.readouterr()
+
+    _claude(world)
+    result, comments = world.fix()
+
+    assert (result, comments) == (False, [])
+    assert "half-of-it" in capsys.readouterr().out
+    _assert_private(world)
+    assert world.pushed("rev-parse", "pr") == world.pushed_before
+
+    # The advice that is printed works, and loses nothing.
+    _git(world.folder, "checkout", "-B", "pr", "origin/pr")
+    result, [comment] = world.fix()
+    assert result is True, comment
+    _assert_private(world)
+
+
+@pytest.mark.parametrize("steps", [["add -A"], ["add -A", "commit -m all"]], ids=str)
+@pytest.mark.parametrize("before", [True, False], ids=["was-there", "made-by-claude"])
+def test_git_repo_inside_is_not_committed_as_a_link(world, steps, before):
+    def make_repo(folder):
+        _git(folder, "init", "--quiet", "inner")
+        (folder / "inner" / "a.txt").write_text("a private repo\n")
+        _git(folder / "inner", "add", "a.txt")
+        _git(folder / "inner", "commit", "--quiet", "-m", "inner")
+
+    if before:
+        make_repo(world.folder)
+    world.write_private()
+    _claude(world, *([] if before else [make_repo]), *steps)
+    assert world.fix()[0] is True
+    _assert_private(world)
+    assert "fixed.txt" in world.pushed_files() and "inner" not in world.pushed_files()
+    assert (world.folder / "inner" / "a.txt").read_text() == "a private repo\n"
+
+
+def _steps_id(steps):
+    return ", ".join(step if isinstance(step, str) else step.__name__ for step in steps)
+
+
+def _copy(source, target):
+    def step(repo_dir):
+        (repo_dir / target).write_bytes((repo_dir / source).read_bytes())
+
+    step.__name__ = f"copy {source} {target}"
+    return step
+
+
+def _rename(source, target):
+    def step(repo_dir):
+        (repo_dir / source).rename(repo_dir / target)
+
+    step.__name__ = f"rename {source} {target}"
+    return step
+
+
+def _fail(repo_dir):
+    raise RuntimeError("Claude is gone")
+
+
+SECRETS = {"secrets/key.txt": "private key\n", "windows.txt": "private\r\nlines\r\n"}
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        ["add -A", "commit -m a", "rm --cached notes.txt", "commit --amend -m b"],
+        ["add -A", "commit --amend -m a"],
+        ["add -f -A", "commit -m a", "reset --hard HEAD~1"],
+        ["add notes.txt", "mv notes.txt renamed.txt", "commit -m a"],
+        [_rename("notes.txt", "renamed.txt")],
+        [_rename("secrets/key.txt", "renamed.txt")],
+        [_copy("notes.txt", "copy.txt"), "add copy.txt", "commit -m a"],
+        [
+            _copy("notes.txt", "copy.txt"),
+            "add copy.txt",
+            "commit -m a",
+            "rm copy.txt",
+            "commit -m b",
+        ],
+        [_copy("notes.txt", "cat.txt")],
+        [_copy("notes.txt", "cat.txt"), "add -A", "commit -m a"],
+        [_copy("windows.txt", "copy.txt"), "-c core.autocrlf=input add copy.txt", "commit -m a"],
+        ["stash -a"],
+        ["add -f -A", "stash"],
+        ["add -f -A", "reset --hard"],
+        ["clean -fdx"],
+        ["checkout --detach", "add -A", "commit -m a"],
+        ["checkout -b other", "add -A", "commit -m a", "checkout pr", "merge --no-ff other"],
+        ["checkout -b other", "add -A", "commit -m a", "checkout pr", "merge --no-commit other"],
+        ["add -f -A", "commit -m a", _fail],
+        ["add -f -A", _fail],
+    ],
+    ids=_steps_id,
+)
+def test_whatever_claude_does_private_files_stay_private_and_in_place(world, steps):
+    """The run may fail, but neither it nor the next one publishes or loses anything."""
+    (world.repo / ".git" / "info" / "exclude").write_text("secrets/\n")
+    world.write_private(**SECRETS)
+    # `merge --no-commit` with something to merge needs a real merge.
+    _claude(world, *(f"{s} --no-ff" if str(s).startswith("merge --no-c") else s for s in steps))
+    world.fix()
+    _assert_private(world, **{**SECRETS, "windows.txt": "private\nlines\n"})
+    assert (world.folder / "windows.txt").read_bytes() == b"private\r\nlines\r\n"
+    assert "private\nlines" not in _pushed_content(world)
+
+    _claude(world)
+    world.fix()
+    _assert_private(world, **{**SECRETS, "windows.txt": "private\nlines\n"})
+
+
+class _GitBreaks:
+    """Stand-in for subprocess.run in which one git command of fix-pr fails, or ends the run."""
+
+    def __init__(self, words, act):
+        self.words, self.act, self.run, self.hits = words, act, subprocess.run, 0
+
+    def __call__(self, cmd, **kwargs):
+        # The commands of the tests themselves use check=True.
+        is_hit = cmd[0] == "git" and " ".join(cmd[1:]).startswith(self.words)
+        if is_hit and not kwargs.get("check"):
+            self.hits += 1
+            if self.act is _kill:
+                _kill()
+            return subprocess.CompletedProcess(cmd, 1, "", "no")
+        return self.run(cmd, **kwargs)
+
+
+GIT_STEPS = [
+    "ls-files --others --full-name",
+    "checkout pr",
+    "rebase origin",
+    "rev-parse HEAD",
+    "rev-list HEAD ^",
+    "diff-tree",
+    "cat-file --batch-check=",
+    "reset --soft",
+    "diff-index",
+    "update-index",
+    "commit",
+    "add",
+    "push",
+    "checkout main",
+]
+
+
+@pytest.mark.parametrize("world", ["off"], indirect=True)
+@pytest.mark.parametrize("words", GIT_STEPS)
+def test_failing_git_command_publishes_and_loses_nothing(world, monkeypatch, words):
+    world.write_private()
+    _claude(world, "add -A", "commit -m a", "rm --cached notes.txt", "commit -m b")
+    broken = _GitBreaks(words, None)
+    with monkeypatch.context() as patched:
+        patched.setattr(subprocess, "run", broken)
+        world.fix()
+    assert broken.hits
+    _assert_private(world)
+    world.fix()
+    _assert_private(world)
+
+
+@pytest.mark.parametrize("world", ["off"], indirect=True)
+@pytest.mark.parametrize("words", GIT_STEPS)
+def test_run_killed_at_a_git_command_publishes_and_loses_nothing(world, monkeypatch, words):
+    world.write_private()
+    _claude(world, "add -A", "commit -m a", "rm --cached notes.txt", "commit -m b")
+    with monkeypatch.context() as patched:
+        patched.setattr(subprocess, "run", _GitBreaks(words, _kill))
+        _run_killed(world)
+    _assert_private(world)
+    _claude(world)
+    world.fix()
+    _assert_private(world)
+
+
+def test_file_that_a_killed_run_left_in_the_stash_comes_back(world, capsys):
+    world.write_private()
+    _claude(world, "stash -u", _kill)
+    _run_killed(world)
+    assert not (world.folder / "notes.txt").exists()
+    _claude(world)
+    world.fix()
+    assert "Put back untracked files that were gone" in capsys.readouterr().out
+    _assert_private(world)
+
+
+@pytest.mark.parametrize("step", ["rename", "delete"])
+@pytest.mark.parametrize("killed", [False, True])
+def test_file_that_is_gone_from_an_ignored_folder_comes_back(world, step, killed):
+    """The folder is still there, so nothing but the missing file says that something is wrong."""
+    (world.repo / ".git" / "info" / "exclude").write_text("secrets/\n")
+    texts = {"secrets/key.txt": "private key\n", "secrets/other.txt": "another private key\n"}
+    world.write_private(**texts)
+
+    def take(folder):
+        key = folder / "secrets" / "key.txt"
+        key.rename(folder / "x.txt") if step == "rename" else key.unlink()
+
+    _claude(world, take, *([_kill] if killed else []))
+    if killed:
+        _run_killed(world)
+        _claude(world)
+    world.fix()
+    _assert_private(world, **texts)
+
+
+def test_edits_of_a_failed_run_continue_in_the_next_one(world):
+    """Local commits stop a run, but not the checked ones of a run that failed."""
+    world.write_private()
+    _claude(world, "add -A", "commit -m half", success=False)
+    assert world.fix()[0] is False
+    _claude(world)
+    assert world.fix("- go on")[0] is True
+    assert world.pushed("log", "-1", "--format=%s", "pr") == "half"
+
+
+def test_own_local_commit_stops_the_run(world, capsys):
+    _git(world.repo, "checkout", "--quiet", "pr")
+    _git(world.repo, "commit", "--allow-empty", "-m", "not finished")
+    _git(world.repo, "checkout", "--quiet", "main")
+    tip = _git(world.repo, "rev-parse", "pr")
+    assert world.fix() == (False, [])
+    out = capsys.readouterr().out
+    assert "not finished" in out and "git reset origin/pr" in out
+    assert _git(world.repo, "rev-parse", "pr") == tip
+    assert world.pushed("rev-parse", "pr") == world.pushed_before
+
+
+def test_failing_look_at_the_local_branch_stops_the_run(world, monkeypatch):
+    """An empty answer would mean that there is no local branch with commits of its own."""
+    _git(world.repo, "checkout", "--quiet", "pr")
+    _git(world.repo, "commit", "--allow-empty", "-m", "not finished")
+    _git(world.repo, "checkout", "--quiet", "main")
+    monkeypatch.setattr(subprocess, "run", _GitBreaks("for-each-ref", None))
+    assert world.fix() == (False, [])
+    assert world.pushed("rev-parse", "pr") == world.pushed_before
+
+
+def test_operation_in_progress_stops_the_run(world, capsys):
+    _git(world.folder, "checkout", "--quiet", "--detach", "main")
+    _git(world.folder, "merge", "--quiet", "--no-commit", "--no-ff", "pr")
+    assert world.fix() == (False, [])
+    assert "A merge is in progress" in capsys.readouterr().out
+
+
+def test_rebase_does_not_overwrite_an_ignored_file(world, capsys):
+    """The default branch has a file that is untracked and ignored here."""
+    (world.repo / ".git" / "info" / "exclude").write_text("dog.txt\n")
+    _git(world.folder, "checkout", "--quiet", "--detach", "pr")
+    (world.folder / "dog.txt").write_text("a private dog\n")
+    result, [comment] = world.fix()
+    assert result is False and "dog.txt" not in comment
+    assert "dog.txt" in capsys.readouterr().out
+    assert (world.folder / "dog.txt").read_text() == "a private dog\n"
+
+
+def test_submodule_of_the_branch_is_not_private(world):
+    """A gitlink that the branch has can move on."""
+    _git(world.repo, "checkout", "--quiet", "pr")
+    _git(world.repo, "init", "--quiet", "sub")
+    _git(world.repo / "sub", "commit", "--allow-empty", "-m", "one")
+    _git(world.repo, "add", "sub")
+    _git(world.repo, "commit", "-m", "feat: sub")
+    _git(world.repo, "push", "origin", "pr")
+    _git(world.repo, "checkout", "--quiet", "main")
+    new = _git(world.repo / "sub", "commit-tree", "-m", "two", "HEAD^{tree}")
+
+    def move_on(folder):
+        if (folder / "sub" / ".git").exists():
+            _git(folder / "sub", "checkout", "--quiet", new)
+
+    _claude(world, move_on, f"update-index --cacheinfo 160000,{new},sub", "commit -m sub")
+    assert world.fix()[0] is True
+    assert new in world.pushed("ls-tree", "pr", "sub")
+
+
+def test_change_to_a_private_file_stays_and_the_old_version_is_kept(world, capsys):
+    world.write_private()
+    _claude(world, lambda folder: (folder / "notes.txt").write_text("changed\n"))
+    assert world.fix()[0] is True
+    assert (world.folder / "notes.txt").read_text() == "changed\n"
+    git_dir = Path(_git(world.folder, "rev-parse", "--absolute-git-dir"))
+    [kept] = (git_dir / "autoloop-kept").rglob("notes.txt")
+    assert kept.read_text(encoding="utf-8") == PRIVATE["notes.txt"]
+    assert str(kept.parent) in capsys.readouterr().out
+
+
+def test_file_that_a_tool_removed_from_its_own_folder_stays_gone(world):
+    """Old files would break a virtual environment that was updated."""
+    (world.repo / ".git" / "info" / "exclude").write_text(".venv/\n")
+    world.write_private(**{".venv/old.py": "old = 1\n", ".venv/same.py": "same = 1\n"})
+    _claude(world, lambda folder: (folder / ".venv" / "old.py").unlink())
+    assert world.fix()[0] is True
+    assert not (world.folder / ".venv" / "old.py").exists()
+    assert (world.folder / ".venv" / "same.py").exists()
+    git_dir = Path(_git(world.folder, "rev-parse", "--absolute-git-dir"))
+    assert not (git_dir / "autoloop-fix-pr").exists()
+
+
+def test_two_runs_in_one_folder(world, capsys):
+    world.write_private()
+    private = PrivateFiles(world.folder)
+    assert world.fix() == (False, [])
+    assert "another run is working in this folder" in capsys.readouterr().out
+    private.close()
+    assert world.fix()[0] is True
+
+
+def test_error_with_the_name_of_a_private_file_is_not_posted(world, monkeypatch, capsys):
+    world.write_private()
+
+    def commit_fixes(*args):
+        raise PrivateFilesError("git add failed: notes.txt")
+
+    monkeypatch.setattr("autoloop.fix_pr.commit_fixes", commit_fixes)
+    result, [comment] = world.fix()
+    assert result is False
+    assert "unexpected error" in comment and "notes.txt" not in comment
+    assert "notes.txt" in capsys.readouterr().out
+
+
+def test_name_that_is_not_utf8_can_be_shown():
+    assert shown(["b\udcff.txt", "a.txt"]) == "a.txt, b�.txt"
+    assert shown("abc", 2) == "a, b and 1 more"

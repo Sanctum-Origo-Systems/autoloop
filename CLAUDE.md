@@ -14,6 +14,7 @@ Config-driven AI pipeline for triaging and implementing GitHub issues.
   - `create_issue.py` — issue template builder and spec parser
   - `auto_close_parent.py` — close parent issues when all sub-issues complete
   - `fix_pr.py` — fix broken PRs (rebase, resolve conflicts, fix lint/test failures)
+  - `private_files.py` — keep files that git didn't track before a `fix-pr` run out of its commits, and in the folder
   - `init.py` — write autoloop's files for a new repo; the only source of their content
   - `setup_repo.py`, `detect.py` — `autoloop setup`: detect a repo's commands, ask, and open a pull request with those files
   - `upgrade.py`, `upgrade_toml.py`, `upgrade_workflow.py` — bring a repo set up earlier up to the installed version

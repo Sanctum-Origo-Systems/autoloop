@@ -46,7 +46,17 @@ Detects and fixes:
 - **Lint failures**: runs ruff fix/format, falls back to Claude
 - **Test failures**: Claude fixes the code, re-verifies
 
-Only changes made by the run are committed. Files that git didn't track before, also ignored ones, never go into the pull request, even if Claude adds them. If tracked files have uncommitted edits, the run stops before it changes anything, and prints their names. Commit or stash them first.
+Only changes made by the run are pushed. Files that git didn't track before the run are private, also ignored ones such as `.env`. They never go into the pull request, not even in a commit that a later one undoes, and also not as a copy under another name. A git repo inside the folder isn't added either. What the pull request's branch tracks isn't private.
+
+Private files also stay in the folder. During the run, a second copy is in the git directory (`autoloop-fix-pr`). Whatever Claude or git removed is put back at the end, or at the start of the next run if this one was killed. If a private file was changed during the run, the change stays, and the earlier version is kept in `autoloop-kept` in the git directory.
+
+`fix-pr` stops before it changes anything, and prints the names, if:
+
+- tracked files have uncommitted edits, or a rebase or merge is in progress
+- the PR's branch has local commits that aren't on GitHub. They are your own, or were left by a run that was killed
+- the pull request has a different file with the name of an untracked one, which would be overwritten
+
+Not covered: files that you create or edit while `fix-pr` runs, and private text that Claude types or pastes into another file. Look at the pull request before you merge it.
 
 Pass `--findings-file PATH` to hand Claude a file of review findings. Claude addresses them even when the PR is up to date and its checks pass. Without the flag, or with an empty file, an up-to-date PR with passing checks is left alone. A missing or unreadable file exits with an error.
 
