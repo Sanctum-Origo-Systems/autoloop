@@ -46,6 +46,8 @@ Detects and fixes:
 - **Lint failures**: runs ruff fix/format, falls back to Claude
 - **Test failures**: Claude fixes the code, re-verifies
 
+Only changes made by the run are committed. Files that git didn't track before, also ignored ones, never go into the pull request, even if Claude adds them. If tracked files have uncommitted edits, the run stops before it changes anything, and prints their names. Commit or stash them first.
+
 Pass `--findings-file PATH` to hand Claude a file of review findings. Claude addresses them even when the PR is up to date and its checks pass. Without the flag, or with an empty file, an up-to-date PR with passing checks is left alone. A missing or unreadable file exits with an error.
 
 ```bash

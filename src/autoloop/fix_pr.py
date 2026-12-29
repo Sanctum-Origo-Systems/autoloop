@@ -7,6 +7,9 @@ Detects what's wrong with a PR and applies the appropriate fix:
 - Test failures: Claude fixes the code, verify, commit, push
 - Review findings: Claude addresses them, even when checks are green
 - Combinations: rebase first, then fix checks
+
+The folder can be a person's own checkout. Files that git didn't track before the run are never
+committed, and the run doesn't start if tracked files have uncommitted edits.
 """
 
 from __future__ import annotations
@@ -15,11 +18,13 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Collection, Set
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from autoloop.config import default_branch_name, default_branch_ref
+from autoloop.edits import untracked_files
 from autoloop.redact import publishable
 from autoloop.shell import run_shell
 
@@ -56,7 +61,8 @@ Failing checks:
 {errors}
 {findings}
 After fixing, run `{verify_cmd}` and `{lint_cmd}` to confirm everything passes.
-Stage and commit the fixes with message: "{commit_msg}"
+Stage only the files you changed or created, by name, not with `git add -A` or `git add .`.
+Commit the fixes with message: "{commit_msg}"
 Do not run git push.
 """
 
@@ -403,9 +409,76 @@ def has_staged_changes(repo_dir: Path) -> bool:
     return bool(result.stdout.strip())
 
 
-def commit_fixes(repo_dir: Path) -> bool:
-    """Stage all changes and commit."""
-    subprocess.run(["git", "add", "-A"], cwd=repo_dir, capture_output=True)
+def _edited_tracked_files(repo_dir: Path) -> list[str]:
+    """Return the tracked files with uncommitted edits, staged or not."""
+    output = _git_checked(
+        repo_dir, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=dirty", "HEAD"
+    )
+    return [name for name in output.split("\0") if name]
+
+
+def _files_outside_git(repo_dir: Path) -> set[str]:
+    """Return every file that git doesn't track, also ignored ones.
+
+    A run can change `.gitignore`, or add an ignored file by force.
+    """
+    output = _git_checked(repo_dir, "ls-files", "--others", "--full-name", "-z", ":/")
+    return {name for name in output.split("\0") if name}
+
+
+def _take_out_of_commits(repo_dir: Path, start: str, private: Set[str]) -> list[str]:
+    """Take files that git didn't track before the run out of the commits made since *start*.
+
+    Claude commits by itself, and can add too much. The files stay in the folder, and the commits
+    since *start* become one. Returns the files that were in them.
+    """
+    output = _git_checked(repo_dir, "diff", "--name-only", "-z", "--no-renames", start, "HEAD")
+    leaked = sorted(private.intersection(output.split("\0")))
+    if leaked:
+        message = _git_output(repo_dir, "log", "-1", "--format=%B").strip() or CHECKS_COMMIT_MSG
+        _git_checked(repo_dir, "reset", "--soft", start)
+        _unstage(repo_dir, leaked)
+        if _git_checked(repo_dir, "diff", "--cached", "--name-only"):
+            _git_checked(repo_dir, "commit", "--quiet", "-m", message)
+    return leaked
+
+
+def _unstage(repo_dir: Path, names: Collection[str]) -> None:
+    """Take untracked files that were staged out of the index again, and leave them on disk."""
+    if not names:
+        return
+    _git_checked(
+        repo_dir,
+        *("rm", "--cached", "--quiet", "--force", "--ignore-unmatch"),
+        *("--pathspec-from-file=-", "--pathspec-file-nul"),
+        input="\0".join(f":(top,literal){name}" for name in names),
+    )
+
+
+def _git_checked(repo_dir: Path, *args: str, **kwargs) -> str:
+    """Run a git command that must work before anything is pushed, and return its stdout."""
+    result = subprocess.run(
+        ["git", *args],
+        cwd=repo_dir,
+        capture_output=True,
+        encoding="utf-8",
+        errors="surrogateescape",
+        **kwargs,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"git {args[0]} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+def commit_fixes(repo_dir: Path, new_files: Collection[str] = ()) -> bool:
+    """Commit the changes to tracked files, and *new_files*. Returns False if there are none."""
+    subprocess.run(["git", "add", "--update", ":/"], cwd=repo_dir, capture_output=True)
+    if new_files:
+        _git_checked(
+            repo_dir,
+            *("add", "--pathspec-from-file=-", "--pathspec-file-nul"),
+            input="\0".join(f":(top,literal){name}" for name in new_files),
+        )
     result = subprocess.run(
         ["git", "commit", "-m", CHECKS_COMMIT_MSG],
         cwd=repo_dir,
@@ -596,6 +669,19 @@ def fix_pr(
 
     print(f"  Branch: {pr.branch}")
 
+    # Nothing has been changed yet, so everything uncommitted here is somebody's own work.
+    try:
+        edited = _edited_tracked_files(repo_dir)
+        private = _files_outside_git(repo_dir)
+    except (RuntimeError, OSError) as exc:
+        print(f"  Could not tell what is uncommitted in {repo_dir}: {exc}")
+        return False
+    if edited:
+        shown = ", ".join(edited[:3]) + (f" and {len(edited) - 3} more" if edited[3:] else "")
+        print(f"  Uncommitted edits in {repo_dir}: {shown}")
+        print("  They would end up in the pull request. Commit or stash them, then try again.")
+        return False
+
     if not checkout_branch(pr.branch, repo_dir):
         print(f"  Could not checkout branch {pr.branch}.")
         post_pr_comment(
@@ -633,6 +719,7 @@ def fix_pr(
             )
 
         print("  Running checks...")
+        start = _git_output(repo_dir, "rev-parse", "HEAD").strip()
         if not _handle_checks(cfg, repo_dir, findings):
             failing = ", ".join(pr.failing_checks) if pr.failing_checks else "lint/tests"
             reason = (
@@ -651,10 +738,18 @@ def fix_pr(
         if findings:
             actions.append("addressed review findings")
 
+        if leaked := _take_out_of_commits(repo_dir, start, private):
+            print(f"  Took files out of the commit that are not part of the fix: {leaked}")
         if has_staged_changes(repo_dir):
             print("  Committing fixes...")
-            commit_fixes(repo_dir)
-            actions.append("fixed failing checks")
+            staged = _git_checked(repo_dir, "diff", "--cached", "--name-only", "-z", "--no-renames")
+            _unstage(repo_dir, sorted(private.intersection(staged.split("\0"))))
+            # A repo inside, listed with a slash at the end, can't be committed.
+            new_files = sorted(
+                name for name in untracked_files(repo_dir) - private if not name.endswith("/")
+            )
+            if commit_fixes(repo_dir, new_files):
+                actions.append("fixed failing checks")
 
         print("  Pushing...")
         if not force_push(pr.branch, repo_dir):

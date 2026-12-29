@@ -1448,6 +1448,8 @@ def test_fix_pr_posts_failure_comment_on_checkout_fail(capsys):
             "autoloop.fix_pr.get_pr_info",
             return_value=_fake_pr_info(branch="broken-branch"),
         ),
+        patch("autoloop.fix_pr._edited_tracked_files", return_value=[]),
+        patch("autoloop.fix_pr._files_outside_git", return_value=set()),
         patch("autoloop.fix_pr.checkout_branch", return_value=False),
         patch("autoloop.fix_pr.post_pr_comment", side_effect=lambda *a: comments.append(a)),
     ):
@@ -1597,6 +1599,8 @@ def test_fix_pr_posts_failure_comment_on_unexpected_error(capsys):
 
     with (
         patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info()),
+        patch("autoloop.fix_pr._edited_tracked_files", return_value=[]),
+        patch("autoloop.fix_pr._files_outside_git", return_value=set()),
         patch("autoloop.fix_pr.checkout_branch", return_value=True),
         patch("autoloop.fix_pr.update_main", side_effect=RuntimeError("disk full")),
         patch("autoloop.fix_pr.restore_main"),
