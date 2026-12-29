@@ -146,6 +146,39 @@ def test_batch_run_stops_before_it_changes_anything(checked, capsys):
     assert not (checked.repo / ".autoloop.lock").exists()
 
 
+@off_only
+def test_files_that_the_tests_change_are_not_taken_for_a_persons_edits(checked, capsys):
+    checked.push("pass")
+    checked.cfg.verify_cmd = f"echo changed >> README.md; {COMMAND}"
+    (checked.repo / "README.md").write_text("a person's edit\n")
+
+    checked.run_batch()
+
+    assert checked.built == [42]
+    person, tests = [x for x in capsys.readouterr().out.splitlines() if "are in stash" in x]
+    assert "The uncommitted edits in this checkout" in person and "The tests changed" in tests
+    stashes = _git(checked.repo, "stash", "list", "--format=%gs").splitlines()
+    assert ["the tests changed" in name for name in stashes] == [True, False]
+    assert _git(checked.repo, "show", "stash@{1}:README.md") == "a person's edit"
+    assert _git(checked.repo, "status", "--porcelain", "-uno") == ""
+    # The pass is remembered, so nothing piles up while the default branch stays the same.
+    checked.run_batch()
+    assert len(_git(checked.repo, "stash", "list").splitlines()) == 2
+
+
+@off_only
+def test_edits_that_cannot_be_saved_stop_the_run_with_a_message(checked, capsys):
+    checked.push("pass")
+    (checked.repo / "README.md").unlink()
+    (checked.repo / "README.md").mkdir()
+    (checked.repo / "README.md" / "mine.txt").write_text("mine\n")
+    with pytest.raises(SystemExit):
+        checked.run_batch()
+    assert "git stash would delete README.md/mine.txt" in capsys.readouterr().out
+    assert (checked.repo / "README.md" / "mine.txt").exists()
+    assert checked.built == [] and checked.changes() == []
+
+
 def test_failure_is_not_remembered(checked):
     checked.push("fail")
     for expected_runs in (2, 4):

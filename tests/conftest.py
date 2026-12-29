@@ -68,6 +68,8 @@ class WriteGuard:
         return any(fnmatch.fnmatch(part, pat) for part in parts for pat in self.ignored_names)
 
     def audit(self, event: str, args: tuple) -> None:
+        if event in ("os.remove", "os.rmdir") and args[1] != -1:
+            return  # a name in an open folder, from rmtree. The event of rmtree has the full path
         if event == "open":
             path, mode, flags = args
             if mode is not None:

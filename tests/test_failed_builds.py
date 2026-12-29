@@ -17,6 +17,7 @@ from autoloop import implement_issue, prune
 from autoloop.claude_runner import ClaudeResult
 from autoloop.config import AutoLoopConfig, RepoContext
 from autoloop.mutation import MutationResult
+from autoloop.unfinished import get_unfinished_issue
 
 ISSUE = {"number": 42, "title": "fix: greet the fox — über", "body": "", "labels": []}
 BRANCH = "autoloop/42-fix-greet-the-fox-ber"
@@ -311,7 +312,85 @@ def test_build_that_crashed_is_kept_by_the_next_one(world, monkeypatch):
 
     world.build()
 
-    assert world.branches()[f"{BRANCH}-failed-{crashed[:7]}"] == crashed
+    # The PR is merged without these commits, so they never expire (#748).
+    assert world.branches()[f"{BRANCH}-local-{crashed[:7]}"] == crashed
+
+
+class TestMarkedBranchWithAPR:
+    """The mark stays when a person opens the PR of a failed build. The issue is then built again.
+
+    Prune can't find the PR by the new name of the old branch, so the name has to say it (#748).
+    """
+
+    def _rebuild(self, world, prs, pr_has_it=False) -> tuple[str, str]:
+        world.approved = False
+        world.build()
+        world.pr_states[BRANCH] = prs
+        world.pr_heads[BRANCH] = world.last_commit
+        commit = world.last_commit
+        if not pr_has_it:
+            _git(world.repo, "checkout", "-q", BRANCH)
+            commit = world.commit(world.repo, "extra.txt", age=40 * DAY)
+            _git(world.repo, "checkout", "-q", "main")
+        if world.cfg.implement_isolation == "worktree":
+            implement_issue.create_worktree_branch(ISSUE, world.ctx)
+        else:
+            implement_issue.create_branch(ISSUE, world.repo)
+            _git(world.repo, "checkout", "-q", "main")
+        [name] = [name for name, tip in world.branches().items() if tip == commit]
+        return name, commit
+
+    @pytest.mark.parametrize(
+        "prs", [["MERGED"], ["MERGED", "CLOSED"], ["OPEN", "MERGED"], ["OPEN"], ["gh is down"]]
+    )
+    def test_commit_that_the_pr_does_not_have_never_expires(self, world, prs):
+        name, commit = self._rebuild(world, prs)
+        assert name == f"{BRANCH}-local-{commit[:7]}"
+        assert get_unfinished_issue(name, world.repo) is None
+        assert get_unfinished_issue(BRANCH, world.repo) == 42  # the new build
+
+        world.issue_state = "CLOSED"
+        world.age_branch(name, 400)
+        assert world.prune()[name].needs_review
+        assert name in world.branches()
+
+    @pytest.mark.parametrize(
+        ("prs", "pr_has_it"), [([], False), (["CLOSED"], False), (["MERGED"], True)]
+    )
+    def test_failed_build_expires_as_before(self, world, prs, pr_has_it):
+        name, commit = self._rebuild(world, prs, pr_has_it)
+        assert name == f"{BRANCH}-failed-{commit[:7]}"
+        world.issue_state = "CLOSED"
+        world.age_branch(name, 31)
+        assert world.prune()[name].removed
+
+    @pytest.mark.parametrize("prs", [["MERGED"], ["OPEN"], ["gh is down"], ["CLOSED"], []])
+    def test_the_comment_names_the_branch_as_the_next_build_does(self, world, prs):
+        """The PR is an older one of this issue, so it doesn't have the new commits."""
+        world.approved = False
+        world.pr_states[BRANCH] = prs
+        world.build()
+        [comment] = world.kept_comments()
+        first = world.last_commit
+        world.build()
+        [name] = [name for name, tip in world.branches().items() if tip == first]
+        usual, exception = comment.split("The exception:")
+        if prs in ([], ["CLOSED"]):
+            assert f"`{name}`" in usual and "30 days" in usual and "-failed-" in name
+        else:
+            assert f"`{name}`" in exception and "never deleted" in exception
+            assert "is open, or was merged without this commit, or GitHub can't" in exception
+
+    def test_mark_stays_if_the_branch_cannot_be_renamed(self, world):
+        world.approved = False
+        world.build()
+        world.pr_states[BRANCH] = ["MERGED"]
+        lock = world.repo / ".git" / "refs" / "heads" / f"{BRANCH}.lock"
+        lock.touch()
+        with pytest.raises(subprocess.CalledProcessError):
+            implement_issue.set_aside_earlier_build(BRANCH, 42, world.repo)
+        assert get_unfinished_issue(BRANCH, world.repo) == 42
+        assert world.branches() == {BRANCH: world.last_commit}
 
 
 class TestSetAside:
@@ -372,9 +451,10 @@ class TestPrune:
 
     @pytest.mark.parametrize("prs", [[], ["MERGED"]])
     def test_deleted_when_issue_is_closed_and_commits_are_old(self, world, prs):
-        world.pr_states = {name: prs for name in self.names}
         world.issue_state = "CLOSED"
         self._age(world, 30.1)
+        world.pr_states = {name: prs for name in self.names}
+        world.pr_heads = world.branches() if prs else {}
 
         planned = world.prune(dry_run=True)
         assert sorted(world.branches()) == self.names
@@ -383,6 +463,19 @@ class TestPrune:
         items = world.prune()
         assert world.branches() == {}
         assert "#42 is closed" in items[BRANCH].reason
+
+    def test_commit_that_a_merged_pr_does_not_have_never_expires(self, world):
+        """The mark stays when a person opens the PR, and later adds a commit (#748)."""
+        world.pr_heads = world.branches()
+        world.pr_states = {name: ["MERGED"] for name in self.names}
+        world.issue_state = "CLOSED"
+        self._age(world, 31)
+
+        items = world.prune()
+
+        assert sorted(world.branches()) == self.names
+        assert all(items[name].needs_review for name in self.names)
+        assert "not in the PR" in items[BRANCH].reason
 
     def test_kept_until_day_30(self, world):
         world.issue_state = "CLOSED"

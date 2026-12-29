@@ -46,7 +46,7 @@ For each issue, autoloop:
 
 The issue gets the label `needs-human`, and a comment says what went wrong. The agent's code is kept on a local branch. Edits it hadn't committed are added as one more commit, `wip: uncommitted changes of a failed build`, without files that git ignores and without running hooks. A second comment names the branch and the commit, and gives the commands to look at them. The branch exists only on the machine that ran the build, because unreviewed code isn't pushed.
 
-The next build of the issue starts from the default branch again. Before that, it renames the kept branch to `autoloop/42-…-failed-<commit>`, so no attempt is lost. If the edits can't be committed, the comment says in which folder they are. With worktree isolation, the next build moves that folder aside. Without it, the next build resets your checkout, so copy them first.
+The next build of the issue starts from the default branch again. Before that, it renames the kept branch to `autoloop/42-…-failed-<commit>`, so no attempt is lost. If a pull request from that branch was merged, or is still open, and doesn't have the last commit, or if GitHub can't be asked, the name is `…-local-<commit>` instead, and the branch is never deleted. If the edits can't be committed, the comment says in which folder they are. With worktree isolation, the next build moves that folder aside. Without it, the next build puts edits to tracked files in the stash, or stops if it can't.
 
 [`autoloop prune`](commands.md) lists these branches under "Needs human review". It deletes one when the issue is closed and the newest commit is more than 30 days old. To keep the code longer, rename the branch so that its name doesn't start with `autoloop/`. Branches that you made yourself are not deleted by this rule.
 
@@ -80,6 +80,21 @@ exit with a clear message if one is detected. To avoid conflicts, launch your
 interactive Claude Code session from the parent folder, or enable
 [worktree isolation](#worktree-isolation) to run autoloop in a separate working tree.
 
+## What autoloop never deletes
+
+Before autoloop removes or resets a folder, it looks for work that exists nowhere else: edits to tracked files, files you never added to git, a repo inside the folder, work in submodules (also commits in one that isn't checked out any more, unless its remote has them), edits to files marked `skip-worktree` or `assume-unchanged`, commits on no branch, and a merge or rebase in progress. If git can't say, that counts as unsaved.
+
+| When | What happens to it |
+|---|---|
+| `autoloop prune`, or the cleanup after an auto-merge | The worktree and its branch stay. Prune lists them under "Needs human review" with the first few file names. |
+| The next build of an issue whose old worktree is still there | The edits are committed on the old branch, which is renamed to `autoloop/42-…-local-<commit>`, or to `…-failed-<commit>` after a failed build. A `-local-` branch is never deleted. If the edits can't be committed, the folder is moved aside as `…-unsaved-1`. |
+| The same, but the worktree is locked, has submodules with unsaved work, or is in the middle of a rebase, or a git command fails while the work is saved | This issue isn't built and gets `needs-human`, with a comment that says why. Other issues go on. |
+| A build without [worktree isolation](#worktree-isolation) | Your edits to tracked files go to the stash. The output has the stash's commit ID and the command that brings them back, which also works after more stashes. Files you never added stay where they are. The run stops, and changes nothing, if you are in the middle of a merge or rebase, have commits on no branch, or have files that `git stash` or `git checkout` would delete without saving them, for example new files in a folder that replaced a tracked file. |
+| The end of a build that opened a pull request | What the agent or the tests changed but nobody committed, such as a lock file, goes to a local branch `autoloop/42-…-leftover-<commit>`. Prune deletes it like the code of a failed build: when the issue is closed and 30 days have passed. If it can't be committed, it stays where it is. |
+| The end of a build without worktree isolation | If switching back to the default branch would delete something that isn't committed, your checkout stays on the build's branch, and the output says why. |
+
+Three things are not protected. Files that git ignores, such as `.venv` or `.env`, go with their folder, and so do a repo inside an ignored folder and Python bytecode in `__pycache__`. The next build deletes the old branch on the remote, also if someone pushed commits to it that you don't have. Commits that are only in a reflog can be lost, because every amend and rebase leaves some of those.
+
 ## Worktree isolation
 
 By default, autoloop runs in your project directory. When worktree isolation is enabled, implement, review-pr, and fix-pr operate in a persistent git worktree at `~/.autoloop/<id>/worktrees/<branch>`, leaving your working tree untouched.
@@ -94,9 +109,9 @@ Benefits:
 - Untracked local files (e.g. `CLAUDE.local.md`) don't leak into the builder's context
 - Dependencies (`.venv`, `node_modules`) persist across runs — no reinstall per issue
 
-The worktree is reset to a clean branch from `origin/main` before each issue. Session detection is skipped for commands that use the worktree since they never touch your tree.
+The worktree is reset to a clean branch from `origin/main` before each issue. What is still in it is [saved first](#what-autoloop-never-deletes). Session detection is skipped for commands that use the worktree since they never touch your tree.
 
-With isolation on, implement's agent, verification, push and PR creation all run in the worktree, and the main checkout stays on `main` for the whole run. (It is still reset to a clean, up-to-date `main` at the start of each issue, so local `main` matches `origin/main` for branch comparisons.) `autoloop doctor` does a dry-run resolution of implement's working directory and fails if it is not under the worktree directory.
+With isolation on, implement's agent, verification, push and PR creation all run in the worktree, and the main checkout stays on `main` for the whole run. `autoloop doctor` does a dry-run resolution of implement's working directory and fails if it is not under the worktree directory.
 
 Start with `isolation = "off"` (default). Enable on one repo to validate, then default on once first-attempt rates hold.
 

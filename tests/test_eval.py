@@ -5080,13 +5080,16 @@ def test_publish_pr_replaces_local_branch_whose_pr_is_closed(tmp_path, monkeypat
     ctx = _make_split_ctx(tmp_path)
     _setup_publish_day(ctx, monkeypatch)
     _commit_on_branch(ctx, _EVAL_BRANCH, "old.txt", "unmerged\n")
+    old_tip = _git(ctx, "rev-parse", _EVAL_BRANCH).strip()
 
     prs = {_EVAL_BRANCH: [{"state": "CLOSED", "url": _PR_URL}]}
     _patch_eval_env(monkeypatch, [], ["2026-10-02"], prs=prs)
     main(publish=True, pr=True, ctx=ctx)
 
     assert "PR created:" in capsys.readouterr().out
-    assert _branches(ctx) == [_EVAL_BRANCH, "main"]
+    kept = f"{_EVAL_BRANCH}-local-{old_tip[:7]}"
+    assert _branches(ctx) == [_EVAL_BRANCH, kept, "main"]
+    assert _git(ctx, "rev-parse", kept).strip() == old_tip
     assert "old.txt" not in _git(ctx, "ls-tree", "-r", "--name-only", _EVAL_BRANCH)
 
 

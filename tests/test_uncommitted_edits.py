@@ -197,14 +197,19 @@ def test_prune_treats_the_extra_commit_like_any_other(failing):
     assert failing.branches() == {BRANCH: tip}
 
     failing.age_branch(BRANCH, 31)
+    failing.pr_states = {}
     failing.prune()
     assert failing.branches() == {}
 
 
-def test_successful_build_does_not_commit_leftovers(failing):
+def test_successful_build_keeps_leftovers_out_of_its_branch(failing):
     failing.approved = True
     assert failing.build() is True
-    assert failing.branches() == {BRANCH: failing.last_commit}
+    leftover = f"{BRANCH}-leftover-{failing.last_commit[:7]}"
+    branches = failing.branches()
+    assert branches.keys() == {BRANCH, leftover} and branches[BRANCH] == failing.last_commit
+    assert _show(failing, NAME, leftover) == "half done"
+    assert failing.remote_branches().count("autoloop") == 1
 
 
 class TestWhenTheCommitFails:
