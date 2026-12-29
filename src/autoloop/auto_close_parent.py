@@ -11,12 +11,28 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Protocol
 
 from autoloop.redact import publishable
 
 if TYPE_CHECKING:
     from autoloop.config import RepoContext
+
+
+# GitHub decides which issues a pull request closes, whatever the wording. Raw GraphQL because older
+# gh releases have no --json field for this.
+CLOSING_ISSUES_QUERY = """\
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    nameWithOwner
+    pullRequest(number: $number) {
+      closingIssuesReferences(first: 100) {
+        nodes { number repository { nameWithOwner } }
+      }
+    }
+  }
+}"""
 
 
 class _HasRepo(Protocol):
@@ -79,25 +95,27 @@ class GhClient:
             return ""
         return json.loads(result.stdout).get("body", "") or ""
 
-    def get_pr_body(self, number: int) -> str:
-        """Return the body of the given pull request, or an empty string on failure."""
-        result = subprocess.run(
-            [
-                "gh",
-                "pr",
-                "view",
-                str(number),
-                "--repo",
-                self.repo,
-                "--json",
-                "body",
-            ],
-            capture_output=True,
-            text=True,
-        )
+    def get_closing_issues(self, pr_number: int) -> list[int]:
+        """Return the issues of this repo that the given pull request closes.
+
+        Raises RuntimeError if GitHub gives no readable answer, so that the job fails visibly.
+        """
+        owner, _, name = self.repo.partition("/")
+        cmd = ["gh", "api", "graphql", "-f", f"query={CLOSING_ISSUES_QUERY}"]
+        cmd += ["-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={pr_number}"]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        problem = f"could not read which issues #{pr_number} closes"
         if result.returncode != 0:
-            return ""
-        return json.loads(result.stdout).get("body", "") or ""
+            detail = " ".join((result.stderr or "").split())
+            raise RuntimeError(f"{problem}: gh exit {result.returncode}: {detail}")
+        try:
+            repository = json.loads(result.stdout)["data"]["repository"]
+            # Taken from the reply because self.repo may differ in case or predate a rename.
+            repo_name = repository["nameWithOwner"]
+            issues = repository["pullRequest"]["closingIssuesReferences"]["nodes"]
+            return [i["number"] for i in issues if i["repository"]["nameWithOwner"] == repo_name]
+        except (ValueError, KeyError, TypeError) as exc:
+            raise RuntimeError(f"{problem}: unexpected reply from GitHub") from exc
 
     def close_issue(self, number: int) -> None:
         """Set the given issue's state to closed."""
@@ -133,14 +151,6 @@ def parse_parent_ref(body: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
-def parse_closes_ref(body: str) -> int | None:
-    """Extract the issue number from a ``Closes #N`` reference in a PR body."""
-    if not body:
-        return None
-    match = re.search(r"Closes #(\d+)", body)
-    return int(match.group(1)) if match else None
-
-
 def all_siblings_closed(gh: GhClient, parent_num: int) -> bool:
     """Return True only when no open issue references ``Parent issue: #parent_num``."""
     for issue in gh.list_open_issues():
@@ -167,14 +177,17 @@ def close_parent_with_comment(gh: GhClient, parent_num: int, sibling_count: int)
     )
 
 
-def close_parent_chain(gh: GhClient, issue_number: int, max_depth: int = 5) -> list[int]:
+def close_parent_chain(
+    gh: GhClient, issue_number: int, max_depth: int = 5, already_closed: Iterable[int] = ()
+) -> list[int]:
     """Walk up the parent chain, closing each parent whose sub-issues are all done.
 
+    The walk stops at a parent in *already_closed*, whose own parents were handled with it.
     Returns a list of closed parent issue numbers (innermost first).
     """
     closed = []
     current = issue_number
-    seen = set()
+    seen = set(already_closed)
     for _ in range(max_depth):
         parent_num = parse_parent_ref(gh.get_issue_body(current))
         if parent_num is None or parent_num in seen:
@@ -205,11 +218,9 @@ def check_and_close_parent(
             raise ValueError("Either gh or cfg must be provided")
         gh = GhClient(repo=cfg.repo)
 
-    closed_issue = parse_closes_ref(gh.get_pr_body(pr_number))
-    if closed_issue is None:
-        return None
-
-    closed = close_parent_chain(gh, closed_issue)
+    closed: list[int] = []
+    for issue in gh.get_closing_issues(pr_number):
+        closed += close_parent_chain(gh, issue, already_closed=closed)
     return closed[0] if closed else None
 
 

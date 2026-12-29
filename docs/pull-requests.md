@@ -1,6 +1,6 @@
 # Reviewing and fixing pull requests
 
-autoloop opens PRs. You review and merge them. When a PR is merged, the cleanup workflow removes the labels and closes a parent issue once all its parts are done.
+autoloop opens PRs. You review and merge them. When a PR is merged, the cleanup workflow removes the labels and closes a parent issue once all its parts are done. See [After a merge](#after-a-merge).
 
 To see what to review next, open the pinned [Review Queue](review-queue.md) issue.
 
@@ -51,6 +51,28 @@ Pass `--findings-file PATH` to hand Claude a file of review findings. Claude add
 ```bash
 autoloop fix-pr 42 --findings-file findings.md
 ```
+
+## After a merge
+
+Two jobs in `.github/workflows/autoloop-cleanup.yml` run when a PR is merged, **also when it comes from a fork**:
+
+- `cleanup` removes autoloop's labels from the issues that the PR closes. A label that an issue doesn't have is ignored. Any other error fails the job.
+- `auto-close-parent` closes a parent issue once all its sub-issues are done.
+
+GitHub says which issues a PR closes, so `Fixes #12` works as well as `Closes #12`. It only links issues for PRs into the default branch. Issues in other repos are left alone.
+
+### Why the jobs use `pull_request_target`
+
+GitHub gives `pull_request` runs from forks a read-only token, whatever `permissions:` says. On that event, the jobs couldn't change anything after a fork's PR was merged. `pull_request_target` runs the workflow file from your own repo, with a token that can write.
+
+That is only safe while nothing from the PR runs. In this workflow:
+
+- The jobs start only after someone with write access has merged the PR.
+- No job checks out the PR's code. `auto-close-parent` reads `autoloop.toml` from the default branch.
+- The PR's title, body and branch name are never put into a script. The jobs only use its number.
+- Each job has only the permissions it needs, and `review-queue` doesn't run on this event.
+
+**If you add a job to this file,** put `github.event_name != 'pull_request_target'` in its `if:`. Without it, the job also runs whenever a fork's PR is closed, merged or not, and its token may be able to write.
 
 ## Did it work well?
 
