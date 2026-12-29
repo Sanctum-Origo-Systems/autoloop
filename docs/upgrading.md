@@ -83,6 +83,14 @@ The command exits 0 whether or not there is anything to do. It exits non-zero if
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
 
+### v0.30.2
+
+Install it, then run `autoloop upgrade` in each repo. It raises the version pins. There is no setting to change.
+
+- **`autoloop prune` no longer deletes local commits.** Before this version, it took a merged pull request as proof that the local branch was no longer needed. A commit that you added after the last push was deleted with the branch. `autoloop implement` runs prune by itself at the start of each run, so this could happen without a preview. Now prune keeps the branch and its worktree, and lists them for you to look at. If you miss such a commit, `git fsck --lost-found` can often still find it.
+- **Everything AutoLoop posts on GitHub is cleaned,** not only test output. It hides more kinds of secrets, well-known tokens, logins in URLs, your home folder and the user name in pytest's temporary folder. This is a safety net, not a guarantee: an encoded secret, such as base64, is not recognized. See [What autoloop posts in public](how-it-works.md#what-autoloop-posts-in-public). Comments that are already on GitHub don't change.
+- **A failed build also keeps the edits that the agent hadn't committed.** They are in one more local commit, `wip: uncommitted changes of a failed build`, and nothing is pushed. If they can't be committed, they stay in their folder, and the comment on the issue says where. With `implement.isolation = "worktree"`, the next build moves that folder aside. **Without worktree isolation, the next build resets your checkout, and such edits to tracked files are lost,** so copy them first. See [If a build fails](how-it-works.md#if-a-build-fails).
+
 ### v0.30.1
 
 Install it, then run `autoloop upgrade` in each repo. It raises the version pins. There is no setting to change.

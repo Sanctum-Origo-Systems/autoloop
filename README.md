@@ -24,7 +24,7 @@ It works best on small, clear issues in a repo with good tests. It runs on macOS
 **1. Install autoloop**
 
 ```bash
-uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.30.1
+uv tool install git+https://github.com/Sanctum-Origo-Systems/autoloop@v0.30.2
 ```
 
 **2. Add it to your repo**
