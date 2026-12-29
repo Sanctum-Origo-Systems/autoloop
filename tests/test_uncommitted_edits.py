@@ -3,6 +3,7 @@
 Real git repos with a local bare remote. gh, the agent and its reviewer are fakes.
 """
 
+import errno
 import os
 import subprocess
 
@@ -345,12 +346,7 @@ class TestSaveEdits:
             with pytest.raises(UnsavedEditsError):
                 save_edits(folder, BRANCH)
 
-    def test_odd_file_names(self, world):
-        names = [":(top)x", "*.txt", "a\nb", " lead", "q\"uote'", "tab\t"]
-        for name in names:
-            (world.repo / name).write_text("x\n")
-        with open(os.fsencode(world.repo) + b"/latin-\xfc", "w") as file:
-            file.write("x\n")
+    def _save_names(self, world) -> set[bytes]:
         assert save_edits(world.repo, BRANCH)
         out = subprocess.run(
             ["git", "ls-tree", "-r", "-z", "--name-only", BRANCH],
@@ -358,8 +354,24 @@ class TestSaveEdits:
             capture_output=True,
             check=True,
         ).stdout
-        assert {*(n.encode() for n in names), b"latin-\xfc"} <= set(out.split(b"\0"))
         assert has_edits(world.repo) is False
+        return set(out.split(b"\0"))
+
+    def test_odd_file_names(self, world):
+        names = [":(top)x", "*.txt", "a\nb", " lead", "q\"uote'", "tab\t"]
+        for name in names:
+            (world.repo / name).write_text("x\n")
+        assert {n.encode() for n in names} <= self._save_names(world)
+
+    def test_file_name_that_is_not_utf8(self, world):
+        try:
+            with open(os.fsencode(world.repo) + b"/latin-\xfc", "w") as file:
+                file.write("x\n")
+        except OSError as exc:
+            if exc.errno != errno.EILSEQ:
+                raise
+            pytest.skip("this file system allows only UTF-8 names, as on macOS")
+        assert b"latin-\xfc" in self._save_names(world)
 
     def test_from_a_subfolder(self, world):
         (world.repo / "sub").mkdir()
