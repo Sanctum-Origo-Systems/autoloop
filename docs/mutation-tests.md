@@ -36,12 +36,7 @@ The log shows the last 40 lines of the test output, and the comment the last 1,5
 
 ### Private data in comments
 
-Comments can be public. Before AutoLoop puts test output in one, also when the normal tests fail, it replaces:
-
-- the values of environment variables with `KEY`, `TOKEN`, `SECRET` or `PASSWORD` in their name with `***`, if they have at least 8 characters;
-- the work folder with `.` and the home folder with `~`.
-
-This is a safety net, not a guarantee. AutoLoop can't recognize a secret that your tests read from a file, for example. The log on your machine shows the output of the first run unchanged.
+Comments can be public. AutoLoop cleans the test output before it puts it in one, also when the normal tests fail. The work folder is shown as `.`, and [what AutoLoop cleans everywhere](how-it-works.md#what-autoloop-posts-in-public) applies too. The log on your machine shows the output of the first run unchanged.
 
 ## Choosing `mutation.timeout`
 

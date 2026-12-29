@@ -1,7 +1,11 @@
-"""Prepare test output for GitHub comments, which can be public.
+"""Prepare text for GitHub, where it can be public.
 
-This is a safety net, not a guarantee: only secrets that are in AutoLoop's own environment,
-under a name that says so, can be recognized.
+`publishable` goes around every text that AutoLoop posts. `clean_output` is for command output
+that is cut to a length later.
+
+This is a safety net, not a guarantee. Recognized are only secrets that are in AutoLoop's own
+environment, under a name that says so, and tokens with a well-known shape. An encoded secret,
+such as base64, is not recognized.
 """
 
 from __future__ import annotations
@@ -11,14 +15,31 @@ import os
 import pwd
 import re
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 # Work on the end of very long output only. Comments keep far less than this.
 MAX_CHARS = 64 * 1024
 
-_SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD", re.IGNORECASE)
+# AUTH and PAT only as whole words: PATH and GIT_AUTHOR_NAME are no secrets.
+_SECRET_NAME = re.compile(
+    r"KEY|TOKEN|SECRET|PASSW|CREDENTIAL|(?:^|_)(?:AUTH|PAT)(?:_|$)", re.IGNORECASE
+)
 _MIN_SECRET_CHARS = 8
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+# Tokens of GitHub, GitLab, Anthropic, OpenRouter, OpenAI, Slack, AWS and Google.
+_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"gh[opusr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[\w-]{20,}"
+    r"|sk-(?:ant|or|proj)-[\w-]{20,}|xox[a-z]-[\w-]{10,}"
+    r"|AKIA[A-Z0-9]{16}|AIza[\w-]{35}"
+    r")",
+    re.ASCII,
+)
+_BEARER = re.compile(r"\b(Bearer\s+)[\w.~+/=-]{20,}", re.IGNORECASE | re.ASCII)
+# scheme://user:password@host. The password ends at the last @ before a slash or a space.
+_URL_LOGIN = re.compile(r"://[^\s/@:]*:([^\s/]+)@")
+# pytest's default temporary folder, wherever it is.
+_PYTEST_FOLDER = re.compile(r"""pytest-of-[^\s/\\'"`<>()\[\]{},;:]+""")
 # gh can't be started with a NUL character in an argument; the others only garble a comment.
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 
@@ -28,6 +49,10 @@ def _secret_values() -> set[str]:
     secrets: set[str] = set()
     for name, raw in os.environ.items():
         value = raw.replace("\r\n", "\n").strip()
+        if login := _URL_LOGIN.search(value):
+            # The URL itself is no secret, but its password can also be shown alone.
+            passwords = {login[1], unquote(login[1])}
+            secrets.update(p for p in passwords if len(p) >= _MIN_SECRET_CHARS)
         if len(value) < _MIN_SECRET_CHARS or not _SECRET_NAME.search(name):
             continue
         # The lines of a value such as a private key are often indented or quoted.
@@ -38,7 +63,16 @@ def _secret_values() -> set[str]:
 
 
 def _mask_secrets(text: str) -> str:
-    """Replace each secret with `***`, also one that is wrapped over several lines."""
+    """Replace secrets and known kinds of tokens with `***`."""
+    text = _URL_LOGIN.sub("://***@", _mask_environment(text))
+    count = 1
+    while count:  # a token right behind another one shows only when the first is gone
+        text, count = _TOKEN.subn("***", text)
+    return _BEARER.sub(r"\1***", text)
+
+
+def _mask_environment(text: str) -> str:
+    """Replace each secret of the environment, also one that is wrapped over several lines."""
     # Longest first, so that a secret which contains a shorter one is replaced as a whole.
     secrets = sorted(_secret_values(), key=len, reverse=True)
     if not secrets:
@@ -59,10 +93,13 @@ def _home_folders() -> list[str]:
     return homes
 
 
-def _shorten_folders(text: str, work_dir: Path | None) -> str:
-    """Replace the work folder with `.` and the home folder with `~`."""
+def _shorten_folders(text: str, work_dir: Path | None = None) -> str:
+    """Replace the home folder with `~`, *work_dir* with `.`, and the name in pytest's folder."""
     short: dict[str, str] = {}
-    for folder, name in [*((home, "~") for home in _home_folders()), (str(work_dir or "."), ".")]:
+    folders = [(home, "~") for home in _home_folders()]
+    if work_dir is not None:
+        folders.append((str(work_dir), "."))
+    for folder, name in folders:
         if not folder or (name == "~" and not os.path.isabs(folder)):
             continue
         for path in (os.path.abspath(folder), os.path.realpath(folder)):
@@ -72,7 +109,21 @@ def _shorten_folders(text: str, work_dir: Path | None) -> str:
     for path in sorted(short, key=len, reverse=True):
         # Not /home/ann in /home/anna.
         text = re.sub(re.escape(path) + r"(?![\w-])", short[path], text)
-    return text
+    return _PYTEST_FOLDER.sub("pytest-of-user", text)
+
+
+def _drop_control_codes(text: str) -> str:
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _CONTROL_CHARS.sub("", _ANSI_ESCAPE.sub("", text))
+
+
+def publishable(text: str) -> str:
+    """Return *text* without secrets, private paths and control codes.
+
+    Use this in the `gh` command itself, for every text from a model, a command or a file path.
+    A test checks that. Text that a person wrote and AutoLoop only passes on stays as it is.
+    """
+    return _shorten_folders(_mask_secrets(_drop_control_codes(text)))
 
 
 def clean_output(text: str, work_dir: Path | None = None) -> str:
@@ -81,13 +132,12 @@ def clean_output(text: str, work_dir: Path | None = None) -> str:
     Clean before cutting: a secret that is cut in two is not recognized any more.
     """
     cut = len(text) > MAX_CHARS
-    text = text[-MAX_CHARS:].replace("\r\n", "\n").replace("\r", "\n")
-    text = _CONTROL_CHARS.sub("", _ANSI_ESCAPE.sub("", text))
+    text = _drop_control_codes(text[-MAX_CHARS:])
     if cut:
         # The first line may start in the middle of a secret.
         first_line, newline, rest = text.partition("\n")
         text = rest if newline else first_line
-    return _shorten_folders(_mask_secrets(text), work_dir)
+    return _shorten_folders(_mask_secrets(text), work_dir or Path("."))
 
 
 def code_block(text: str) -> str:

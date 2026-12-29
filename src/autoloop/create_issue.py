@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from autoloop.claude_runner import extract_json_object
+from autoloop.redact import publishable
 from autoloop.review_queue import strip_markdown_code
 
 if TYPE_CHECKING:
@@ -169,7 +170,8 @@ def suggest_fields(
     if result.returncode != 0:
         return None
 
-    return extract_json_object(result.stdout, *SUGGEST_KEYS)
+    # A person confirms these fields, and what a person confirms is posted as it is.
+    return extract_json_object(publishable(result.stdout), *SUGGEST_KEYS)
 
 
 SPEC_TO_ISSUE_PROMPT = """\
@@ -393,7 +395,17 @@ def create_issues_from_spec(
             continue
 
         result = subprocess.run(
-            ["gh", "issue", "create", "--repo", cfg.repo, "--title", title, "--body", body],
+            [
+                "gh",
+                "issue",
+                "create",
+                "--repo",
+                cfg.repo,
+                "--title",
+                publishable(title),
+                "--body",
+                publishable(body),
+            ],
             capture_output=True,
             text=True,
         )
@@ -415,7 +427,7 @@ def create_issues_from_spec(
                 "--repo",
                 cfg.repo,
                 "--body",
-                detail_comment,
+                publishable(detail_comment),
             ],
             capture_output=True,
         )

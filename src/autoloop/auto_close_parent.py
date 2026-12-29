@@ -13,6 +13,8 @@ import re
 import subprocess
 from typing import TYPE_CHECKING, Protocol
 
+from autoloop.redact import publishable
+
 if TYPE_CHECKING:
     from autoloop.config import RepoContext
 
@@ -108,7 +110,16 @@ class GhClient:
     def comment_issue(self, number: int, body: str) -> None:
         """Post a comment on the given issue."""
         subprocess.run(
-            ["gh", "issue", "comment", str(number), "--repo", self.repo, "--body", body],
+            [
+                "gh",
+                "issue",
+                "comment",
+                str(number),
+                "--repo",
+                self.repo,
+                "--body",
+                publishable(body),
+            ],
             capture_output=True,
             text=True,
         )

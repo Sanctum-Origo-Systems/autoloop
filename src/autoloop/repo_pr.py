@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from autoloop.config import AutoLoopConfig, default_branch_name, default_branch_ref
+from autoloop.redact import publishable
 
 # GitHub's reply when the token may push code but not files under .github/workflows/.
 _WORKFLOW_SCOPE_RE = re.compile(
@@ -76,7 +77,17 @@ def _create_pr(cfg: AutoLoopConfig, branch: str, title: str, body: str, repo_dir
     """Open a pull request from the pushed *branch* to the default branch; return its URL."""
     try:
         result = _run(
-            ["gh", "pr", "create", "--repo", cfg.repo, "--title", title, "--body", body]
+            [
+                "gh",
+                "pr",
+                "create",
+                "--repo",
+                cfg.repo,
+                "--title",
+                publishable(title),
+                "--body",
+                publishable(body),
+            ]
             + ["--head", branch, "--base", default_branch_name(cfg)],
             repo_dir,
         )
