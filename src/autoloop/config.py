@@ -333,7 +333,15 @@ def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoL
         config.auto_merge_promotion_level = level
 
     jev = data.get("jev", {})
-    _jev_known_keys = {"mode", "api_key_env", "timeout_seconds", "gate_low", "gate_high", "bands"}
+    _jev_known_keys = {
+        "mode",
+        "api_key_env",
+        "model",
+        "timeout_seconds",
+        "gate_low",
+        "gate_high",
+        "bands",
+    }
     _jev_unexpected = sorted(set(jev) - _jev_known_keys)
     if _jev_unexpected:
         print(
