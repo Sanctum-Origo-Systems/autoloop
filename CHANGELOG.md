@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.31.0
+
+AutoLoop no longer deletes, publishes or overwrites work that isn't its own. Before it removes or resets a folder, it looks for work that exists nowhere else, and keeps it. `fix-pr` pushes only what the run changed, and never over somebody's newer commits. New: before the first build, AutoLoop runs the tests on the default branch and warns if they already fail there. Labels and parent issues are now cleaned up after a pull request from a fork is merged, too. Thanks to another team's testing.
+
+### Implement
+- feat: with `mutation.threshold` above 0, run the tests once on the latest default branch before the first build, and warn if they fail; a pass is remembered until the branch, the command or the limits change (#734, PR #752) ($4.25), (#762, PR #763) (written by hand)
+- fix: never delete unsaved work when a build starts or ends, in `prune`, or after an auto-merge: uncommitted and untracked files, repos and submodules inside, hidden edits, commits on no branch, and a merge or rebase in progress are kept; without worktree isolation, your edits go to the stash (#748, PR #751) (written by hand)
+- fix: notice an edit that was staged and then undone only in the file; it could end up in the pull request, or be lost (#764, PR #765) (written by hand)
+
+### fix-pr
+- fix: push only what the run changed; files that git didn't track before, such as `.env`, never go in, and stay in the folder (#749, PR #750) (written by hand)
+- fix: start from the newest commit, and never overwrite commits that somebody pushed during the run; the fix then stays on a local branch, and a comment says so (#755, PR #761) (written by hand)
+
+### After a merge
+- fix: clean up labels and parent issues after a pull request from a fork is merged; `autoloop upgrade` updates the workflow (#730, PR #753) ($4.25)
+
+### Config
+- fix: don't warn about `model` in `[jev]`; the setting always worked (#731, PR #754) ($0.65)
+
+### CI
+- chore: AutoLoop's own cleanup workflow uses v0.30.2 (#746) (made by `autoloop upgrade`)
+
+### Docs
+- docs: what autoloop never deletes, what `fix-pr` pushes and when it stops, and the check of the default branch
+- docs: install examples and the `templates/autoloop-cleanup.yml` pin point at v0.31.0.
+
+Total: 9 PRs, $9.15 (3 built by AutoLoop, 5 written by hand, 1 made by `autoloop upgrade`)
+
 ## v0.30.2
 
 Local work and private details are safer. `autoloop prune` could delete a commit that existed only on your machine; now it keeps every commit that isn't in the merged pull request. Everything AutoLoop posts on GitHub is cleaned first, and the edits that a failed build hadn't committed are saved too. Thanks to another team's report.
