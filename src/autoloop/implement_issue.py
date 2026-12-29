@@ -71,7 +71,13 @@ from autoloop.mutation import (
     run_mutants,
 )
 from autoloop.mutation_copies import remove_temporary_worktree
-from autoloop.private_files import changed_entries, files_outside_git, git_checked, shown
+from autoloop.private_files import (
+    changed_entries,
+    files_outside_git,
+    git_checked,
+    shown,
+    tree_entries,
+)
 from autoloop.prune import (
     delete_branch,
     format_report,
@@ -129,8 +135,8 @@ Likely causes:
 
 # Without names, because a file name can be private too.
 OWN_WORK_DIAGNOSTIC = """\
-Nothing was pushed. The commits of this build contain files or commits that were only in the
-checkout before the build. The output of the run names them, on the machine that ran it."""
+Nothing was pushed. The commits of this build contain files or commits that were only in a
+person's checkout. The output of the run names them, on the machine that ran it."""
 
 MISSING_FILES_HINT = """\
 A package or a file that the tests need may be missing. They run in a separate folder, without the
@@ -2268,13 +2274,18 @@ class OwnWork:
         """Return what the commits that a push of *branch* would publish have of it.
 
         A file counts by its name, also if a later commit removes it. The files of the commits
-        count by name and content, because a rebase or a squash gives a commit another ID.
+        count by name and content, because a cherry-pick or a squash gives a commit another ID.
+        What the remote's default branch has now, such as after a squash merge, is public.
         """
+        if not self.files and not self.commits:
+            return []
         start = default_branch_ref(cfg)
         new = git_checked(self.folder, "rev-list", f"{start}..refs/heads/{branch}").split()
         names = {name.rstrip("/").casefold() for name in self.files}  # macOS ignores the case
         repos = tuple(name.casefold() for name in self.files if name.endswith("/"))
         unpushed = set(changed_entries(self.folder, self.commits))
+        if unpushed:
+            unpushed.difference_update(tree_entries(self.folder, start))
         found = {
             entry[0]
             for entry in changed_entries(self.folder, new)
@@ -2283,10 +2294,28 @@ class OwnWork:
         return sorted(found) + [f"commit {c[:7]}" for c in self.commits if c in new]
 
 
+def _unpushed_commits(folder: Path) -> list[str]:
+    """Return the commits that only the local default branch has. There may be no such branch."""
+    base = default_branch_name(cfg)
+    if not get_branch_commit(base, folder):
+        return []
+    return git_checked(folder, "rev-list", f"{default_branch_ref(cfg)}..refs/heads/{base}").split()
+
+
+def find_own_work(branch: str, repo_dir: Path | None, own_work: OwnWork | None) -> list[str]:
+    """Return what a push of *branch* would publish of a person's own work.
+
+    *own_work* is None with worktree isolation. The person's files aren't there, but the branches
+    are shared, so the agent can merge their commits, also those they made during the build.
+    """
+    folder = repo_dir or Path.cwd()
+    return (own_work or OwnWork(folder, set(), _unpushed_commits(folder))).find_in(branch)
+
+
 def note_own_work(folder: Path) -> OwnWork:
     """Note what is only in a person's checkout, and name the commits, which the build leaves out."""
     base, ref = default_branch_name(cfg), default_branch_ref(cfg)
-    commits = git_checked(folder, "rev-list", f"{ref}..refs/heads/{base}").split()
+    commits = _unpushed_commits(folder)
     if commits:
         print(f"  Commits on {base} that aren't on {ref}:\n{_describe_commits(folder, commits)}")
         print(f"  They stay on {base}. The build starts from {ref}, without them.")
@@ -3189,7 +3218,7 @@ def implement_single_issue(
                 break
 
             # Before the output of the tests or a review can say in public what is in the files.
-            if own_work and (leaked := own_work.find_in(branch)):
+            if leaked := find_own_work(branch, repo_dir, own_work):
                 break
 
             valid, errors = verify_implementation(
@@ -3250,8 +3279,8 @@ def implement_single_issue(
             print("  Review passed.")
             break
 
-        if success and own_work:  # right before the push
-            leaked = own_work.find_in(branch)
+        if success:  # right before the push
+            leaked = find_own_work(branch, repo_dir, own_work)
             success = not leaked
 
         elapsed = time.time() - start_time
@@ -3280,11 +3309,17 @@ def implement_single_issue(
             elif not_scored_failure:
                 print("  Mutants were not scored. Labeling needs-human.")
             elif leaked:
-                commit = _get_commit_sha(branch, repo_dir)[:12]
+                hint = (
+                    "They are from commits on your local default branch that aren't on GitHub. "
+                    "The agent merged or copied them. If they may be public, push them first."
+                )
+                if own_work:
+                    commit = _get_commit_sha(branch, repo_dir)[:12]
+                    hint = "If a file is missing there now, run: "
+                    hint += f"git restore --source={commit} -- <file>"
                 print(
                     "  Nothing was pushed, because the build's commits contain what was only in "
-                    f"your checkout: {shown(leaked, limit=20)}\n  If a file is missing there now, "
-                    f"run: git restore --source={commit} -- <file>\n  Labeling needs-human."
+                    f"your checkout: {shown(leaked, limit=20)}\n  {hint}\n  Labeling needs-human."
                 )
                 post_attempt_failure(issue["number"], final_attempt, OWN_WORK_DIAGNOSTIC)
             else:

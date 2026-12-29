@@ -274,6 +274,127 @@ def test_agent_that_takes_the_unpushed_commits_in(off, capsys, steps, has_id):
     assert (f"commit {own[:7]}" in out) == has_id
 
 
+# --- The same with a separate folder, which shares the branches ---
+
+
+@pytest.fixture()
+def isolated(make_world):
+    return _start(make_world, "worktree")
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [
+        ["merge main"],
+        ["merge --no-ff main"],
+        ["rebase main"],
+        ["cherry-pick main~1 main"],
+        ["merge --squash main", "commit -m squashed"],
+    ],
+    ids=str,
+)
+def test_unpushed_commits_taken_into_a_worktree(isolated, capsys, steps):
+    """Regression: the push published the person's commits."""
+    isolated.commit(isolated.repo, "private-1.txt")
+    own = isolated.commit(isolated.repo, "private-2.txt")
+    _agent(isolated, "add feature.txt", "commit -m feature", *steps)
+    out = _assert_build_is_stopped(isolated, capsys, "private-1.txt", "private-2.txt")
+    assert "commits on your local default branch that aren't on GitHub" in out
+    assert "git restore" not in out
+    assert _git(isolated.repo, "rev-parse", "main") == own
+
+
+def test_commit_that_the_person_makes_during_the_build(isolated, capsys):
+    """They can go on working in their own folder."""
+    _agent(
+        isolated,
+        *("add feature.txt", "commit -m feature"),
+        lambda folder: isolated.commit(isolated.repo, "private-1.txt"),
+        "merge main",
+    )
+    _assert_build_is_stopped(isolated, capsys, "private-1.txt")
+
+
+def _behind(world):
+    world.commit(world.repo, "upstream.txt")
+    _git(world.repo, "push", "-q", "origin", "main")
+    _git(world.repo, "checkout", "-q", "-B", "main", "HEAD~1")
+
+
+def _pushed_but_not_fetched(world):
+    """Local main is ahead of what this clone knows, but the remote has the same commit."""
+    world.commit(world.repo, "upstream.txt")
+    _git(world.repo, "push", "-q", "origin", "main")
+    _git(world.repo, "update-ref", "refs/remotes/origin/main", "main~1")
+
+
+def _squash_merged(world):
+    """The remote has the two local commits as one, and local main still has the two."""
+    world.commit(world.repo, "a.txt")
+    world.commit(world.repo, "b.txt")
+    squashed = _git(world.repo, "commit-tree", "main^{tree}", "-p", "main~2", "-m", "a and b")
+    _git(world.repo, "push", "-q", "origin", f"{squashed}:refs/heads/main")
+
+
+def _pulled(world):
+    _behind(world)
+    _git(world.repo, "pull", "-q", "--ff-only", "origin", "main")
+
+
+def _unpushed_and_unused(world):
+    world.commit(world.repo, "private-1.txt")
+
+
+def _no_local_branch(world):
+    _git(world.repo, "checkout", "-q", "--detach")
+    _git(world.repo, "branch", "-D", "main")
+
+
+@pytest.mark.parametrize("isolation", ["worktree", "off"])
+@pytest.mark.parametrize("update", [False, True], ids=["", "agent merges origin/main"])
+@pytest.mark.parametrize(
+    "prepare",
+    [
+        *(_behind, _pushed_but_not_fetched, _squash_merged, _pulled, _unpushed_and_unused),
+        _no_local_branch,
+    ],
+)
+def test_no_false_alarm(make_world, prepare, update, isolation):
+    world = _start(make_world, isolation)
+    prepare(world)
+    _agent(
+        world,
+        *("add feature.txt", "commit -m feature"),
+        *(["fetch origin", "merge origin/main"] if update else []),
+    )
+    assert world.build() is True
+    assert "feature.txt" in _in_pr(world)
+    assert "private" not in _pushed(world).lower()
+
+
+def test_squash_merge_during_the_build(isolated):
+    """The agent merges the new default branch, which has the person's files by now."""
+    isolated.commit(isolated.repo, "a.txt")
+    isolated.commit(isolated.repo, "b.txt")
+
+    def squash_merge(folder):
+        squashed = _git(folder, "commit-tree", "main^{tree}", "-p", "main~2", "-m", "a and b")
+        _git(folder, "push", "-q", "origin", f"{squashed}:refs/heads/main")
+
+    _agent(
+        isolated,
+        *("add feature.txt", "commit -m feature", squash_merge),
+        *("fetch origin", "merge origin/main"),
+    )
+    assert isolated.build() is True
+
+
+def test_without_unpushed_commits_a_worktree_build_reads_no_commits(isolated, monkeypatch):
+    """Nobody waits for a check that can find nothing."""
+    monkeypatch.setattr(implement_issue, "changed_entries", None)
+    assert isolated.build() is True
+
+
 def test_no_word_about_commits_if_there_are_none(off, capsys):
     assert off.build() is True
     assert "Commits on main" not in capsys.readouterr().out
@@ -306,7 +427,7 @@ def test_new_files_are_in_the_pull_request(off):
         assert (off.repo / name).read_text(encoding="utf-8") == text
 
 
-def test_with_worktree_isolation_nothing_is_checked(make_world):
+def test_with_worktree_isolation_no_file_is_private(make_world):
     """There, every file is the build's, whatever the person's checkout has."""
     world = _start(make_world, "worktree")
     _agent(

@@ -96,7 +96,7 @@ Three things are not protected. Files that git ignores, such as `.venv` or `.env
 
 ## Worktree isolation
 
-Implement, review-pr and fix-pr work in a separate folder, a persistent git worktree at `~/.autoloop/<id>/worktrees/<branch>`. Your project directory stays as it is: your untracked files, your edits and your unpushed commits aren't in the build's folder, so `git add -A` can't publish them. This is the default (`isolation = "worktree"` under `[implement]`).
+Implement, review-pr and fix-pr work in a separate folder, a persistent git worktree at `~/.autoloop/<id>/worktrees/<branch>`. Your project directory stays as it is: your untracked files, your edits and your unpushed commits aren't in the build's folder, so `git add -A` can't publish them. The branches are shared, though: if the agent merges or rebases commits from your local default branch that aren't on GitHub, nothing is pushed, and the issue gets `needs-human`. This is the default (`isolation = "worktree"` under `[implement]`).
 
 **The folder starts without the files that git ignores**, such as `node_modules`, `.venv` or `.env`:
 
