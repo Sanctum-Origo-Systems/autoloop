@@ -197,6 +197,7 @@ def test_prune_treats_the_extra_commit_like_any_other(failing):
     assert failing.branches() == {BRANCH: tip}
 
     failing.age_branch(BRANCH, 31)
+    failing.pr_states = {}
     failing.prune()
     assert failing.branches() == {}
 

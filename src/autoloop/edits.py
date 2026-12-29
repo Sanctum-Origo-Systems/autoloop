@@ -1,18 +1,34 @@
-"""Save the edits that an agent left uncommitted when its build failed."""
+"""Save edits that nobody committed, before a build removes or resets the folder they are in."""
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from collections.abc import Set
 from pathlib import Path
 
-from autoloop.unfinished import get_unfinished_issue, has_no_own_commits
+from autoloop.unsaved import (
+    GitUnclearError,
+    commits_on_no_branch,
+    describe_unsaved,
+    git_output,
+    hidden_edits,
+    lock_reason,
+    operations_in_progress,
+    unsaved_work,
+)
 
 WIP_MESSAGE = "wip: uncommitted changes of a failed build"
+STAGED_MESSAGE = "wip: staged changes of a failed build"
+STASH_MESSAGE = "autoloop: edits in this checkout before a build"
 
 
 class UnsavedEditsError(RuntimeError):
     """The edits in a folder can't be saved in a commit, or git can't say if there are any."""
+
+
+class BlockedWorktreeError(RuntimeError):
+    """A worktree is in the way of a build, and can't be used or moved without losing work."""
 
 
 def _run(args: list[str], cwd: Path, *, ok: tuple[int, ...] = (0,), **kwargs) -> tuple[int, str]:
@@ -62,11 +78,45 @@ def has_edits(work_dir: Path, earlier: Set[str] | None = None) -> bool:
 
 
 def save_edits(work_dir: Path, branch: str, earlier: Set[str] | None = None) -> str:
-    """Commit the build's uncommitted edits to *branch*, which is checked out in *work_dir*.
+    """Commit the uncommitted edits in *work_dir* to *branch*, which is checked out there.
 
     Return the commit ID, or "" if there was nothing to save. Ignored files are left out, and no
     hooks run. Raise UnsavedEditsError if anything is, or may be, left behind.
     """
+    commit = _commit_edits(work_dir, branch, earlier)
+    # A worktree of our own is removed or reset next. A person's checkout, with *earlier*, isn't.
+    if earlier is None:
+        root = Path(_run(["rev-parse", "--show-toplevel"], work_dir)[1].removesuffix("\n"))
+        if left := unsaved_work(root):
+            raise UnsavedEditsError(describe_unsaved(left))
+    return commit
+
+
+def _commit(work_dir: Path, message: str) -> None:
+    """Commit the index. Works without an identity, and even if it equals the last commit."""
+    _run(
+        ["-c", "user.name=AutoLoop", "-c", "user.email=autoloop@localhost"]
+        + ["-c", "commit.gpgSign=false", "commit", "--quiet", "--no-verify", "--allow-empty"]
+        + ["-m", message],
+        work_dir,
+    )
+
+
+def _has_version_only_in_index(work_dir: Path) -> bool:
+    """True if a file was staged and then changed or deleted, so that git has a third version."""
+
+    def changed(*args: str) -> set[str]:
+        _, out = _run(["diff", "--name-only", "--no-renames", "-z", *args], work_dir)
+        return {name for name in out.split("\0") if name}
+
+    conflicts = changed("--diff-filter=U")
+    both = (changed("--cached") & changed()) - conflicts
+    if both and conflicts:
+        raise UnsavedEditsError("staged files can't be committed before the merge is finished")
+    return bool(both)
+
+
+def _commit_edits(work_dir: Path, branch: str, earlier: Set[str] | None) -> str:
     changed, new = _find_edits(work_dir, earlier)
     _, head = _run(["symbolic-ref", "--quiet", "HEAD"], work_dir, ok=(0, 1))
     is_on_branch = head.strip() == f"refs/heads/{branch}"
@@ -78,38 +128,82 @@ def save_edits(work_dir: Path, branch: str, earlier: Set[str] | None = None) -> 
         raise UnsavedEditsError(f"a git repo inside can't be committed: {repos[0]}")
     if not is_on_branch:
         raise UnsavedEditsError(f"{branch} is not checked out")
+    if _has_version_only_in_index(work_dir):
+        _commit(work_dir, STAGED_MESSAGE)
     _run(["add", "--update", ":/"], work_dir)
     if new:
         paths = "\0".join(f":(top,literal){name}" for name in sorted(new))
         _run(["add", "--pathspec-from-file=-", "--pathspec-file-nul"], work_dir, input=paths)
-    _run(
-        ["-c", "user.name=AutoLoop", "-c", "user.email=autoloop@localhost"]
-        + ["-c", "commit.gpgSign=false", "commit", "--quiet", "--no-verify", "-m", WIP_MESSAGE],
-        work_dir,
-    )
+    _commit(work_dir, WIP_MESSAGE)
     if has_edits(work_dir, earlier):
         raise UnsavedEditsError("some edits are still not committed")
     return _run(["rev-parse", "HEAD"], work_dir)[1].strip()
 
 
-def save_leftover_worktree(wt_path: Path, branch: str, base_ref: str, repo_dir: Path) -> None:
-    """Save the edits in the worktree of a build that failed or crashed before it is reused.
+def stash_edits(folder: Path) -> str:
+    """Put a person's uncommitted edits to tracked files in the stash. Untracked files stay.
 
-    If they can't be committed, the worktree is moved aside.
+    Return a text that says where they are, or "" if there were none. Raise UnsavedEditsError if
+    leaving the checked-out branch now would lose something that can't be stashed.
     """
-    if not wt_path.exists() or get_unfinished_issue(branch, repo_dir) is None:
-        return
     try:
-        save_edits(wt_path, branch)
+        folder = Path(git_output(folder, "rev-parse", "--show-toplevel").removesuffix("\n"))
+        if blockers := operations_in_progress(folder) + commits_on_no_branch(folder):
+            raise UnsavedEditsError(f"{folder} has {' and '.join(blockers)}")
+        # `git stash` overwrites a file marked assume-unchanged with the committed version, and
+        # doesn't save it. It leaves files marked skip-worktree alone.
+        hidden = [name for name, flag in hidden_edits(folder).items() if flag == "h"]
+    except (GitUnclearError, OSError, ValueError) as exc:
+        raise UnsavedEditsError(f"git can't read {folder}: {exc}") from exc
+
+    def mark(*options: str) -> None:
+        for option in options if hidden else ():
+            _run(["update-index", "-z", option, "--stdin"], folder, input="\0".join(hidden))
+
+    def last_stash() -> str:
+        return _run(["rev-parse", "--verify", "--quiet", "refs/stash"], folder, ok=(0, 1))[1]
+
+    before = last_stash()
+    mark("--no-assume-unchanged", "--skip-worktree")
+    try:
+        _run(["stash", "push", "--quiet", "--message", STASH_MESSAGE], folder)
+    finally:
+        mark("--no-skip-worktree", "--assume-unchanged")
+    if last_stash() == before:
+        return ""
+    return (
+        f'stash@{{0}} ({last_stash()[:7]}, "{STASH_MESSAGE}"). '
+        "Get them back with: git stash pop --index"
+    )
+
+
+def keep_detached_commits(folder: Path, branch: str) -> str:
+    """Give the commits that only a detached HEAD has a branch. Return its name, or ""."""
+    try:
+        if not commits_on_no_branch(folder):
+            return ""
+        commit = git_output(folder, "rev-parse", "HEAD").strip()
+        name = f"{branch}-local-{commit[:7]}"
+        _run(["branch", name, commit], folder)
+    except (GitUnclearError, OSError, ValueError, UnsavedEditsError) as exc:
+        logging.warning("Can't tell whether %s has commits that are on no branch: %s", folder, exc)
+        return ""
+    return name
+
+
+def move_worktree_aside(wt_path: Path, repo_dir: Path) -> tuple[Path, int]:
+    """Move a worktree out of the way of a new build. Return its new folder and its number."""
+    number = 1
+    while (aside := wt_path.with_name(f"{wt_path.name}-unsaved-{number}")).exists():
+        number += 1
+    try:
+        _run(["worktree", "move", str(wt_path), str(aside)], repo_dir)
     except UnsavedEditsError as exc:
-        number = 1
-        while (aside := wt_path.with_name(f"{wt_path.name}-unsaved-{number}")).exists():
-            number += 1
-        subprocess.run(
-            ["git", "worktree", "move", str(wt_path), str(aside)], cwd=repo_dir, check=True
-        )
-        if has_no_own_commits(branch, base_ref, repo_dir):
-            # The new build needs the name. A branch with commits is renamed as a failed build.
-            aside_branch = f"{branch}-unsaved-{number}"
-            subprocess.run(["git", "branch", "-m", branch, aside_branch], cwd=repo_dir, check=True)
-        print(f"  Moved the edits of an earlier build to {aside}: {exc}")
+        raise BlockedWorktreeError(str(exc)) from exc
+    return aside, number
+
+
+def check_not_locked(wt_path: Path) -> None:
+    """Raise BlockedWorktreeError if somebody locked the worktree at *wt_path*."""
+    if reason := lock_reason(wt_path):
+        raise BlockedWorktreeError(reason)

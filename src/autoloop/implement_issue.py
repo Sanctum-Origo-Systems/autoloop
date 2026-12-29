@@ -6,12 +6,14 @@ via load_config().
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import json
 import logging
 import os
 import platform
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -31,10 +33,14 @@ from autoloop.config import (
 from autoloop.context import resolve_section
 from autoloop.edits import (
     WIP_MESSAGE,
+    BlockedWorktreeError,
     UnsavedEditsError,
+    check_not_locked,
     has_edits,
+    keep_detached_commits,
+    move_worktree_aside,
     save_edits,
-    save_leftover_worktree,
+    stash_edits,
     untracked_files,
 )
 from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
@@ -66,10 +72,12 @@ from autoloop.unfinished import (
     KEEP_FAILED_DAYS,
     clear_unfinished,
     get_branch_commit,
+    get_unfinished_issue,
     has_no_own_commits,
     mark_unfinished,
     set_aside,
 )
+from autoloop.unsaved import describe_unsaved, unsaved_work
 
 cfg = None
 
@@ -124,7 +132,9 @@ def ensure_worktree(ctx: RepoContext, branch: str) -> Path:
 
 
 def reset_worktree_branch(worktree_path: Path, branch: str) -> None:
-    """Discard leftovers from earlier attempts, then reset the branch to the default branch."""
+    """Reset a worktree without unsaved work, and its branch, to the default branch."""
+    if work := unsaved_work(worktree_path):
+        raise UnsavedEditsError(f"{worktree_path} has {describe_unsaved(work)}")
     subprocess.run(["git", "reset", "--hard"], cwd=worktree_path, check=True)
     subprocess.run(["git", "clean", "-fd"], cwd=worktree_path, check=True)
     subprocess.run(
@@ -853,14 +863,55 @@ def targeted_issue_blocked(number: int) -> bool:
 
 
 def set_aside_earlier_build(branch: str, issue_number: int, repo_dir: Path | None = None) -> None:
-    """Rename a leftover *branch* that has commits of its own, so a new build can't drop them."""
+    """Rename a leftover *branch* that has commits of its own, so a new build can't drop them.
+
+    The branch of a failed build keeps its mark, so prune deletes it some time after the issue is
+    closed. Any other one gets no mark and never expires: a person may have worked on it.
+    """
     if not get_branch_commit(branch, repo_dir):
         return
     if has_no_own_commits(branch, default_branch_ref(cfg), repo_dir):
         return
-    mark_unfinished(branch, issue_number, repo_dir)  # the mark moves with the branch
-    name = set_aside(branch, "failed", repo_dir)
+    commit = get_branch_commit(branch, repo_dir)
+    is_failed_build = (
+        get_unfinished_issue(branch, repo_dir) is not None
+        # The failed build is already set aside, and nothing was added to it since.
+        or get_branch_commit(f"{branch}-failed-{commit[:7]}", repo_dir) == commit
+    )
+    name = set_aside(branch, "failed" if is_failed_build else "local", repo_dir)
     print(f"  Kept the earlier build of #{issue_number} as {name}")
+
+
+def make_room_for_build(wt_path: Path, branch: str, issue_number: int, repo_dir: Path) -> None:
+    """Save what is left in the worktree and on the branch that the next build will use.
+
+    Uncommitted edits are committed to *branch*, which is then renamed. If they can't be
+    committed, the worktree is moved aside. Raises BlockedWorktreeError if neither works. The
+    worktree is then as it was, apart from edits that may be in a commit now.
+    """
+    aside = None
+    if wt_path.exists():
+        check_not_locked(wt_path)
+        try:
+            save_edits(wt_path, branch)
+        except UnsavedEditsError as exc:
+            aside, number = move_worktree_aside(wt_path, repo_dir)
+            print(f"  Moved the edits of an earlier build to {aside}: {exc}")
+    try:
+        set_aside_earlier_build(branch, issue_number, repo_dir)
+        if aside and get_branch_commit(branch, repo_dir):
+            # The new build needs the name, and this branch has no commits of its own.
+            subprocess.run(
+                ["git", "branch", "-m", branch, f"{branch}-unsaved-{number}"],
+                cwd=repo_dir,
+                check=True,
+            )
+    except subprocess.CalledProcessError as exc:
+        if aside:
+            subprocess.run(["git", "worktree", "move", str(aside), str(wt_path)], cwd=repo_dir)
+        raise BlockedWorktreeError(
+            f"git can't rename its branch {branch}. A rebase may be in progress there"
+        ) from exc
 
 
 def create_branch(issue: dict, repo_dir: Path | None = None) -> str:
@@ -883,17 +934,15 @@ def create_branch(issue: dict, repo_dir: Path | None = None) -> str:
 def create_worktree_branch(issue: dict, ctx: RepoContext) -> tuple[str, Path]:
     """Create the feature branch in a worktree, leaving the main checkout's branch untouched.
 
-    Returns (branch, worktree_path).
+    Returns (branch, worktree_path). Raises BlockedWorktreeError if an old worktree is in the way.
     """
     branch = build_branch_name(issue)
+    make_room_for_build(ctx.worktree_dir / branch, branch, issue["number"], ctx.repo_dir)
     subprocess.run(
         ["git", "push", "origin", "--delete", branch],
         cwd=ctx.repo_dir,
         capture_output=True,
     )
-    wt_path = ctx.worktree_dir / branch
-    save_leftover_worktree(wt_path, branch, default_branch_ref(cfg), ctx.repo_dir)
-    set_aside_earlier_build(branch, issue["number"], ctx.repo_dir)
     wt_path = resolve_working_dir(cfg.implement_isolation, ctx, branch)
     mark_unfinished(branch, issue["number"], ctx.repo_dir)
     return branch, wt_path
@@ -1285,6 +1334,40 @@ def build_mutation_fix_section(report: MutationReport | None, auto_fix: bool) ->
     )
 
 
+def _index_file(repo_dir: Path) -> Path:
+    """Return git's index of the worktree at *repo_dir*."""
+    result = subprocess.run(
+        ["git", "rev-parse", "--git-path", "index"], cwd=repo_dir, capture_output=True, text=True
+    )
+    return repo_dir / (result.stdout.strip() or ".git/index")
+
+
+def _read_state(path: Path) -> tuple[int, bytes] | None:
+    """Return the mode and content of a file or symlink, or None if there is none."""
+    try:
+        mode = path.lstat().st_mode
+        content = os.fsencode(os.readlink(path)) if stat.S_ISLNK(mode) else path.read_bytes()
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        return None
+    return mode, content
+
+
+def _restore_state(path: Path, state: tuple[int, bytes] | None) -> None:
+    """Undo what was done to *path* since `_read_state` returned *state*. A folder is left alone."""
+    if _read_state(path) == state or (path.is_dir() and not path.is_symlink()):
+        return
+    path.unlink(missing_ok=True)
+    if state is None:
+        return
+    mode, content = state
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if stat.S_ISLNK(mode):
+        path.symlink_to(os.fsdecode(content))
+    else:
+        path.write_bytes(content)
+        path.chmod(stat.S_IMODE(mode))
+
+
 def mutation_gate(
     branch: str, issue_type: str, repo_dir: Path | None = None
 ) -> MutationReport | None:
@@ -1326,6 +1409,10 @@ def mutation_gate(
     added = [f for status, f in source_files if status == "A"]
     all_paths = [f for _, f in source_files]
     base = repo_dir or Path()
+    # The agent can have edits in these files, or in the index, that it didn't commit.
+    before = {
+        path: _read_state(path) for path in [_index_file(base), *(base / f for f in all_paths)]
+    }
 
     try:
         if modified:
@@ -1342,7 +1429,8 @@ def mutation_gate(
                 check=True,
             )
         for f in added:
-            os.remove(base / f)
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(base / f)
         result = run_shell(
             cfg.verify_cmd,
             capture_output=True,
@@ -1357,6 +1445,8 @@ def mutation_gate(
             ["git", "checkout", branch, "--"] + all_paths,
             cwd=repo_dir,
         )
+        for path, state in before.items():
+            _restore_state(path, state)
 
     if cfg.mutation_mode != "changed-lines":
         return None
@@ -1842,9 +1932,10 @@ def review_implementation(
 
 
 def ensure_clean_main(repo_dir: Path | None = None):
-    """Reset to a clean default branch, discarding any leftover state."""
+    """Check out the latest default branch. A person's uncommitted edits go to the stash first."""
     base = default_branch_name(cfg)
-    subprocess.run(["git", "checkout", "--", "."], cwd=repo_dir)
+    if stash := stash_edits(repo_dir or Path.cwd()):
+        print(f"  Your uncommitted edits are in {stash}")
     subprocess.run(["git", "checkout", base], cwd=repo_dir)
     subprocess.run(["git", "pull", "--ff-only", "origin", base], cwd=repo_dir)
 
@@ -1909,6 +2000,13 @@ def _save_failed_build(
     return KeptCode(edits=edits, only_edits=only_edits and bool(edits)), True
 
 
+def leave_build_branch(branch: str, repo_dir: Path | None) -> None:
+    """Check out the default branch in a person's checkout after a build."""
+    if name := keep_detached_commits(repo_dir or Path.cwd(), branch):
+        print(f"  Kept commits that were on no branch as {name}")
+    subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir)
+
+
 def cleanup_branch(
     branch: str, repo_dir: Path | None = None, earlier: Set[str] = frozenset()
 ) -> KeptCode | None:
@@ -1917,7 +2015,7 @@ def cleanup_branch(
     *earlier* are the untracked files that were in the checkout before the build. They stay.
     """
     kept, _ = _save_failed_build(repo_dir or Path.cwd(), branch, earlier)
-    subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir)
+    leave_build_branch(branch, repo_dir)
     kept = replace(kept, commit=_drop_failed_branch(branch, repo_dir))
     return kept if kept.commit or kept.folder else None
 
@@ -1931,7 +2029,8 @@ def cleanup_worktree_branch(ctx: RepoContext, wt_path: Path, branch: str) -> Kep
     if wt_path.exists():
         kept, is_safe = _save_failed_build(wt_path, branch)
     if is_safe:
-        subprocess.run(["git", "worktree", "remove", "--force", str(wt_path)], cwd=ctx.repo_dir)
+        if not remove_worktree(wt_path, ctx) and unsaved_work(wt_path):
+            kept = replace(kept, folder=wt_path)
     kept = replace(kept, commit=_drop_failed_branch(branch, ctx.repo_dir))
     return kept if kept.commit or kept.folder else None
 
@@ -1963,7 +2062,7 @@ def build_kept_branch_comment(number: int, branch: str, kept: KeptCode) -> str:
             + (
                 "The next build of this issue moves that folder aside."
                 if cfg.implement_isolation == "worktree"
-                else "**The next build resets that folder, so copy them first.**"
+                else "The next build puts edits to tracked files in the stash, or stops if it can't."
             )
         )
     if kept.commit:
@@ -1996,10 +2095,30 @@ def post_kept_branch(number: int, branch: str, kept: KeptCode) -> None:
     )
 
 
+def report_blocked_worktree(number: int, wt_path: Path, reason: Exception) -> None:
+    """Say why this issue can't be built, and leave it to a person. Other issues can go on."""
+    folder = clean_output(str(wt_path))
+    print(f"  #{number} can't be built: the worktree {wt_path} is still in use. {reason}")
+    subprocess.run(
+        ["gh", "issue", "edit", str(number), "--repo", cfg.repo]
+        + ["--remove-label", "in-progress", "--add-label", "ready", "--add-label", "needs-human"],
+    )
+    comment = (
+        "**This issue was not built.** The worktree of an earlier build is still there, and it "
+        f"can't be reused without losing work.\n\n- Folder: `{folder}`, on the machine that runs "
+        f"the builds\n- Reason: {reason}\n\nSave what you need, then unlock it with "
+        "`git worktree unlock` or remove it with `git worktree remove`, and take the "
+        "`needs-human` label off."
+    )
+    subprocess.run(
+        ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", publishable(comment)],
+    )
+
+
 def remove_merged_worktree(ctx: RepoContext, wt_path: Path, branch: str) -> None:
     """Remove an auto-merged PR's worktree, then its local branch. The remote is left alone.
 
-    Both stay if the worktree has uncommitted changes, or the branch a commit that the merged PR
+    Both stay if the worktree has unsaved work, or the branch a commit that the merged PR
     doesn't have. Failures only log a warning: the PR is already merged, and prune retries later.
     """
     from autoloop.prune import why_still_needed
@@ -2653,7 +2772,13 @@ def implement_single_issue(
         # With worktree isolation, the agent and every git/gh step after branch creation
         # run in work_dir so the main checkout (repo_dir) stays on main.
         if use_worktree:
-            branch, work_dir = create_worktree_branch(issue, ctx)
+            try:
+                branch, work_dir = create_worktree_branch(issue, ctx)
+            except BlockedWorktreeError as exc:
+                report_blocked_worktree(
+                    issue["number"], ctx.worktree_dir / build_branch_name(issue), exc
+                )
+                return False
             print(f"  Worktree: {work_dir}")
         else:
             branch = create_branch(issue, repo_dir)
@@ -2977,7 +3102,7 @@ def implement_single_issue(
             print(f"  Auto-merge: {auto_merge_decision}")
 
         if not use_worktree:
-            subprocess.run(["git", "checkout", default_branch_name(cfg)], cwd=repo_dir)
+            leave_build_branch(branch, repo_dir)
 
         print(f"\n--- AutoLoop Run Stats (#{issue['number']}) ---")
         print(f"  Duration: {elapsed:.0f}s")
@@ -3011,6 +3136,8 @@ def implement_single_issue(
         # Otherwise the worktree stays for review and fix-pr until prune removes it.
         if use_worktree and auto_merge_decision == "merged":
             remove_merged_worktree(ctx, work_dir, branch)
+        elif use_worktree and (left := unsaved_work(work_dir)):
+            print(f"  The build left {describe_unsaved(left)}. Prune keeps the worktree for it.")
 
         return True
     except Exception as exc:

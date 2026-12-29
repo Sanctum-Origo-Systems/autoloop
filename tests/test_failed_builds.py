@@ -372,9 +372,10 @@ class TestPrune:
 
     @pytest.mark.parametrize("prs", [[], ["MERGED"]])
     def test_deleted_when_issue_is_closed_and_commits_are_old(self, world, prs):
-        world.pr_states = {name: prs for name in self.names}
         world.issue_state = "CLOSED"
         self._age(world, 30.1)
+        world.pr_states = {name: prs for name in self.names}
+        world.pr_heads = world.branches() if prs else {}
 
         planned = world.prune(dry_run=True)
         assert sorted(world.branches()) == self.names
@@ -383,6 +384,19 @@ class TestPrune:
         items = world.prune()
         assert world.branches() == {}
         assert "#42 is closed" in items[BRANCH].reason
+
+    def test_commit_that_a_merged_pr_does_not_have_never_expires(self, world):
+        """The mark stays when a person opens the PR, and later adds a commit (#748)."""
+        world.pr_heads = world.branches()
+        world.pr_states = {name: ["MERGED"] for name in self.names}
+        world.issue_state = "CLOSED"
+        self._age(world, 31)
+
+        items = world.prune()
+
+        assert sorted(world.branches()) == self.names
+        assert all(items[name].needs_review for name in self.names)
+        assert "not in the PR" in items[BRANCH].reason
 
     def test_kept_until_day_30(self, world):
         world.issue_state = "CLOSED"

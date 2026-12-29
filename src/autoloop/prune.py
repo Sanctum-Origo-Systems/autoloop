@@ -1,12 +1,14 @@
 """Prune stale autoloop worktrees and local branches whose PRs are done.
 
-Never deletes anything it can't prove is safe: dirty worktrees, open PRs, failed PR lookups
-and branches with commits that are neither in a merged PR nor on origin/<default branch> are
-always kept. "In a merged PR" means that the branch's last commit is one of the PR's commits:
-a merged PR alone says nothing about commits that were added later and never pushed.
+Never deletes anything it can't prove is safe: worktrees with unsaved work (see `unsaved.py`),
+open PRs, failed PR lookups and branches with commits that are neither in a merged PR nor on
+origin/<default branch> are always kept. "In a merged PR" means that the branch's last commit is
+one of the PR's commits: a merged PR alone says nothing about commits that were added later and
+never pushed.
 
 The one exception is a branch with the commits of a build that never got a PR. It is deleted
-when its issue is closed and its last commit is more than KEEP_FAILED_DAYS days old.
+when its issue is closed and its last commit is more than KEEP_FAILED_DAYS days old, unless a
+merged PR from this branch lacks some of its commits.
 """
 
 from __future__ import annotations
@@ -26,6 +28,7 @@ from autoloop.unfinished import (
     has_no_own_commits,
     set_aside,
 )
+from autoloop.unsaved import describe_unsaved, unsaved_work
 
 if TYPE_CHECKING:
     from autoloop.config import AutoLoopConfig, RepoContext
@@ -163,16 +166,6 @@ def find_prs(branch: str, cfg: AutoLoopConfig) -> BranchPRs:
     return BranchPRs(UNKNOWN if states else None)
 
 
-def is_dirty(wt_path: Path, untracked: bool = False) -> bool:
-    """True if the worktree has uncommitted tracked changes or git status fails.
-
-    With *untracked*, new files that git doesn't ignore count too.
-    """
-    mode = "normal" if untracked else "no"
-    result = _git(["status", "--porcelain", f"--untracked-files={mode}"], wt_path)
-    return result.returncode != 0 or bool(result.stdout.strip())
-
-
 def is_fully_merged(branch: str, ctx: RepoContext, cfg: AutoLoopConfig) -> bool:
     """True if every commit on *branch* is reachable from origin/<default branch>."""
     return has_no_own_commits(branch, default_branch_ref(cfg), ctx.repo_dir)
@@ -197,8 +190,8 @@ def describe_commits_not_in_pr(
 
 def why_still_needed(wt_path: Path, branch: str, ctx: RepoContext, cfg: AutoLoopConfig) -> str:
     """Say why a merged PR's worktree and branch must stay, or return "" if nothing would be lost."""
-    if is_dirty(wt_path):
-        return "uncommitted changes"
+    if work := unsaved_work(wt_path):
+        return describe_unsaved(work)
     prs = find_prs(branch, cfg)
     if is_in_merged_pr(branch, prs, ctx) or is_fully_merged(branch, ctx, cfg):
         return ""
@@ -240,8 +233,10 @@ def delete_branch(branch: str, ctx: RepoContext) -> bool:
 
 
 def remove_worktree(wt_path: Path, ctx: RepoContext) -> bool:
-    """Remove the worktree at *wt_path*. Callers must check for tracked changes first."""
-    # --force only overrides untracked files (e.g. .venv); tracked changes were checked first.
+    """Remove the worktree at *wt_path*. Refuses, and returns False, if it has unsaved work."""
+    if unsaved_work(wt_path):
+        return False
+    # Without --force, git refuses a worktree with submodules, also a clean one.
     return _git(["worktree", "remove", "--force", str(wt_path)], ctx.repo_dir).returncode == 0
 
 
@@ -294,12 +289,16 @@ def _prune_worktree(
     if state is None:
         return PruneItem("worktree", name, "kept (no PR)"), False
 
-    # A failed build's worktree is only still there if its edits couldn't be committed.
-    is_failed_build = get_unfinished_issue(branch, ctx.repo_dir) is not None
-    if is_dirty(wt_path, untracked=is_failed_build):
-        what = "uncommitted changes" if is_failed_build else "uncommitted tracked changes"
+    if work := unsaved_work(wt_path):
+        # Someone may be working here, so nothing is committed or moved.
         return (
-            PruneItem("worktree", name, "kept (dirty)", f"{what}, PR {state}"),
+            PruneItem(
+                "worktree",
+                name,
+                "kept (needs human review)",
+                f"PR {state}, {describe_unsaved(work)}",
+                needs_review=True,
+            ),
             True,
         )
 
@@ -370,9 +369,13 @@ def _prune_branch(branch: str, ctx: RepoContext, cfg: AutoLoopConfig, dry_run: b
         state == "MERGED" and unfinished_issue is None and is_in_merged_pr(branch, prs, ctx)
     )
     if not in_merged_pr and not is_fully_merged(branch, ctx, cfg):
-        may_expire = unfinished_issue is not None and state != "CLOSED"
+        # A PR of a marked branch is an older one, or a person opened it. Commits that a merged
+        # one doesn't have were added later, and exist only here.
+        may_expire = unfinished_issue is not None and (
+            state is None or (state == "MERGED" and is_in_merged_pr(branch, prs, ctx))
+        )
         if not may_expire or not is_expired(branch, unfinished_issue, ctx, cfg):
-            if state == "MERGED" and unfinished_issue is None:
+            if state == "MERGED" and not is_in_merged_pr(branch, prs, ctx):
                 why = describe_commits_not_in_pr(branch, prs, ctx, cfg)
             else:
                 why = f"commits not on {default_branch_ref(cfg)}"

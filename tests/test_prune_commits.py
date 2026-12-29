@@ -251,7 +251,7 @@ class TestAfterAutoMerge:
         (world.worktree / "a.txt").write_text("half done\n")
         self._clean_up(world)
         assert (world.worktree / "a.txt").read_text() == "half done\n"
-        assert "uncommitted changes" in caplog.text
+        assert "unsaved work: a.txt" in caplog.text
 
     def test_failed_lookup_keeps_everything(self, world):
         local = world.commit("a.txt")

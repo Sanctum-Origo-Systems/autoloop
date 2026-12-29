@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -56,7 +57,6 @@ class FakeRepo:
 
     def run(self, cmd, **kwargs):
         self.calls.append(list(cmd))
-        cwd = Path(kwargs.get("cwd") or self.repo_dir)
         if cmd[0] == "gh":
             branch = cmd[cmd.index("--head") + 1]
             state = self.pr_states.get(branch)
@@ -83,8 +83,6 @@ class FakeRepo:
             return _cp(cmd, stdout="\n".join(blocks))
         if sub[0] == "for-each-ref":
             return _cp(cmd, stdout="".join(f"{b}\n" for b in self.branches))
-        if sub[0] == "status":
-            return _cp(cmd, stdout=" M src/app.py\n" if cwd in self.dirty else "")
         if sub[0] == "config":  # no branch here holds a build that never got a PR
             return _cp(cmd, 1)
         if sub[0] == "rev-parse":
@@ -109,12 +107,22 @@ class FakeRepo:
             if c[:3] == ["git", "worktree", "remove"] or c[:3] == ["git", "branch", "-D"]
         ]
 
+    @contextmanager
+    def _patched(self):
+        """Fake git and gh. test_unsaved.py and test_lost_work.py check for work with real git."""
+        run = patch("autoloop.prune.subprocess.run", side_effect=self.run)
+        work = patch(
+            "autoloop.prune.unsaved_work", lambda path: ["app.py"] if path in self.dirty else []
+        )
+        with run, work:
+            yield
+
     def prune(self, **kwargs):
-        with patch("autoloop.prune.subprocess.run", side_effect=self.run):
+        with self._patched():
             return prune.prune(self.ctx, self.cfg, **kwargs)
 
     def main(self, **kwargs):
-        with patch("autoloop.prune.subprocess.run", side_effect=self.run):
+        with self._patched():
             return prune.main(self.ctx, self.cfg, **kwargs)
 
 
@@ -160,21 +168,8 @@ class TestDirtyWorktree:
         assert "autoloop/3-dirty" in repo.branches
         out = capsys.readouterr().out
         line = next(ln for ln in out.splitlines() if "autoloop/3-dirty" in ln)
-        assert "kept (dirty)" in line
-        assert "uncommitted tracked changes" in line
-
-    def test_status_ignores_untracked_files(self, repo):
-        path = repo.add_worktree("autoloop/4-x", "MERGED")
-
-        repo.prune()
-
-        assert [
-            "git",
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-        ] in repo.calls
-        assert ["git", "worktree", "remove", "--force", str(path)] in repo.calls
+        assert "kept (needs human review)" in line
+        assert "PR MERGED, unsaved work: app.py" in line
 
 
 class TestOpenPr:
@@ -310,7 +305,7 @@ class TestSummary:
 
         assert rc == 0
         out = capsys.readouterr().out
-        assert out.rstrip().splitlines()[-1] == ("Summary: 2 removed, 3 kept, 1 needing review")
+        assert out.rstrip().splitlines()[-1] == ("Summary: 2 removed, 3 kept, 2 needing review")
 
     def test_empty_repo_reports_nothing(self, repo, capsys):
         assert repo.main() == 0
@@ -426,10 +421,6 @@ class TestHelpers:
         with patch("autoloop.prune.subprocess.run", return_value=_cp([], stdout=out)) as run:
             assert prune.list_autoloop_branches(ctx) == ["autoloop/1-a", "autoloop/2-b"]
         assert run.call_args[0][0][-1] == "refs/heads/autoloop/"
-
-    def test_is_dirty_when_git_status_fails(self, tmp_path):
-        with patch("autoloop.prune.subprocess.run", return_value=_cp([], 128)):
-            assert prune.is_dirty(tmp_path) is True
 
     def test_is_fully_merged_false_when_rev_list_fails(self, tmp_path):
         ctx = SimpleNamespace(repo_dir=tmp_path)
