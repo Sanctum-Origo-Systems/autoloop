@@ -101,6 +101,11 @@ on:
       - edited
       - ready_for_review
       - converted_to_draft
+  pull_request_target:
+    # Only for cleanup and auto-close-parent. GitHub gives pull_request runs from forks a
+    # read-only token, but this event can write. That is safe only as long as no job here checks
+    # out the pull request's code, or puts its title, body or branch name into a script.
+    types: [closed]
   # Refresh the review queue when CI finishes. Uncomment and replace "CI" with
   # the name of this repo's CI workflow.
   # workflow_run:
@@ -108,15 +113,15 @@ on:
   #   types: [completed]
   workflow_dispatch:
 
-permissions:
-  issues: write
-  contents: write
-  pull-requests: read
+permissions: {}  # each job asks for what it needs
 
 jobs:
   cleanup:
-    if: github.event.pull_request.merged == true
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
     runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: read
     steps:
       - name: Remove autoloop labels from linked issues
         uses: actions/github-script@v7
@@ -127,28 +132,48 @@ jobs:
               'in-progress', 'in-review', 'needs-human',
               'p0', 'p1', 'p2'
             ];
-            const body = context.payload.pull_request.body || '';
-            const matches = body.match(/Closes #(\\d+)/g) || [];
-            for (const match of matches) {
-              const issueNumber = parseInt(match.replace('Closes #', ''));
-              for (const label of labels) {
+            const { owner, repo } = context.repo;
+            // GitHub knows which issues the pull request closes, whatever its wording.
+            const { repository } = await github.graphql(
+              `query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  nameWithOwner
+                  pullRequest(number: $number) {
+                    closingIssuesReferences(first: 100) {
+                      nodes { number repository { nameWithOwner } }
+                    }
+                  }
+                }
+              }`,
+              { owner, repo, number: context.payload.pull_request.number }
+            );
+            for (const issue of repository.pullRequest.closingIssuesReferences.nodes) {
+              if (issue.repository.nameWithOwner !== repository.nameWithOwner) continue;
+              for (const name of labels) {
                 try {
                   await github.rest.issues.removeLabel({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    issue_number: issueNumber,
-                    name: label
+                    owner, repo, issue_number: issue.number, name
                   });
-                } catch (e) {}
+                } catch (error) {
+                  // 404: the issue doesn't have this label.
+                  if (error.status !== 404) throw error;
+                }
               }
             }
 
   auto-close-parent:
-    if: github.event.pull_request.merged == true
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
     steps:
-      - name: Check out repository
+      # Read autoloop.toml from the default branch, never from the pull request.
+      - name: Check out default branch
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -158,11 +183,12 @@ jobs:
       - name: Auto-close parent issue
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: autoloop auto-close-parent "${{ github.event.pull_request.number }}"
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: autoloop auto-close-parent "$PR_NUMBER"
 
   review-queue:
     # Skip pull requests from forks: their token is read-only, so the refresh would fail.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     concurrency:
       group: review-queue

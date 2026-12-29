@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from types import SimpleNamespace
@@ -14,7 +15,6 @@ from autoloop.auto_close_parent import (
     close_parent_chain,
     close_parent_with_comment,
     count_subissues,
-    parse_closes_ref,
     parse_parent_ref,
 )
 from autoloop.config import RepoContext
@@ -74,21 +74,48 @@ def test_parse_parent_ref_malformed():
     assert parse_parent_ref("Parent issue: 42") is None
 
 
-def test_parse_closes_ref_valid():
-    assert parse_closes_ref("This PR does stuff.\nCloses #57") == 57
+def _closing_reply(*issues: tuple[int, str]) -> str:
+    """GitHub's reply for a pull request in Owner/repo that closes *issues* (number, repo)."""
+    nodes = [{"number": n, "repository": {"nameWithOwner": repo}} for n, repo in issues]
+    pull_request = {"closingIssuesReferences": {"nodes": nodes}}
+    repository = {"nameWithOwner": "Owner/repo", "pullRequest": pull_request}
+    return json.dumps({"data": {"repository": repository}})
 
 
-def test_parse_closes_ref_missing_pattern():
-    assert parse_closes_ref("No linked issue in this body.") is None
+def _closing_issues(returncode: int, stdout: str, stderr: str = "") -> tuple[list[int], list[str]]:
+    """Return GhClient's answer for pull request 5, and the command it ran."""
+    result = subprocess.CompletedProcess([], returncode, stdout, stderr)
+    with patch("autoloop.auto_close_parent.subprocess.run", return_value=result) as run:
+        return GhClient("owner/repo").get_closing_issues(5), run.call_args[0][0]
 
 
-def test_parse_closes_ref_empty_body():
-    assert parse_closes_ref("") is None
+def test_get_closing_issues_only_returns_this_repo():
+    """GitHub finds the issues, so the wording of the pull request doesn't matter (#730)."""
+    reply = _closing_reply((57, "Owner/repo"), (3, "owner/other"), (58, "Owner/repo"))
+    issues, cmd = _closing_issues(0, reply)
+    assert issues == [57, 58]
+    assert cmd[:3] == ["gh", "api", "graphql"]
+    assert "closingIssuesReferences" in cmd[4]
+    assert cmd[5:] == ["-f", "owner=owner", "-f", "name=repo", "-F", "number=5"]
 
 
-def test_parse_closes_ref_malformed():
-    assert parse_closes_ref("Closes #") is None
-    assert parse_closes_ref("Closes 57") is None
+def test_get_closing_issues_none():
+    assert _closing_issues(0, _closing_reply())[0] == []
+
+
+@pytest.mark.parametrize(
+    ("reply", "reason"),
+    [
+        ((1, "", "HTTP 403:\nforbidden"), "gh exit 1: HTTP 403: forbidden"),
+        ((0, "not json"), "unexpected reply"),
+        ((0, '{"data": {"repository": null}}'), "unexpected reply"),
+        ((0, "[]"), "unexpected reply"),
+    ],
+)
+def test_get_closing_issues_fails_visibly(reply, reason):
+    """Regression (#730): a failed lookup looked like a pull request without issues."""
+    with pytest.raises(RuntimeError, match=f"which issues #5 closes: {reason}"):
+        _closing_issues(*reply)
 
 
 def _gh_with_open_issues(issues: list[dict]) -> MagicMock:
@@ -159,10 +186,10 @@ def test_close_parent_with_comment_invokes_both_calls():
 
 
 def _orchestration_gh(
-    pr_body: str, issue_body: str, open_issues: list[dict], all_issues: list[dict]
+    closing_issues: list[int], issue_body: str, open_issues: list[dict], all_issues: list[dict]
 ) -> MagicMock:
     gh = MagicMock()
-    gh.get_pr_body.return_value = pr_body
+    gh.get_closing_issues.return_value = closing_issues
     gh.get_issue_body.return_value = issue_body
     gh.list_open_issues.return_value = open_issues
     gh.list_all_issues.return_value = all_issues
@@ -175,7 +202,7 @@ def test_check_and_close_parent_closes_when_last_sibling(ctx):
         {"number": 57, "body": "Parent issue: #55"},
     ]
     gh = _orchestration_gh(
-        pr_body="Closes #57",
+        closing_issues=[57],
         issue_body="Parent issue: #55",
         open_issues=[],
         all_issues=all_issues,
@@ -190,7 +217,7 @@ def test_check_and_close_parent_closes_when_last_sibling(ctx):
 
 def test_check_and_close_parent_skips_when_sibling_open(ctx):
     gh = _orchestration_gh(
-        pr_body="Closes #57",
+        closing_issues=[57],
         issue_body="Parent issue: #55",
         open_issues=[{"number": 56, "body": "Parent issue: #55"}],
         all_issues=[],
@@ -203,7 +230,7 @@ def test_check_and_close_parent_skips_when_sibling_open(ctx):
 
 def test_check_and_close_parent_skips_when_no_parent_ref(ctx):
     gh = _orchestration_gh(
-        pr_body="Closes #57",
+        closing_issues=[57],
         issue_body="A sub-issue with no parent reference.",
         open_issues=[],
         all_issues=[],
@@ -216,7 +243,7 @@ def test_check_and_close_parent_skips_when_no_parent_ref(ctx):
 
 def test_check_and_close_parent_skips_when_no_closes_ref(ctx):
     gh = _orchestration_gh(
-        pr_body="This PR has no Closes reference.",
+        closing_issues=[],
         issue_body="",
         open_issues=[],
         all_issues=[],
@@ -233,7 +260,7 @@ def test_check_and_close_parent_constructs_ghclient_from_cfg(ctx):
 
     with patch("autoloop.auto_close_parent.GhClient") as MockGhClient:
         mock_instance = MagicMock()
-        mock_instance.get_pr_body.return_value = ""
+        mock_instance.get_closing_issues.return_value = []
         MockGhClient.return_value = mock_instance
 
         check_and_close_parent(ctx, 1, cfg=fake_cfg)
@@ -249,8 +276,8 @@ def test_check_and_close_parent_cfg_repo_flows_to_gh_calls(ctx):
         calls.append(list(cmd))
         result = MagicMock()
         result.returncode = 0
-        if "pr" in cmd and "view" in cmd:
-            result.stdout = '{"body": "Closes #10"}'
+        if "graphql" in cmd:
+            result.stdout = _closing_reply((10, "Owner/repo"))
         elif "issue" in cmd and "view" in cmd:
             result.stdout = '{"body": "Parent issue: #5"}'
         elif "issue" in cmd and "list" in cmd:
@@ -262,8 +289,10 @@ def test_check_and_close_parent_cfg_repo_flows_to_gh_calls(ctx):
     with patch("autoloop.auto_close_parent.subprocess.run", side_effect=fake_run):
         check_and_close_parent(ctx, 1, cfg=fake_cfg)
 
-    assert len(calls) > 0
-    for call in calls:
+    lookup, *others = calls
+    assert "owner=owner" in lookup and "name=other" in lookup
+    assert len(others) > 0
+    for call in others:
         repo_indices = [i for i, arg in enumerate(call) if arg == "--repo"]
         assert len(repo_indices) == 1, f"Expected exactly one --repo in {call}"
         assert call[repo_indices[0] + 1] == "owner/other", (
@@ -279,7 +308,7 @@ def test_check_and_close_parent_raises_without_gh_or_cfg(ctx):
 def test_check_and_close_parent_gh_takes_precedence_over_cfg(ctx):
     fake_cfg = SimpleNamespace(repo="owner/other")
     gh = _orchestration_gh(
-        pr_body="This PR has no Closes reference.",
+        closing_issues=[],
         issue_body="",
         open_issues=[],
         all_issues=[],
@@ -397,7 +426,7 @@ def test_check_and_close_parent_walks_chain(ctx):
     bodies = {30: "Parent issue: #20", 20: "Parent issue: #10", 10: ""}
 
     gh = MagicMock()
-    gh.get_pr_body.return_value = "Closes #30"
+    gh.get_closing_issues.return_value = [30]
     gh.get_issue_body.side_effect = lambda n: bodies.get(n, "")
     gh.list_open_issues.return_value = []
     gh.list_all_issues.return_value = [
@@ -408,3 +437,17 @@ def test_check_and_close_parent_walks_chain(ctx):
     result = check_and_close_parent(ctx, 42, gh)
     assert result == 20
     assert gh.close_issue.call_count == 2
+
+
+def test_check_and_close_parent_handles_every_closed_issue_once(ctx):
+    """#31 and #32 share a parent, which gets one comment. #33 has another parent."""
+    bodies = {31: "Parent issue: #20", 32: "Parent issue: #20", 33: "Parent issue: #10"}
+    gh = MagicMock()
+    gh.get_closing_issues.return_value = [31, 32, 33]
+    gh.get_issue_body.side_effect = lambda n: bodies.get(n, "")
+    gh.list_open_issues.return_value = []
+    gh.list_all_issues.return_value = []
+
+    assert check_and_close_parent(ctx, 42, gh) == 20
+    assert [call.args for call in gh.close_issue.call_args_list] == [(20,), (10,)]
+    assert gh.comment_issue.call_count == 2

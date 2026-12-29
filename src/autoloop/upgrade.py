@@ -32,16 +32,23 @@ from autoloop.upgrade_toml import add_to_toml_list
 from autoloop.upgrade_workflow import (
     AUTOLOOP_REPO,
     FORK_CONDITION,
+    NOT_ON_TARGET,
     REVIEW_QUEUE_JOB,
+    TARGET_EVENT,
     WORKFLOW_PATH,
     ForkCondition,
+    MergedPRJobs,
     NewPins,
     find_job,
     handles_forks,
+    handles_merged_prs,
     has_other_old_version,
+    merged_pr_jobs_paste,
+    move_merged_pr_jobs,
     old_pins,
     parse_version,
     review_queue_paste,
+    runs_merged_pr_jobs,
     runs_review_queue,
 )
 
@@ -473,6 +480,26 @@ def fork_condition(state: RepoState) -> Result:
     return Message(WORKFLOW_PATH, advice, FORK_CONDITION)
 
 
+def merged_pr_jobs(state: RepoState) -> Result:
+    """Run the jobs for merged pull requests on an event that can write for forks too."""
+    text = _workflow(state)
+    if text is None or not runs_merged_pr_jobs(text):
+        return None
+    try:
+        if handles_merged_prs(text):
+            return None
+        move_merged_pr_jobs(text)
+    except ValueError as exc:
+        advice = (
+            f"{exc}, so its jobs for merged pull requests were not moved to `{TARGET_EVENT}`. "
+            "On `pull_request`, they can't change anything after a merge from a fork. "
+            f"Add `{NOT_ON_TARGET}` to every other job, because the event's token can write. "
+            "Then merge this into the file, in place of the old jobs:"
+        )
+        return Message(WORKFLOW_PATH, advice, merged_pr_jobs_paste(text, __version__))
+    return MergedPRJobs()
+
+
 def _release_exists(repo_dir: Path, version: str) -> bool:
     """Return True if autoloop's repo has the tag of *version*."""
     url = f"https://github.com/{AUTOLOOP_REPO}.git"
@@ -518,6 +545,7 @@ STEPS: dict[str, Callable[[RepoState], Result | list[Result]]] = {
     "deny-rules": deny_rules,
     "external-label": external_label,
     "fork-condition": fork_condition,
+    "merged-pr-jobs": merged_pr_jobs,
     "workflow-pins": workflow_pins,
     "review-queue-job": review_queue_job,
 }
