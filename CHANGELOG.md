@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.32.0
+
+Your own files stay out of AutoLoop's way. Builds now run in a separate folder by default, so an agent can't put a private file that was lying in your checkout into a pull request. `review-pr` and `fix-pr` refuse pull requests from outside, because they would run a stranger's code on your machine. And if Claude or GitHub can't be reached, a run stops and says why, instead of marking one issue after another as `needs-human`.
+
+### Implement
+- fix: build in a separate folder by default; with `isolation = "off"`, nothing is pushed if the build's commits contain a file that git didn't track before; commits that exist only on your local default branch are never pushed (#757, PR #781) (written by hand)
+- fix: stop the run with a reason and exit code 1 when a call of Claude or GitHub fails, put the issue back to `ready` and keep its work; tests that exceed `test_timeout` count as a failed attempt; a pull request that GitHub opened but reported as failed is left alone (#767, PR #782) (written by hand)
+
+### Pull requests
+- fix: `review-pr` and `fix-pr` refuse pull requests that don't come from a branch of the configured repo (PR #774) (written by hand)
+- fix: `review-pr` stops if GitHub doesn't give it the diff; before, Claude could approve an empty one (#767, PR #782)
+
+### Reports
+- fix: `eval --publish` and `jev-report` publish only the report's own files, never what you have staged; report pull requests are made in a temporary folder, without your local commit hooks (#756, PR #778) (written by hand)
+
+### CI
+- chore: AutoLoop's own tests run side by side, which takes less than half the time; files of passed tests are deleted, and a forked test that hangs ends itself (PR #777, PR #779, PR #780) (written by hand)
+- chore: issues with the label `reserved` are left out of triage in AutoLoop's own repo (PR #776) (written by hand)
+- chore: AutoLoop's own cleanup workflow uses v0.31.0 (PR #775) (made by `autoloop upgrade`)
+
+### Docs
+- docs: builds in your own checkout, pull requests from outside, and what happens if Claude or GitHub can't be reached
+- docs: install examples and the `templates/autoloop-cleanup.yml` pin point at v0.32.0.
+
+Total: 9 PRs, $0.00 (8 written by hand, 1 made by `autoloop upgrade`)
+
 ## v0.31.0
 
 AutoLoop no longer deletes, publishes or overwrites work that isn't its own. Before it removes or resets a folder, it looks for work that exists nowhere else, and keeps it. `fix-pr` pushes only what the run changed, and never over somebody's newer commits. New: before the first build, AutoLoop runs the tests on the default branch and warns if they already fail there. Labels and parent issues are now cleaned up after a pull request from a fork is merged, too. Thanks to another team's testing.
