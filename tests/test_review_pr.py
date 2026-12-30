@@ -65,7 +65,8 @@ def _claude_result(
         cache_read_tokens=cache_read_tokens,
         cache_creation_tokens=cache_creation_tokens,
         success=success,
-        timed_out=False,
+        timed_out=not success,
+        error="",
     )
 
 
