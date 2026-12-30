@@ -2851,12 +2851,13 @@ def test_implement_targeted_issue_aborts_on_unmet_deps(monkeypatch, capsys):
     assert "dependencies not met" in capsys.readouterr().out
 
 
-def test_implement_targeted_issue_aborts_when_fetch_fails(monkeypatch, capsys):
+def test_implement_targeted_issue_aborts_when_fetch_fails(monkeypatch):
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
-    monkeypatch.setattr(implement_issue, "get_issue_by_number", lambda n: None)
+    failed = subprocess.CompletedProcess([], 1, "", "error connecting to api.github.com")
+    monkeypatch.setattr(implement_issue.subprocess, "run", lambda *a, **kw: failed)
 
-    assert implement_targeted_issue(28) is False
-    assert "could not fetch issue" in capsys.readouterr().out
+    with pytest.raises(SystemicError, match="#28: could not fetch issue: error connecting"):
+        implement_targeted_issue(28)
 
 
 # --- main() tests ---
@@ -3058,11 +3059,10 @@ def test_main_aborts_on_systemic_failure(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(implement_issue, "implement_single_issue", fake_implement_single)
 
     implement_issue.cfg = None
-    implement_issue.main(max_issues=5)
+    with pytest.raises(SystemicError, match="git auth failed"):
+        implement_issue.main(max_issues=5)
     out = capsys.readouterr().out
     assert attempted == [10]
-    assert "Systemic failure" in out
-    assert "git auth failed" in out
     assert "Implemented 0 issue(s), 1 failed this run." in out
 
 
@@ -3105,10 +3105,10 @@ def test_main_aborts_on_systemic_after_successful_issue(monkeypatch, tmp_path, c
     monkeypatch.setattr(implement_issue, "implement_single_issue", fake_implement_single)
 
     implement_issue.cfg = None
-    implement_issue.main(max_issues=5)
+    with pytest.raises(SystemicError, match="disk full"):
+        implement_issue.main(max_issues=5)
     out = capsys.readouterr().out
     assert attempted == [10, 11]
-    assert "Systemic failure" in out
     assert "Implemented 1 issue(s), 1 failed this run." in out
 
 
@@ -3142,7 +3142,8 @@ def test_main_releases_lock_on_systemic_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(implement_issue, "implement_single_issue", fake_implement_single)
 
     implement_issue.cfg = None
-    implement_issue.main(max_issues=5)
+    with pytest.raises(SystemicError, match="auth error"):
+        implement_issue.main(max_issues=5)
     lock_path = tmp_path / ".autoloop.lock"
     assert not lock_path.exists()
 
@@ -3512,7 +3513,7 @@ def test_main_batch_prints_skipped_issue_once(monkeypatch, tmp_path, capsys):
     ("reply", "reason"),
     [
         (_pr_reply(_closing_pr(fork=True)), "open pull request #77"),
-        *((reply, "could not check for open pull requests") for reply in FAILED_LOOKUPS.values()),
+        *((reply, implement_issue.LOOKUP_FAILED) for reply in FAILED_LOOKUPS.values()),
     ],
     ids=["open-pr", *FAILED_LOOKUPS],
 )
@@ -3522,9 +3523,13 @@ def test_main_issue_flag_changes_nothing_when_blocked(monkeypatch, tmp_path, cap
     pruned = []
     monkeypatch.setattr(implement_issue, "prune", lambda ctx, cfg: pruned.append(ctx))
 
-    implement_issue.main(issue=42)
-
-    out = capsys.readouterr().out
+    if reason == implement_issue.LOOKUP_FAILED:
+        with pytest.raises(SystemicError) as error:
+            implement_issue.main(issue=42)
+        out = str(error.value)
+    else:
+        implement_issue.main(issue=42)
+        out = capsys.readouterr().out
     assert built == pruned == []
     # RepoContext reads the remote URL to find its data dir; nothing else may run.
     commands = [cmd[:3] for cmd in calls if cmd[:3] != ["git", "remote", "get-url"]]
@@ -3940,7 +3945,6 @@ def test_empty_branch_diagnostic_content():
     assert "No changes were produced" in EMPTY_BRANCH_DIAGNOSTIC
     assert "Missing .claude/settings.json permissions" in EMPTY_BRANCH_DIAGNOSTIC
     assert "active Claude Code session" in EMPTY_BRANCH_DIAGNOSTIC
-    assert "inner claude invocation failed to start" in EMPTY_BRANCH_DIAGNOSTIC
 
 
 # --- detect_active_claude_session tests ---

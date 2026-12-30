@@ -10,7 +10,7 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from autoloop import __version__
 from autoloop.config import exit_on_config_error
@@ -607,27 +607,33 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
     pass it explicitly when repo_dir is a worktree.
     Returns a dict with keys: success, cost_usd, input_tokens, output_tokens,
     cache_read_tokens, cache_creation_tokens, findings (the reviewer's parsed issues).
+    Raises SystemicError, and leaves the PR alone, if there is no review because Claude or GitHub
+    can't be reached.
     """
     import autoloop.implement_issue as impl
     from autoloop.claude_runner import run_claude
-    from autoloop.config import RepoContext
+    from autoloop.config import RepoContext, SystemicError
     from autoloop.redact import code_block, publishable
-
-    _zero_result = {
-        "success": False,
-        "cost_usd": 0,
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_tokens": 0,
-        "cache_creation_tokens": 0,
-        "findings": [],
-    }
 
     cwd = repo_dir or Path.cwd()
     if ctx is None:
         ctx = RepoContext(cwd)
     impl.cfg = cfg
     start_time = time.time()
+
+    def stop(reason: str, cost_usd: float = 0) -> NoReturn:
+        impl.log_run(
+            issue_number=0,
+            success=False,
+            attempts=1,
+            duration=time.time() - start_time,
+            cost_usd=cost_usd,
+            run_type="review",
+            pr_number=pr_number,
+            ctx=ctx,
+            model=cfg.review_model,
+        )
+        raise SystemicError(reason)
 
     original_branch = subprocess.run(
         ["git", "rev-parse", "--abbrev-ref", "HEAD"],
@@ -661,20 +667,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         cwd=cwd,
     )
     if checkout.returncode != 0:
-        print(f"Failed to checkout PR #{pr_number}: {checkout.stderr.strip()}", file=sys.stderr)
-        elapsed = time.time() - start_time
-        impl.log_run(
-            issue_number=0,
-            success=False,
-            attempts=1,
-            duration=elapsed,
-            cost_usd=0,
-            run_type="review",
-            pr_number=pr_number,
-            ctx=ctx,
-            model=cfg.review_model,
-        )
-        return _zero_result
+        stop(f"Failed to checkout PR #{pr_number}: {checkout.stderr.strip()}")
 
     try:
         pr_view = subprocess.run(
@@ -692,20 +685,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             text=True,
         )
         if pr_view.returncode != 0:
-            print(f"Failed to get PR #{pr_number} info", file=sys.stderr)
-            elapsed = time.time() - start_time
-            impl.log_run(
-                issue_number=0,
-                success=False,
-                attempts=1,
-                duration=elapsed,
-                cost_usd=0,
-                run_type="review",
-                pr_number=pr_number,
-                ctx=ctx,
-                model=cfg.review_model,
-            )
-            return _zero_result
+            stop(f"Failed to get PR #{pr_number} info: {pr_view.stderr.strip()}")
 
         pr_data = json.loads(pr_view.stdout)
         branch = pr_data["headRefName"]
@@ -776,6 +756,8 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             diff=impl.truncate_review_diff(diff, cfg.diff_truncation),
         )
         result = run_claude(prompt, cfg.review_model, cfg.impl_timeout, repo_dir=repo_dir)
+        if result.error:  # says nothing about the PR, so it gets no comment and no label
+            stop(result.error, result.cost_usd)
         review_findings = []
         if result.success:
             review_passed, review_feedback = impl.parse_review_response(result.text)

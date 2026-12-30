@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from autoloop.config import default_branch_name, default_branch_ref
+from autoloop.config import SystemicError, default_branch_name, default_branch_ref
 from autoloop.edits import UnsavedEditsError, untracked_files
 from autoloop.private_files import (
     PrivateFiles,
@@ -239,11 +239,16 @@ def rebase_on_main(repo_dir: Path, cfg: AutoLoopConfig) -> tuple[bool, list[str]
 def resolve_conflicts_with_claude(
     conflicting_files: list[str], cfg: AutoLoopConfig, repo_dir: Path
 ) -> bool:
-    """Use Claude to resolve merge conflicts. Returns True if successful."""
+    """Use Claude to resolve merge conflicts. Returns True if successful.
+
+    Raises SystemicError if the call failed.
+    """
     from autoloop.claude_runner import run_claude
 
     prompt = CONFLICT_PROMPT.format(files="\n".join(f"- {f}" for f in conflicting_files))
     result = run_claude(prompt, cfg.impl_model, cfg.impl_timeout, repo_dir=repo_dir)
+    if result.error:
+        raise SystemicError(result.error)
     if not result.success:
         return False
 
@@ -397,11 +402,16 @@ def fix_checks_with_claude(
     repo_dir: Path | None = None,
     findings: str | None = None,
 ) -> bool:
-    """Use Claude to fix failing test/lint issues and review findings. True if successful."""
+    """Use Claude to fix failing test/lint issues and review findings. True if successful.
+
+    Raises SystemicError if the call failed.
+    """
     from autoloop.claude_runner import run_claude
 
     prompt = build_fix_checks_prompt(errors, cfg, findings)
     result = run_claude(prompt, cfg.impl_model, cfg.impl_timeout, repo_dir=repo_dir)
+    if result.error:
+        raise SystemicError(result.error)
     return result.success
 
 
@@ -718,23 +728,25 @@ def _resolve_stop(
     """Have Claude resolve one conflict stop. Returns why it was refused, or ""."""
     head = _git_output(repo_dir, "rev-parse", "HEAD")
     before = _snapshot(repo_dir)
-    if not resolve_conflicts_with_claude(conflicted, cfg, repo_dir):
-        problem = "Claude could not resolve all conflicts"
-    elif _git_output(repo_dir, "rev-parse", "HEAD") != head:
-        problem = "Claude moved the rebase on by itself, so its resolution could not be checked"
-    else:
-        problem = _check_resolution(before, conflicted, repo_dir, private)
-
-    if problem:
-        # Aborting removes only staged files. A leftover untracked one could be committed by
-        # the next run.
-        created = [
-            path
-            for path, state in _snapshot(repo_dir) - before
-            if state == "??" and not (private and private.has(path))
-        ]
-        if created:
-            _git_output(repo_dir, "add", "--", *(f":(top,literal){path}" for path in created))
+    problem = "Claude's call failed"
+    try:
+        if not resolve_conflicts_with_claude(conflicted, cfg, repo_dir):
+            problem = "Claude could not resolve all conflicts"
+        elif _git_output(repo_dir, "rev-parse", "HEAD") != head:
+            problem = "Claude moved the rebase on by itself, so its resolution could not be checked"
+        else:
+            problem = _check_resolution(before, conflicted, repo_dir, private)
+    finally:
+        if problem:
+            # Aborting removes only staged files. A leftover untracked one could be committed by
+            # the next run.
+            created = [
+                path
+                for path, state in _snapshot(repo_dir) - before
+                if state == "??" and not (private and private.has(path))
+            ]
+            if created:
+                _git_output(repo_dir, "add", "--", *(f":(top,literal){path}" for path in created))
     return problem
 
 
@@ -1057,6 +1069,8 @@ def _fix_in_folder(
         comment(f"Successfully {summary}. CI should pass now.{note}")
         print(f"  PR #{pr.number} fixed and pushed.")
         return True
+    except SystemicError:
+        raise  # it says nothing about the PR, so there is no comment
     except Exception as exc:
         print(f"  Unexpected error: {exc}")
         is_public = not isinstance(exc, (PrivateFilesError, UnsavedEditsError))

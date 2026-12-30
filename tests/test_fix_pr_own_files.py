@@ -58,7 +58,7 @@ class World:
             _git(repo_dir, "add", *self.stage)
         if self.commits:
             _git(repo_dir, "commit", "-m", "fix: what Claude calls it")
-        return SimpleNamespace(success=True)
+        return SimpleNamespace(success=True, error="")
 
     def fix(self, findings=None):
         comments = []
@@ -147,7 +147,7 @@ def test_a_commit_with_only_private_files_leaves_no_commit(world):
     def claude(*args, repo_dir, **kwargs):
         _git(repo_dir, "add", "-A")
         _git(repo_dir, "commit", "-m", "fix: nothing")
-        return SimpleNamespace(success=True)
+        return SimpleNamespace(success=True, error="")
 
     world.claude = claude
     result, _ = world.fix("- please look")
@@ -171,7 +171,7 @@ def test_ignored_file_stays_out_too(world, how):
         _git(repo_dir, "add", *(["-A"] if "ignore" in how else ["-f", "secret.env", "fixed.txt"]))
         if "commits" in how:
             _git(repo_dir, "commit", "-m", "fix: all of it")
-        return SimpleNamespace(success=True)
+        return SimpleNamespace(success=True, error="")
 
     world.claude = claude
     assert world.fix()[0] is True
@@ -185,7 +185,7 @@ def test_repo_inside_is_not_committed(world):
         (repo_dir / "fixed.txt").write_text("fixed\n")
         _git(repo_dir, "init", "inner")
         (repo_dir / "inner" / "a.txt").write_text("a\n")
-        return SimpleNamespace(success=True)
+        return SimpleNamespace(success=True, error="")
 
     world.claude = claude
     assert world.fix()[0] is True
@@ -263,7 +263,7 @@ def test_failed_run_does_not_leave_a_private_file_for_the_next_one(world, monkey
         _git(repo_dir, "commit", "-m", "fix: half of it")
         if how == "error":
             raise subprocess.TimeoutExpired("claude", 1)
-        return SimpleNamespace(success=how != "claude fails")
+        return SimpleNamespace(success=how != "claude fails", error="")
 
     good = world.claude
     monkeypatch.setattr(world, "claude", claude)
@@ -291,7 +291,7 @@ def _claude(world, *steps, success=True):
                 step(repo_dir)
             else:
                 _git(repo_dir, *step.split())
-        return SimpleNamespace(success=success)
+        return SimpleNamespace(success=success, error="")
 
     world.claude = claude
 

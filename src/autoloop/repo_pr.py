@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace
 from pathlib import Path
 
-from autoloop.config import AutoLoopConfig, default_branch_name, default_branch_ref
+from autoloop.config import AutoLoopConfig, SystemicError, default_branch_name, default_branch_ref
 from autoloop.redact import publishable
 
 # GitHub's reply when the token may push code but not files under .github/workflows/.
@@ -72,7 +72,10 @@ def _find_open_pr(cfg: AutoLoopConfig, branch: str, repo_dir: Path) -> str | Non
 
 
 def outside_pr_problem(cfg: AutoLoopConfig, pr_number: int) -> str:
-    """Say why the pull request doesn't count as one from the configured repo, or return ""."""
+    """Say why the pull request doesn't count as one from the configured repo, or return "".
+
+    Raises SystemicError if GitHub can't say.
+    """
     try:
         result = _run(
             ["gh", "pr", "view", str(pr_number), "--repo", cfg.repo]
@@ -87,7 +90,10 @@ def outside_pr_problem(cfg: AutoLoopConfig, pr_number: int) -> str:
         return ""
     if is_outside is True:
         return f"PR #{pr_number} comes from outside {cfg.repo}"
-    return f"GitHub didn't say whether PR #{pr_number} comes from {cfg.repo}"
+    raise SystemicError(
+        f"GitHub didn't say whether PR #{pr_number} comes from {cfg.repo}, so its code wasn't run. "
+        "Review it by hand instead, or try again later."
+    )
 
 
 def _push(branch: str, worktree: Path, *options: str) -> None:

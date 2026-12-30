@@ -241,7 +241,9 @@ def test_review_pr_comment(monkeypatch, posts, dirty, tmp_path, approved):
     monkeypatch.setattr(implement_issue, "verify_implementation", lambda *a, **kw: (False, dirty))
     monkeypatch.setattr(implement_issue, "log_run", lambda *a, **kw: None)
     review = json.dumps({"approved": approved, "issues": [dirty], "summary": dirty})
-    result = type("R", (), dict.fromkeys(_NUMBERS, 0) | {"text": review, "success": True})()
+    result = type(
+        "R", (), dict.fromkeys(_NUMBERS, 0) | {"text": review, "success": True, "error": ""}
+    )()
     monkeypatch.setattr("autoloop.claude_runner.run_claude", lambda *a, **kw: result)
     ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path)
 

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from autoloop.config import AutoLoopConfig, default_branch_ref
+from autoloop.redact import clean_output
 
 
 @dataclass
@@ -24,6 +25,8 @@ class ClaudeResult:
     success: bool
     timed_out: bool = False
     permission_denials: list[dict] = field(default_factory=list)
+    # Why the call failed, without secrets. "" if it succeeded, and also if it timed out.
+    error: str = ""
 
 
 def _fetch_main_settings(repo_dir: Path, cfg: AutoLoopConfig | None = None) -> str | None:
@@ -65,9 +68,10 @@ def run_claude(
     branch> (resolved from cfg, else detected in repo_dir) and passes it via
     --settings so allow/deny rules apply in untrusted worktrees.
 
-    Returns ClaudeResult(success=False) on timeout or non-zero exit without
-    raising. Falls back to success=True with zeroed usage if the response is
-    not valid JSON (e.g. plain text output).
+    Returns ClaudeResult(success=False) without raising on a timeout, and with the reason in
+    `error` if the call failed: a non-zero exit, or `"is_error": true` in the response, which is
+    how Claude reports a usage limit or a failed login. Falls back to success=True with zeroed
+    usage if the response is not valid JSON (e.g. plain text output).
     """
     settings_file: Path | None = None
     try:
@@ -96,28 +100,38 @@ def run_claude(
             )
         except subprocess.TimeoutExpired:
             return ClaudeResult("", 0, 0, 0, 0, 0, success=False, timed_out=True)
+        except OSError as exc:
+            error = f"Claude couldn't be started: {clean_output(str(exc))}"
+            return ClaudeResult("", 0, 0, 0, 0, 0, success=False, error=error)
     finally:
         if settings_file is not None:
             settings_file.unlink(missing_ok=True)
 
-    if result.returncode != 0:
-        return ClaudeResult("", 0, 0, 0, 0, 0, success=False)
-
     try:
         data = json.loads(result.stdout)
-        usage = data.get("usage", {})
-        return ClaudeResult(
-            text=data.get("result", ""),
-            cost_usd=data.get("total_cost_usd", 0),
-            input_tokens=usage.get("input_tokens", 0),
-            output_tokens=usage.get("output_tokens", 0),
-            cache_read_tokens=usage.get("cache_read_input_tokens", 0),
-            cache_creation_tokens=usage.get("cache_creation_input_tokens", 0),
-            success=True,
-            permission_denials=data.get("permission_denials") or [],
-        )
-    except (json.JSONDecodeError, KeyError):
-        return ClaudeResult(result.stdout, 0, 0, 0, 0, 0, success=True)
+    except json.JSONDecodeError:
+        data = None
+    if not isinstance(data, dict):
+        data = {"result": result.stdout}
+    text, error = data.get("result") or "", ""
+    if result.returncode != 0 or data.get("is_error"):
+        # Without a `result`, the reason is in `errors`, or only in the kind of error.
+        reason = text.strip() or "\n".join(map(str, data.get("errors") or [])) or result.stderr
+        reason = clean_output(reason).strip()[-1000:] or data.get("subtype")
+        error = f"Claude failed: {reason or f'exit code {result.returncode}'}"
+        text = ""
+    usage = data.get("usage") or {}
+    return ClaudeResult(
+        text=text,
+        cost_usd=data.get("total_cost_usd") or 0,
+        input_tokens=usage.get("input_tokens", 0),
+        output_tokens=usage.get("output_tokens", 0),
+        cache_read_tokens=usage.get("cache_read_input_tokens", 0),
+        cache_creation_tokens=usage.get("cache_creation_input_tokens", 0),
+        success=not error,
+        permission_denials=data.get("permission_denials") or [],
+        error=error,
+    )
 
 
 def extract_json_object(text: str, *keys: str) -> dict | None:

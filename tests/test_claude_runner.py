@@ -192,6 +192,56 @@ def test_run_claude_nonzero_exit_returns_failure(monkeypatch):
     assert result.input_tokens == 0
 
 
+_LIMIT = "You've hit your session limit · resets 3pm"
+_API_ERROR = {"type": "result", "subtype": "success", "is_error": True, "result": _LIMIT}
+_MAX_TURNS = {"type": "result", "subtype": "error_max_turns", "is_error": True}
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "returncode", "reason"),
+    [
+        (json.dumps(_API_ERROR), "", 1, _LIMIT),
+        (json.dumps(_API_ERROR), "", 0, _LIMIT),
+        (json.dumps(_MAX_TURNS | {"errors": ["Reached 5 turns"]}), "", 1, "Reached 5 turns"),
+        (json.dumps(_MAX_TURNS), "", 1, "error_max_turns"),
+        ("\n", "error: unknown option '--fox'\n", 1, "error: unknown option '--fox'"),
+        ("boom", "", 1, "boom"),
+        ("[]", "Killed", 137, "[]"),
+        ("", "", 143, "exit code 143"),
+    ],
+)
+def test_run_claude_keeps_the_reason_of_a_failure(monkeypatch, stdout, stderr, returncode, reason):
+    done = subprocess.CompletedProcess([], returncode, stdout, stderr)
+    monkeypatch.setattr(claude_runner.subprocess, "run", lambda *a, **kw: done)
+
+    result = run_claude("p", "opus", 10)
+
+    assert (result.success, result.timed_out, result.text) == (False, False, "")
+    assert result.error == f"Claude failed: {reason}"
+
+
+def test_run_claude_counts_the_cost_of_a_failure(monkeypatch):
+    fake_run, _ = _fake_run(stdout=json.dumps(_FULL_RESPONSE | _API_ERROR), returncode=1)
+    monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
+    result = run_claude("p", "opus", 10)
+    assert (result.success, result.cost_usd, result.output_tokens) == (False, 0.03978475, 62)
+
+
+def test_run_claude_has_no_secret_in_the_reason(monkeypatch):
+    token = "ghp_" + "a1B2" * 9
+    fake_run, _ = _fake_run(stdout=f"bad token {token}", returncode=1)
+    monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
+    assert run_claude("p", "opus", 10).error == "Claude failed: bad token ***"
+
+
+def test_run_claude_that_cannot_be_started(monkeypatch):
+    fake_run, _ = _fake_run(raises=FileNotFoundError(2, "No such file or directory", "claude"))
+    monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)
+    result = run_claude("p", "opus", 10)
+    assert result.success is False
+    assert result.error.startswith("Claude couldn't be started: ")
+
+
 def test_run_claude_does_not_raise_on_timeout(monkeypatch):
     fake_run, _ = _fake_run(raises=subprocess.TimeoutExpired(cmd="claude", timeout=1))
     monkeypatch.setattr(claude_runner.subprocess, "run", fake_run)

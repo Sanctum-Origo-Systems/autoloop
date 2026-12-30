@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
+from autoloop.config import SystemicError
 from autoloop.fix_pr import (
     COMMENT_PREFIX,
     PrState,
@@ -553,7 +554,7 @@ def _run_fix_pr(repo, resolve, isolation="off"):
 
     def stand_in(*args, repo_dir, **kwargs):
         stops.append(_get_unmerged_files(repo_dir))
-        return SimpleNamespace(success=resolve(repo_dir, len(stops)) is not False)
+        return SimpleNamespace(success=resolve(repo_dir, len(stops)) is not False, error="")
 
     with (
         patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info(branch="pr")),
@@ -625,6 +626,30 @@ def test_fix_pr_refuses_bad_resolution(bad_resolve, reason, bad_stop, isolation,
         assert reason in text
     work_dir = repo if isolation == "off" else tmp_path / "worktrees" / "pr"
     _assert_untouched(repo, work_dir, tip)
+
+
+@pytest.mark.parametrize("isolation", ["off", "worktree"])
+def test_failed_call_during_a_rebase_leaves_the_pr_alone(isolation, tmp_path):
+    """It says nothing about the PR, so there is no comment. The new file isn't left behind."""
+    repo = _two_conflict_repo(tmp_path)
+    tip = _git(repo, "rev-parse", "pr")
+    ctx = _ctx(repo)
+    ctx.worktree_dir = tmp_path / "worktrees"
+
+    def fails(*args, repo_dir, **kwargs):
+        _create_file(repo_dir)
+        return SimpleNamespace(success=False, error="Claude failed: limit")
+
+    with (
+        patch("autoloop.fix_pr.get_pr_info", return_value=_fake_pr_info(branch="pr")),
+        patch("autoloop.claude_runner.run_claude", fails),
+        patch("autoloop.fix_pr.post_pr_comment") as comment,
+        pytest.raises(SystemicError, match="^Claude failed: limit$"),
+    ):
+        fix_pr(ctx, 42, _cfg(implement_isolation=isolation))
+
+    comment.assert_not_called()
+    _assert_untouched(repo, repo if isolation == "off" else tmp_path / "worktrees" / "pr", tip)
 
 
 def test_fix_pr_allows_ten_conflict_stops(tmp_path):
@@ -1197,7 +1222,8 @@ def test_fix_pr_findings_run_claude_on_green_up_to_date_pr(capsys):
         patch("autoloop.fix_pr.subprocess.run", fake_run),
         patch("autoloop.fix_pr.run_shell", fake_run),
         patch(
-            "autoloop.claude_runner.run_claude", return_value=SimpleNamespace(success=True)
+            "autoloop.claude_runner.run_claude",
+            return_value=SimpleNamespace(success=True, error=""),
         ) as mock_claude,
     ):
         result = fix_pr(ctx, 42, cfg, findings=_FINDING)
@@ -1241,7 +1267,10 @@ def test_fix_pr_findings_with_changes_pushes_and_returns_true(capsys):
         patch("autoloop.fix_pr.is_behind_main", return_value=False),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
         patch("autoloop.fix_pr.run_shell", fake_run),
-        patch("autoloop.claude_runner.run_claude", return_value=SimpleNamespace(success=True)),
+        patch(
+            "autoloop.claude_runner.run_claude",
+            return_value=SimpleNamespace(success=True, error=""),
+        ),
     ):
         result = fix_pr(ctx, 42, cfg, findings=_FINDING)
 
@@ -1263,7 +1292,10 @@ def test_fix_pr_findings_claude_failure_returns_false(capsys):
         patch("autoloop.fix_pr.is_behind_main", return_value=False),
         patch("autoloop.fix_pr.subprocess.run", fake_run),
         patch("autoloop.fix_pr.run_shell", fake_run),
-        patch("autoloop.claude_runner.run_claude", return_value=SimpleNamespace(success=False)),
+        patch(
+            "autoloop.claude_runner.run_claude",
+            return_value=SimpleNamespace(success=False, error=""),
+        ),
     ):
         result = fix_pr(ctx, 42, cfg, findings=_FINDING)
 
@@ -1289,7 +1321,8 @@ def test_fix_pr_findings_with_failing_checks_prompt_has_both():
         patch("autoloop.fix_pr.subprocess.run", fake_run),
         patch("autoloop.fix_pr.run_shell", fake_run),
         patch(
-            "autoloop.claude_runner.run_claude", return_value=SimpleNamespace(success=True)
+            "autoloop.claude_runner.run_claude",
+            return_value=SimpleNamespace(success=True, error=""),
         ) as mock_claude,
     ):
         result = fix_pr(ctx, 42, cfg, findings=_FINDING)
