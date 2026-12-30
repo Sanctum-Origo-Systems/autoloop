@@ -613,7 +613,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
     import autoloop.implement_issue as impl
     from autoloop.claude_runner import run_claude
     from autoloop.config import RepoContext, SystemicError
-    from autoloop.redact import code_block, publishable
+    from autoloop.redact import clean_output, code_block, publishable
 
     cwd = repo_dir or Path.cwd()
     if ctx is None:
@@ -633,7 +633,17 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             ctx=ctx,
             model=cfg.review_model,
         )
-        raise SystemicError(reason)
+        raise SystemicError(clean_output(reason).strip())
+
+    def read_diff(*options: str) -> str:
+        result = subprocess.run(
+            ["gh", "pr", "diff", str(pr_number), "--repo", cfg.repo, *options],
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            stop(f"Failed to get the diff of PR #{pr_number}: {result.stderr}")
+        return result.stdout
 
     original_branch = subprocess.run(
         ["git", "rev-parse", "--abbrev-ref", "HEAD"],
@@ -667,7 +677,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         cwd=cwd,
     )
     if checkout.returncode != 0:
-        stop(f"Failed to checkout PR #{pr_number}: {checkout.stderr.strip()}")
+        stop(f"Failed to checkout PR #{pr_number}: {checkout.stderr}")
 
     try:
         pr_view = subprocess.run(
@@ -685,7 +695,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             text=True,
         )
         if pr_view.returncode != 0:
-            stop(f"Failed to get PR #{pr_number} info: {pr_view.stderr.strip()}")
+            stop(f"Failed to get PR #{pr_number} info: {pr_view.stderr}")
 
         pr_data = json.loads(pr_view.stdout)
         branch = pr_data["headRefName"]
@@ -735,18 +745,8 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             branch, issue_body=issue_body, title=pr_data.get("title", ""), repo_dir=repo_dir
         )
 
-        diff = subprocess.run(
-            ["gh", "pr", "diff", str(pr_number), "--repo", cfg.repo],
-            capture_output=True,
-            text=True,
-        ).stdout
-
-        name_only = subprocess.run(
-            ["gh", "pr", "diff", str(pr_number), "--repo", cfg.repo, "--name-only"],
-            capture_output=True,
-            text=True,
-        ).stdout
-        changed_files = [f for f in name_only.strip().split("\n") if f]
+        diff = read_diff()
+        changed_files = [f for f in read_diff("--name-only").strip().split("\n") if f]
 
         prompt = impl.REVIEW_PROMPT.format(
             issue_section=issue_section,

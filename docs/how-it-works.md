@@ -55,9 +55,10 @@ The next build of the issue starts from the default branch again. Before that, i
 This says nothing about the issue: maybe your usage limit is reached, a login has expired, or GitHub is down. So the whole run stops. No other issue is tried, the last line of the output starts with `Run stopped:` and gives the reason, and the exit code is 1. A call that only takes too long is still treated as a failed build.
 
 - **While an issue is built,** also if the push or the creation of the pull request fails: the issue is `ready` again, without `needs-human`, and the next run builds it again. Unfinished work isn't reviewed or pushed. It is kept like [the code of a failed build](#if-a-build-fails). If the labels can't be changed because GitHub is down, the output has the command for later.
+- **If GitHub doesn't say whether it opened the pull request:** nothing is deleted, and the issue gets `in-review`. Look on GitHub. If there is no pull request, open one from the branch, or label the issue `ready`.
 - **When this stops the same issue three times in a row,** the issue gets `needs-human`, with the reason in a comment, because the issue itself may be the cause. Any other build of the issue in between starts the count again.
 - **After the pull request was opened,** with `--auto-fix`: the pull request stays as it is, and the issue keeps `in-review`. Run `autoloop review-pr` on it later.
-- **When the ready issues can't be read,** nothing is built.
+- **When the ready issues, or the state of an issue they depend on, can't be read,** nothing more is built.
 
 ### If someone else is already on it
 

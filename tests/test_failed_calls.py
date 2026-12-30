@@ -49,7 +49,7 @@ def git(*command):
 
 def reply():
     if what in state["down"]:
-        print("error connecting to api.github.com", file=sys.stderr)
+        print("error connecting to api.github.com with TOKEN", file=sys.stderr)
         return 1
     if what == "issue list":
         label = option("--label")
@@ -66,15 +66,22 @@ def reply():
                 labels.append(name)
         state["issues"][number]["labels"] = [{"name": name} for name in labels]
     elif what == "pr list":
-        print("[]")
+        url = {"url": "https://github.com/acme-corp/widget/pull/7", "isCrossRepository": False}
+        found = state["pr"] and state["pr"]["headRefName"] == option("--head")
+        print(json.dumps([{"state": "OPEN", **url}] if found else []))
     elif what == "pr create":
         state["pr"] = {"headRefName": option("--head"), "title": option("--title")}
+        if "answer of pr create" in state["down"]:  # GitHub opened it, and the answer got lost
+            print("Post https://api.github.com/graphql: net/http: timeout", file=sys.stderr)
+            return 1
         print("https://github.com/acme-corp/widget/pull/7")
     elif what == "pr view":
         head = git("ls-remote", "origin", state["pr"]["headRefName"]).split()[0]
         print(json.dumps({**state["pr"], "headRefOid": head, "commits": [{"oid": head}],
             "body": "Closes #1", "isCrossRepository": False, "comments": [], "labels": [],
             "state": "OPEN", "mergeable": "MERGEABLE", "statusCheckRollup": []}))
+    elif what == "pr diff":
+        print(git("diff", "origin/main", "origin/" + state["pr"]["headRefName"]))
     elif what == "pr checkout":
         git("checkout", state["pr"]["headRefName"])
     elif what == "api graphql":
@@ -114,7 +121,7 @@ class World:
         self.root, self.origin, self.repo = root, root / "origin.git", root / "repo"
         self.isolation = isolation
         (root / "bin").mkdir()
-        for name, code in (("claude", CLAUDE), ("gh", GH)):
+        for name, code in (("claude", CLAUDE), ("gh", GH.replace("TOKEN", TOKEN))):
             (root / "bin" / name).write_text(f"#!{sys.executable}\n{code}")
             (root / "bin" / name).chmod(0o755)
         _git(root, "init", "-q", "--bare", "-b", "main", str(self.origin))
@@ -144,18 +151,22 @@ class World:
     def github(self, state: dict) -> None:
         (self.root / "github.json").write_text(json.dumps(state))
 
-    def run(self, *steps: dict, args=("--max-issues", "5"), down=()) -> tuple[int, str]:
+    def run(
+        self, *steps: dict, args=("--max-issues", "5"), down=(), command=None
+    ) -> tuple[int, str]:
         """Run `autoloop implement`. Each call of Claude does the next one of *steps*."""
         self.github = {**self.github, "down": list(down), "calls": []}
         (self.root / "steps.json").write_text(json.dumps(steps))
         done = subprocess.run(
-            ["autoloop", "implement", *args],
+            ["autoloop", *(command or ["implement", *args])],
             cwd=self.repo,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
         )
         assert json.loads((self.root / "steps.json").read_text()) == [], done.stdout
+        if "issue edit" not in down:  # its output isn't captured
+            assert TOKEN not in done.stdout
         assert not (self.repo / ".autoloop.lock").exists()
         assert _git(self.repo, "branch", "--show-current") == "main"
         return done.returncode, done.stdout
@@ -221,7 +232,6 @@ def test_failed_call_stops_the_run(world, how):
 
     world.assert_stopped(code, output)
     assert "Implemented 0 issue(s), 1 failed" in output
-    assert TOKEN not in output
     assert world.local_branches() == []
 
 
@@ -387,6 +397,77 @@ def test_failed_push_or_pr(world, failing):
     code, output = world.run(*build, args=("--max-issues", "1"))
     assert code == 0 and world.labels() == {"in-review"}
     assert f"{BRANCH.format(1)}-failed-{commit[:7]}" in world.local_branches()
+
+
+BUILD = [works(_commit("fox.txt")), works(result=APPROVED)]
+
+
+def test_pr_exists_although_gh_failed(world):
+    """Regression: the clean-up deleted the branch on GitHub, which closes the pull request."""
+    code, output = world.run(*BUILD, args=("--max-issues", "1"), down=["answer of pr create"])
+
+    assert code == 0, output
+    assert "PR created for #1" in output
+    assert world.labels() == {"in-review"}
+    assert BRANCH.format(1) in world.remote_branches()
+
+
+@pytest.mark.parametrize("down", [[], ["issue edit"]])
+def test_github_does_not_say_whether_the_pr_exists(world, down):
+    code, output = world.run(*BUILD, down=["answer of pr create", "pr list", *down])
+
+    assert code == 1, output
+    assert "PR created" not in output
+    assert "GitHub didn't say whether it opened a pull request" in output.splitlines()[-1]
+    assert BRANCH.format(1) in world.remote_branches()
+    assert BRANCH.format(1) in world.local_branches()
+    assert world.labels(2) == {"ready"}
+    if down:
+        assert "gh issue edit 1 --repo acme-corp/widget --remove-label in-progress" in output
+    else:
+        assert world.labels() == {"in-review"}
+
+
+def test_tests_that_take_too_long_are_a_failed_attempt(world):
+    """Regression: the run stopped, and the issue stayed `in-progress`."""
+    config = world.repo / "autoloop.toml"
+    config.write_text(
+        "test_timeout = 1\nmax_retries = 2\n"
+        + config.read_text().replace('verify_cmd = "true"', 'verify_cmd = "sleep 30"')
+    )
+    _git(world.repo, "commit", "-qam", "slow tests")
+    _git(world.repo, "push", "-q")
+
+    code, output = world.run(*(works(_commit(f"{n}.txt")) for n in range(4)))
+
+    assert code == 0, output
+    assert world.labels(1) == world.labels(2) == {"ready", "needs-human"}
+    assert "Implemented 0 issue(s), 2 failed" in output
+    comments = [c[-1] for c in world.calls("issue", "comment", "1") if "Attempt" in c[-1]]
+    assert len(comments) == 2
+    for text in ("`sleep 30`", "after 1 seconds", "test_timeout"):
+        assert text in comments[0]
+
+
+def test_diff_of_the_pr_cannot_be_read(world):
+    """Regression: Claude reviewed an empty diff, and could approve it."""
+    assert world.run(*BUILD, args=("--max-issues", "1"))[0] == 0
+
+    code, output = world.run(command=["review-pr", "7"], down=["pr diff"])
+
+    assert code == 1
+    assert "Run stopped: Failed to get the diff of PR #7: error connecting" in output
+    assert world.calls("pr", "comment") == world.calls("pr", "edit") == []
+
+
+@pytest.mark.parametrize("args", [("--max-issues", "5"), ("--issue", "1")])
+def test_dependency_cannot_be_read(world, args):
+    state = world.github
+    for issue in state["issues"].values():
+        issue["body"] = "Depends on: #9"
+    world.github = state
+    code, output = world.run(args=args, down=["api repos/acme-corp/widget/issues/9"])
+    world.assert_stopped(code, output, "Dependency #9 couldn't be read from GitHub")
 
 
 def test_labels_cannot_be_changed_back(world):

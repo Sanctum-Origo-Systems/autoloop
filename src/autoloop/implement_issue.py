@@ -90,6 +90,7 @@ from autoloop.prune import (
     set_aside_build,
 )
 from autoloop.redact import clean_output, code_block, publishable
+from autoloop.repo_pr import RepoPRError, _find_open_pr
 from autoloop.review_queue import (
     parse_dependency_numbers,
     refresh_review_queue,
@@ -112,6 +113,10 @@ cfg = None
 # After this many builds in a row that a failed call stopped, the issue itself may be the reason.
 MAX_STOPPED_BUILDS = 3
 STOPPED_RUN_TYPE = "stopped"  # in the run history; eval counts only "implement"
+
+
+class UnclearPRError(SystemicError):
+    """GitHub may have opened the pull request, and can't be asked."""
 
 
 class OpenPRLookupError(Exception):
@@ -797,6 +802,9 @@ def dependencies_met(issue: dict) -> bool:
             text=True,
         )
         if result.returncode != 0:
+            # A wrong number or a deleted issue is no reason to stop the run.
+            if not re.search(r"HTTP 4(04|10)", result.stderr or ""):
+                stop_if_failed(result, f"Dependency #{dep_num} couldn't be read from GitHub")
             logging.warning(
                 "Could not check dependency #%s (gh exit %s): %s; treating as unmet",
                 dep_num,
@@ -860,7 +868,7 @@ def fetch_blocking_prs(number: int) -> list[dict]:
     except OSError as exc:
         raise OpenPRLookupError(f"could not run gh: {exc}") from exc
     if result.returncode != 0:
-        detail = " ".join((result.stderr or "").split())
+        detail = " ".join(clean_output(result.stderr or "").split())
         raise OpenPRLookupError(f"gh exit {result.returncode}: {detail}")
     try:
         reply = json.loads(result.stdout)
@@ -1983,13 +1991,19 @@ def verify_implementation(
         text=True,
         cwd=cwd,
     )
-    tests = run_shell(
-        cfg.verify_cmd,
-        capture_output=True,
-        text=True,
-        cwd=cwd,
-        timeout=cfg.test_timeout,
-    )
+    try:
+        tests = run_shell(
+            cfg.verify_cmd,
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            timeout=cfg.test_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, (
+            f"Tests took too long: `{cfg.verify_cmd}` was stopped after {cfg.test_timeout} seconds."
+            " If they need more time, raise test_timeout in autoloop.toml."
+        )
     # npm and jest write errors to stderr. It goes first, because the end of stdout says the most.
     output = (tests.stderr or "") + (tests.stdout or "")
     if cfg.lint_command:
@@ -2581,7 +2595,7 @@ def create_pr(
 ) -> int | None:
     """Create PR with conventional format. Returns its number, or None if `gh` didn't name it.
 
-    Raises SystemicError if there is no PR.
+    Raises SystemicError if there is no PR, and UnclearPRError if GitHub can't say.
     """
     issue_type = detect_issue_type(issue.get("body", ""), issue.get("title", ""))
     clean_title = strip_type_prefix(issue["title"])[:60]
@@ -2618,8 +2632,21 @@ def create_pr(
         text=True,
         cwd=repo_dir,
     )
-    stop_if_failed(result, "The pull request couldn't be created")
-    match = re.search(r"/pull/(\d+)", result.stdout)
+    url = result.stdout
+    if result.returncode != 0:
+        # It also fails if GitHub opened the PR and only the answer got lost.
+        try:
+            url = _find_open_pr(cfg, branch, repo_dir)
+        except RepoPRError as exc:
+            raise UnclearPRError(
+                f"GitHub didn't say whether it opened a pull request for #{issue['number']}. The "
+                f"branch {branch} stays there, and the issue stays in `in-review`. If there is no "
+                "pull request, open one from the branch, or label the issue `ready` to build it "
+                f"again. {clean_output(str(exc))}"
+            ) from exc
+        if not url:
+            stop_if_failed(result, "The pull request couldn't be created")
+    match = re.search(r"/pull/(\d+)", url)
     return int(match.group(1)) if match else None
 
 
@@ -2633,6 +2660,14 @@ def count_stopped_builds(number: int, ctx: RepoContext) -> int:
         if run.get("issue") == number and run.get("type") in ("implement", STOPPED_RUN_TYPE)
     ]
     return (types + ["implement"]).index("implement")
+
+
+def change_labels(number: int, *options: str) -> None:
+    """Change the issue's labels. If that fails, print the command for later."""
+    command = ["gh", "issue", "edit", str(number), "--repo", cfg.repo, *options]
+    if subprocess.run(command).returncode != 0:
+        print(f"  The labels of #{number} couldn't be changed. When GitHub can be reached, run:")
+        print(f"  {shlex.join(command)}")
 
 
 def label_unbuilt_issue(number: int, stopped: str, attempt: int, ctx: RepoContext) -> None:
@@ -2649,10 +2684,7 @@ def label_unbuilt_issue(number: int, stopped: str, attempt: int, ctx: RepoContex
             reason = f"The last {stops} builds of this issue were stopped by a failed call."
             print(f"  {reason} Labeling needs-human.")
             post_attempt_failure(number, attempt, f"{reason} {stopped}")
-    command = ["gh", "issue", "edit", str(number), "--repo", cfg.repo, *labels]
-    if subprocess.run(command).returncode != 0:
-        print(f"  The labels of #{number} couldn't be changed. When GitHub can be reached, run:")
-        print(f"  {shlex.join(command)}")
+    change_labels(number, *labels)
 
 
 def find_unblocked_issues() -> Iterator[dict]:
@@ -2750,20 +2782,7 @@ def post_in_progress_comment(number: int):
 
 def label_in_review(number: int):
     """Move issue from in-progress to in-review."""
-    subprocess.run(
-        [
-            "gh",
-            "issue",
-            "edit",
-            str(number),
-            "--repo",
-            cfg.repo,
-            "--remove-label",
-            "in-progress",
-            "--add-label",
-            "in-review",
-        ],
-    )
+    change_labels(number, "--remove-label", "in-progress", "--add-label", "in-review")
 
 
 # --- Auto-fix loop ---
@@ -3396,6 +3415,9 @@ def implement_single_issue(
                     repo_dir=work_dir,
                     permission_denials=denials,
                 )
+            except UnclearPRError as exc:
+                # A rebuild would delete the branch of the PR, so it has to look built.
+                pr_number, stopped = None, str(exc)
             except SystemicError as exc:
                 stopped, success = str(exc), False
 
@@ -3468,7 +3490,8 @@ def implement_single_issue(
                 }
             )
         label_in_review(issue["number"])
-        print(f"  PR created for #{issue['number']}.")
+        if not stopped:
+            print(f"  PR created for #{issue['number']}.")
 
         if pr_number is not None and (integrity.violations or integrity.changes):
             subprocess.run(

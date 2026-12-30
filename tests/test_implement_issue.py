@@ -878,11 +878,12 @@ def test_dependencies_met_false_when_non_first_dep_open(monkeypatch):
     assert implement_issue.dependencies_met({"body": "Depends on: #13, #14, #9, #12"}) is False
 
 
-def test_dependencies_met_false_when_gh_fails(monkeypatch):
+def test_dependencies_met_stops_the_run_when_gh_fails(monkeypatch):
     # Regression (#470): a failed gh call used to count as "dependency met".
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     monkeypatch.setattr(implement_issue.subprocess, "run", _fake_gh_states({"10": None}))
-    assert implement_issue.dependencies_met({"body": "Depends on: #10"}) is False
+    with pytest.raises(SystemicError, match="Dependency #10 couldn't be read.*: network error"):
+        implement_issue.dependencies_met({"body": "Depends on: #10"})
 
 
 def test_dependencies_met_false_when_dep_closed_not_planned(monkeypatch):
@@ -943,18 +944,20 @@ def test_dependencies_met_does_not_request_state_reason_json_field(monkeypatch):
     assert not any("stateReason" in part for part in captured["cmd"])
 
 
-def test_dependencies_met_logs_gh_stderr_on_failure(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "stderr", ["gh: Not Found (HTTP 404)\n", "gh: This issue was deleted (HTTP 410)\n"]
+)
+def test_dependency_that_does_not_exist_is_unmet(monkeypatch, caplog, stderr):
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
 
     def fake_run(cmd, **kwargs):
-        stderr = 'Unknown JSON field: "stateReason"\n'
         return type("R", (), {"returncode": 1, "stdout": "", "stderr": stderr})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     with caplog.at_level(logging.WARNING):
         assert implement_issue.dependencies_met({"body": "Depends on: #10"}) is False
 
-    assert 'Unknown JSON field: "stateReason"' in caplog.text
+    assert stderr.strip() in caplog.text
     assert "#10" in caplog.text
 
 
@@ -1302,9 +1305,10 @@ def test_verify_implementation_timeout_kills_test_process(monkeypatch, orphan_pr
         _test_cfg(verify_cmd=orphan_probe.command("grandchild"), test_timeout=2, lint_command=""),
     )
 
-    with pytest.raises(subprocess.TimeoutExpired):
-        implement_issue.verify_implementation("branch", repo_dir=tmp_path)
+    valid, errors = implement_issue.verify_implementation("branch", repo_dir=tmp_path)
 
+    assert valid is False
+    assert "stopped after 2 seconds" in errors and "test_timeout" in errors
     assert orphan_probe.alive() == []
 
 
