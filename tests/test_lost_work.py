@@ -764,7 +764,7 @@ def test_branch_that_cannot_be_renamed_fails_only_its_own_issue(world, monkeypat
     _batch(world, monkeypatch, ISSUE, OTHER)
 
     out = capsys.readouterr().out
-    assert "#42 can't be built: its old branch can't be renamed" in out
+    assert "#42 can't be built: its old branch is in the way" in out
     assert "Implemented 1 issue(s), 1 failed" in out
     assert world.branches()[BRANCH] == first
     [comment] = [c[-1] for c in world.gh_calls if "was not built" in c[-1]]

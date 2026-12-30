@@ -435,16 +435,16 @@ def test_test_integrity_patterns_from_toml(tmp_path, monkeypatch):
 
 def test_implement_isolation_default():
     config = AutoLoopConfig()
-    assert config.implement_isolation == "off"
+    assert config.implement_isolation == "worktree"
 
 
-def test_implement_isolation_omitted_yields_off(tmp_path, monkeypatch):
+def test_implement_isolation_omitted_yields_worktree(tmp_path, monkeypatch):
     for var in ("AUTOLOOP_TRIAGE_MODEL", "AUTOLOOP_IMPL_MODEL", "AUTOLOOP_TIMEOUT"):
         monkeypatch.delenv(var, raising=False)
     toml_path = tmp_path / "autoloop.toml"
     toml_path.write_text('repo = "acme-corp/widget"\n')
     config = load_config(toml_path)
-    assert config.implement_isolation == "off"
+    assert config.implement_isolation == "worktree"
 
 
 def test_implement_isolation_worktree_from_toml(tmp_path, monkeypatch):

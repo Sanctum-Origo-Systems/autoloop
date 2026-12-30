@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -141,6 +142,8 @@ def _test_cfg(**overrides):
         "verify_cmd": "echo ok",
         # Pinned so faked subprocess.run calls never see an origin/HEAD detection probe.
         "default_branch": "main",
+        # Most tests here run in one folder, as in a person's own checkout.
+        "implement_isolation": "off",
     }
     defaults.update(overrides)
     return AutoLoopConfig(**defaults)
@@ -1946,11 +1949,12 @@ def test_create_branch_calls_in_order(monkeypatch):
     branch = create_branch(issue)
 
     assert calls[0] == ["git", "checkout", "main"]
-    assert calls[1] == ["git", "pull", "origin", "main"]
+    assert calls[1] == ["git", "fetch", "origin", "main"]
     # Before anything is deleted, an earlier build's branch is looked up.
     assert calls[2][:2] == ["git", "for-each-ref"]
     assert calls[3] == ["git", "push", "origin", "--delete", branch]
-    assert ["git", "checkout", "-B", branch] in calls[4:]
+    [checkout] = [c for c in calls[4:] if c[:2] == ["git", "checkout"]]
+    assert checkout[-3:] == ["-B", branch, "origin/main"]
 
 
 def test_create_branch_succeeds_when_branch_already_exists(monkeypatch):
@@ -1970,7 +1974,7 @@ def test_create_branch_succeeds_when_branch_already_exists(monkeypatch):
     delete_calls = [c for c in calls if c[:4] == ["git", "push", "origin", "--delete"]]
     assert len(delete_calls) == 1
     assert branch in delete_calls[0]
-    checkout_calls = [c for c in calls if c[:3] == ["git", "checkout", "-B"]]
+    checkout_calls = [c for c in calls if c[:2] == ["git", "checkout"] and "-B" in c]
     assert len(checkout_calls) == 1
     assert branch in checkout_calls[0]
 
@@ -2014,6 +2018,13 @@ def test_ensure_clean_main_stashes_edits_then_updates_the_default_branch(monkeyp
 
 
 # --- implement_single_issue tests ---
+
+
+def _without_own_work(monkeypatch):
+    """Skip the look at the person's own files, which needs a real repo (test_build_own_work.py)."""
+    own_work = SimpleNamespace(files=set(), find_in=lambda branch: [])
+    monkeypatch.setattr(implement_issue, "note_own_work", lambda folder: own_work)
+
 
 _FAKE_ISSUE = {"number": 42, "title": "Add feature", "body": "## Type\nfeature", "labels": []}
 
@@ -2108,6 +2119,7 @@ def test_implement_single_issue_reports_permission_denials_in_pr_body(
 
 def test_implement_single_issue_dedupes_shortened_denials_across_attempts(monkeypatch, tmp_path):
     """Regression for #632: attempts that differ only in the omitted body give one entry."""
+    _without_own_work(monkeypatch)
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(max_retries=2))
     monkeypatch.chdir(tmp_path)
     results = []
@@ -8989,6 +9001,7 @@ def test_implement_single_issue_worktree_fetches_instead_of_cleaning_main(monkey
 
 def test_implement_single_issue_isolation_off_still_cleans_main(monkeypatch, tmp_path):
     """With isolation 'off', ensure_clean_main still runs on the main checkout."""
+    _without_own_work(monkeypatch)
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(implement_isolation="off"))
     ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path / "checkout")
     received = {}
@@ -9015,6 +9028,7 @@ def test_implement_single_issue_worktree_without_ctx_raises(monkeypatch):
 
 def test_implement_single_issue_isolation_off_uses_main_checkout(monkeypatch, tmp_path):
     """With isolation 'off', every step still receives the main checkout path."""
+    _without_own_work(monkeypatch)
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(implement_isolation="off"))
     ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path / "checkout")
     received = {}
@@ -9530,6 +9544,7 @@ def test_implement_single_issue_unmerged_keeps_worktree_and_branch(monkeypatch, 
 
 def test_implement_single_issue_merged_isolation_off_skips_worktree_cleanup(monkeypatch, tmp_path):
     """With isolation 'off' there is no worktree, so auto-merge triggers no removal."""
+    _without_own_work(monkeypatch)
     ctx, _, events = _patch_auto_merge_cleanup(monkeypatch, tmp_path, "merged", isolation="off")
 
     assert implement_single_issue(_FAKE_ISSUE, ctx=ctx) is True
@@ -9978,7 +9993,7 @@ def test_ensure_clean_main_returns_to_trunk(monkeypatch, tmp_path):
 
 
 def test_create_branch_branches_from_trunk(monkeypatch, tmp_path):
-    """create_branch pulls trunk and branches from its latest commit."""
+    """create_branch starts from the latest commit of trunk on the remote."""
     checkout = _cloned_repo(tmp_path, monkeypatch, "trunk")
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg(default_branch="trunk"))
     upstream = _push_upstream_commit(tmp_path, "trunk")
@@ -9987,7 +10002,6 @@ def test_create_branch_branches_from_trunk(monkeypatch, tmp_path):
 
     assert _git("rev-parse", "--abbrev-ref", "HEAD", cwd=checkout) == branch
     assert _git("rev-parse", "HEAD", cwd=checkout) == upstream
-    assert _git("rev-parse", "trunk", cwd=checkout) == upstream
 
 
 def test_cleanup_branch_leaves_repo_on_trunk(monkeypatch, tmp_path):

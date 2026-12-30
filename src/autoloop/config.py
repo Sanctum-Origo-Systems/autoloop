@@ -141,7 +141,7 @@ class AutoLoopConfig:
     test_integrity_patterns: list[str] = field(
         default_factory=lambda: ["pytest.mark.skip", "pytest.mark.xfail"]
     )
-    implement_isolation: str = "off"
+    implement_isolation: str = "worktree"
     mutation_mode: str = ""
     mutation_test_cmd: str = ""
     mutation_max_mutants: int = 20

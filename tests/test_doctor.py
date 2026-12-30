@@ -226,7 +226,7 @@ def test_check_claude_md_missing_does_not_fail_doctor(repo_ctx, capsys):
 
 def test_get_checks_returns_registered_checks(repo_ctx):
     checks = get_checks(repo_ctx)
-    assert len(checks) == 14
+    assert len(checks) == 15
     assert checks[0].name == "autoloop.toml"
     assert checks[1].name == ".claude/settings.json"
     assert checks[2].name == "claude CLI installed"
@@ -241,6 +241,7 @@ def test_get_checks_returns_registered_checks(repo_ctx):
     assert checks[11].name == "default branch settings"
     assert checks[12].name == "claude --settings support"
     assert checks[13].name == "CLAUDE.md"
+    assert checks[14].name == "Worktree isolation"
     assert "autoloop init" in checks[0].fix_hint
     assert "autoloop init" in checks[1].fix_hint
     assert "autoloop doctor" in checks[6].fix_hint
@@ -256,7 +257,7 @@ def test_get_checks_all_pass(repo_ctx, capsys):
     checks = get_checks(repo_ctx)
     results = run_checks(checks)
 
-    assert len(results) == 14
+    assert len(results) == 15
     file_results = [r for r in results if r.name in ("autoloop.toml", ".claude/settings.json")]
     assert all(r.passed for r in file_results)
     out = capsys.readouterr().out
@@ -267,7 +268,7 @@ def test_get_checks_all_fail(repo_ctx, capsys):
     checks = get_checks(repo_ctx)
     results = run_checks(checks)
 
-    assert len(results) == 14
+    assert len(results) == 15
     out = capsys.readouterr().out
     assert "✗" in out
 
@@ -440,6 +441,7 @@ def test_checks_that_read_setup_files(repo_ctx):
         "Jev config",
         ".autoloop.lock gitignored",
         "default branch settings",
+        "Worktree isolation",
     ]
 
 
@@ -606,6 +608,7 @@ def test_check_worktree_isolation_enabled(repo_ctx):
     passed, msg = check_worktree_isolation(repo_ctx)
     assert passed is True
     assert "Worktree isolation: enabled" in msg
+    assert "without ignored files such as .env or node_modules" in msg
     assert str(repo_ctx.worktree_dir / "autoloop/0-doctor-probe") in msg
 
 
@@ -650,7 +653,7 @@ def test_check_worktree_isolation_fails_when_resolution_raises(repo_ctx):
 
 def test_check_worktree_isolation_off(repo_ctx):
     toml_file = repo_ctx.repo_dir / "autoloop.toml"
-    toml_file.write_text('repo = "acme/widgets"\n')
+    toml_file.write_text('repo = "acme/widgets"\n\n[implement]\nisolation = "off"\n')
     with patch("autoloop.implement_issue.resolve_working_dir") as mock_resolve:
         passed, msg = check_worktree_isolation(repo_ctx)
     assert passed is True
@@ -658,9 +661,10 @@ def test_check_worktree_isolation_off(repo_ctx):
     mock_resolve.assert_not_called()
 
 
-def test_get_checks_includes_worktree_when_enabled(repo_ctx):
+@pytest.mark.parametrize("setting", ["", '\n[implement]\nisolation = "worktree"\n'])
+def test_get_checks_includes_worktree_when_enabled(repo_ctx, setting):
     toml_file = repo_ctx.repo_dir / "autoloop.toml"
-    toml_file.write_text('repo = "acme/widgets"\n\n[implement]\nisolation = "worktree"\n')
+    toml_file.write_text(f'repo = "acme/widgets"\n{setting}')
     checks = get_checks(repo_ctx)
     names = [c.name for c in checks]
     assert "Worktree isolation" in names
@@ -668,7 +672,7 @@ def test_get_checks_includes_worktree_when_enabled(repo_ctx):
 
 def test_get_checks_excludes_worktree_when_off(repo_ctx):
     toml_file = repo_ctx.repo_dir / "autoloop.toml"
-    toml_file.write_text('repo = "acme/widgets"\n')
+    toml_file.write_text('repo = "acme/widgets"\n\n[implement]\nisolation = "off"\n')
     checks = get_checks(repo_ctx)
     names = [c.name for c in checks]
     assert "Worktree isolation" not in names

@@ -47,9 +47,10 @@ from autoloop.edits import (
     save_edits,
     save_leftovers,
     stash_edits,
-    untracked_files,
 )
 from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
+from autoloop.fix_pr import _describe_commits
+from autoloop.init import install_commands
 from autoloop.integrity import (
     Finding,
     IntegrityReport,
@@ -70,9 +71,17 @@ from autoloop.mutation import (
     run_mutants,
 )
 from autoloop.mutation_copies import remove_temporary_worktree
+from autoloop.private_files import (
+    changed_entries,
+    files_outside_git,
+    git_checked,
+    shown,
+    tree_entries,
+)
 from autoloop.prune import (
     delete_branch,
     format_report,
+    list_worktrees,
     prune,
     remove_worktree,
     set_aside_build,
@@ -124,6 +133,21 @@ Likely causes:
  1. Missing .claude/settings.json permissions for `git add` and `git commit`
     (run: autoloop init to scaffold)
  2. The agent stopped before it was done"""
+
+# Without names, because a file name can be private too.
+OWN_WORK_DIAGNOSTIC = """\
+Nothing was pushed. The commits of this build contain files or commits that were only in a
+person's checkout. The output of the run names them, on the machine that ran it."""
+
+MISSING_FILES_HINT = """\
+A package or a file that the tests need may be missing. They run in a separate folder, without the
+files that git ignores or doesn't track, such as node_modules or .env.
+- Packages: they have to be installed in {folder}.
+  An agent can do that if .claude/settings.json allows it, for example with "Bash(npm install)".
+- Your own files, such as .env: set isolation = "off" under [implement] in autoloop.toml."""
+_MISSING_FILES = re.compile(
+    r"not found$|No module named|Cannot find (?:module|package)|No such file|ENOENT", re.MULTILINE
+)
 
 # Every review-pr failure comment carries this marker so _get_last_review_comment can find it.
 REVIEW_FAILURE_MARKER = "<!-- autoloop:review-pr-failed -->"
@@ -933,18 +957,23 @@ def make_room_for_build(wt_path: Path, branch: str, issue_number: int, repo_dir:
 
 
 def create_branch(issue: dict, repo_dir: Path | None = None) -> str:
-    """Create feature branch from the latest default branch, cleaning up any stale branch first."""
+    """Create feature branch from the latest default branch, cleaning up any stale branch first.
+
+    It starts from the branch on the remote, so commits that only the local one has aren't in it.
+    """
     branch = build_branch_name(issue)
     base = default_branch_name(cfg)
     subprocess.run(["git", "checkout", base], cwd=repo_dir, check=True)
-    subprocess.run(["git", "pull", "origin", base], cwd=repo_dir, check=True)
+    subprocess.run(["git", "fetch", "origin", base], cwd=repo_dir, check=True)
     set_aside_earlier_build(branch, issue["number"], repo_dir)
     subprocess.run(
         ["git", "push", "origin", "--delete", branch],
         cwd=repo_dir,
         capture_output=True,
     )
-    subprocess.run(["git", "checkout", "-B", branch], cwd=repo_dir, check=True)
+    # Without the second option, git overwrites ignored files that the remote's branch has.
+    options = ["--no-track", "--no-overwrite-ignore", "-B", branch, default_branch_ref(cfg)]
+    subprocess.run(["git", "checkout", *options], cwd=repo_dir, check=True)
     mark_unfinished(branch, issue["number"], repo_dir)
     return branch
 
@@ -956,6 +985,13 @@ def create_worktree_branch(issue: dict, ctx: RepoContext) -> tuple[str, Path]:
     """
     branch = build_branch_name(issue)
     make_room_for_build(ctx.worktree_dir / branch, branch, issue["number"], ctx.repo_dir)
+    if not (ctx.worktree_dir / branch).exists():
+        for folder, checked_out in list_worktrees(ctx):
+            if checked_out == branch:  # git allows that in one folder only
+                raise BlockedWorktreeError(
+                    f"{branch} is checked out in {folder}. Run `git switch "
+                    f"{default_branch_name(cfg)}` there"
+                )
     subprocess.run(
         ["git", "push", "origin", "--delete", branch],
         cwd=ctx.repo_dir,
@@ -1054,6 +1090,10 @@ def build_implementation_prompt(issue: dict, repo_dir: Path | None = None) -> st
             if part
         )
         prompt += f"- Do not skip {skippable}\n"
+    if cfg.implement_isolation == "worktree":
+        install = "` or `".join(install_commands(cfg.verify_cmd, cfg.lint_command))
+        prompt += "- This folder has none of the files that git ignores. If packages are missing,"
+        prompt += f" install them first{install and f' (`{install}`)'}\n"
     prompt += "- Do not run git push\n"
 
     return prompt
@@ -1936,6 +1976,8 @@ def verify_implementation(
         cwd=cwd,
         timeout=cfg.test_timeout,
     )
+    # npm and jest write errors to stderr. It goes first, because the end of stdout says the most.
+    output = (tests.stderr or "") + (tests.stdout or "")
     if cfg.lint_command:
         lint = subprocess.run(
             cfg.lint_command,
@@ -1958,13 +2000,16 @@ def verify_implementation(
     errors = collect_verification_errors(
         ahead_count=ahead.stdout if ahead.returncode == 0 else "",
         test_rc=tests.returncode,
-        test_out=clean_output(tests.stdout, cwd),
+        test_out=clean_output(output, cwd),
         lint_rc=lint_rc,
         changed_files=changed,
         test_pattern=cfg.test_pattern,
         issue_type=detect_issue_type(issue_body, title),
         test_gate_skip_types=cfg.test_gate_skip_types,
     )
+    if tests.returncode != 0 and cfg.implement_isolation == "worktree":
+        if _MISSING_FILES.search(output):
+            errors.append(MISSING_FILES_HINT.format(folder=cwd))
     if errors:
         return False, "\n".join(errors)
     return True, ""
@@ -2225,12 +2270,65 @@ class KeptCode:
     folder: Path | None = None  # still has edits that couldn't be committed
 
 
-def _untracked_before_build(repo_dir: Path | None) -> set[str]:
-    """Return a person's own untracked files, which don't belong to the build."""
-    try:
-        return untracked_files(repo_dir or Path.cwd())
-    except UnsavedEditsError as exc:
-        raise RuntimeError(f"can't list the untracked files before the build: {exc}") from exc
+@dataclass(frozen=True)
+class OwnWork:
+    """What only a person's checkout had before a build that runs there."""
+
+    folder: Path
+    files: set[str]  # not tracked by git, also ignored ones. A repo inside ends in a slash.
+    commits: list[str]  # on the local default branch, but not on the remote's
+
+    def find_in(self, branch: str) -> list[str]:
+        """Return what the commits that a push of *branch* would publish have of it.
+
+        A file counts by its name, also if a later commit removes it. The files of the commits
+        count by name and content, because a cherry-pick or a squash gives a commit another ID.
+        What the remote's default branch has now, such as after a squash merge, is public.
+        """
+        if not self.files and not self.commits:
+            return []
+        start = default_branch_ref(cfg)
+        new = git_checked(self.folder, "rev-list", f"{start}..refs/heads/{branch}").split()
+        names = {name.rstrip("/").casefold() for name in self.files}  # macOS ignores the case
+        repos = tuple(name.casefold() for name in self.files if name.endswith("/"))
+        unpushed = set(changed_entries(self.folder, self.commits))
+        if unpushed:
+            unpushed.difference_update(tree_entries(self.folder, start))
+        found = {
+            entry[0]
+            for entry in changed_entries(self.folder, new)
+            if entry in unpushed or (name := entry[0].casefold()) in names or name.startswith(repos)
+        }
+        return sorted(found) + [f"commit {c[:7]}" for c in self.commits if c in new]
+
+
+def _unpushed_commits(folder: Path) -> list[str]:
+    """Return the commits that only the local default branch has. There may be no such branch."""
+    base = default_branch_name(cfg)
+    if not get_branch_commit(base, folder):
+        return []
+    return git_checked(folder, "rev-list", f"{default_branch_ref(cfg)}..refs/heads/{base}").split()
+
+
+def find_own_work(branch: str, work_dir: Path | None, own_work: OwnWork | None) -> list[str]:
+    """Return what a push of *branch* would publish of a person's own work.
+
+    *own_work* is None with worktree isolation. The person's files aren't there, but the branches
+    are shared, so the agent can merge their commits, also those they made during the build. Only
+    *work_dir* has the right branches: it can belong to another clone, which shares worktree_dir.
+    """
+    folder = work_dir or Path.cwd()
+    return (own_work or OwnWork(folder, set(), _unpushed_commits(folder))).find_in(branch)
+
+
+def note_own_work(folder: Path) -> OwnWork:
+    """Note what is only in a person's checkout, and name the commits, which the build leaves out."""
+    base, ref = default_branch_name(cfg), default_branch_ref(cfg)
+    commits = _unpushed_commits(folder)
+    if commits:
+        print(f"  Commits on {base} that aren't on {ref}:\n{_describe_commits(folder, commits)}")
+        print(f"  They stay on {base}. The build starts from {ref}, without them.")
+    return OwnWork(folder, files_outside_git(folder), commits)
 
 
 def _diagnose_empty_branch(work_dir: Path | None, earlier: Set[str] | None) -> str:
@@ -2409,8 +2507,8 @@ def report_blocked_worktree(number: int, wt_path: Path, reason: Exception) -> No
             "unlock it with `git worktree unlock` or remove it with `git worktree remove`, and take"
         )
     else:
-        print(f"  #{number} can't be built: its old branch can't be renamed. {reason}")
-        what, folder, advice = "branch", "", "rename or delete the branch, and take"
+        print(f"  #{number} can't be built: its old branch is in the way. {reason}")
+        what, folder, advice = "branch", "", "free, rename or delete the branch, and take"
     subprocess.run(
         ["gh", "issue", "edit", str(number), "--repo", cfg.repo]
         + ["--remove-label", "in-progress", "--add-label", "ready", "--add-label", "needs-human"],
@@ -3077,7 +3175,7 @@ def implement_single_issue(
         )
         post_in_progress_comment(issue["number"])
 
-        earlier_files = None  # a worktree of our own has only the build's files
+        own_work = earlier_files = None  # a worktree of our own has only the build's files
         # With worktree isolation, the agent and every git/gh step after branch creation
         # run in work_dir so the main checkout (repo_dir) stays on main.
         if use_worktree:
@@ -3092,7 +3190,8 @@ def implement_single_issue(
         else:
             branch = create_branch(issue, repo_dir)
             work_dir = repo_dir
-            earlier_files = _untracked_before_build(repo_dir)
+            own_work = note_own_work(repo_dir or Path.cwd())
+            earlier_files = own_work.files
         print(f"  Branch: {branch}")
 
         last_errors = None
@@ -3103,6 +3202,7 @@ def implement_single_issue(
         reviewed_sha = None
         mutation_report = None
         denials: list[str] = []
+        leaked: list[str] = []
         for attempt in range(1, cfg.max_retries + 1):
             print(f"  Attempt {attempt}/{cfg.max_retries}...")
             result = implement(issue, previous_errors=last_errors, repo_dir=work_dir)
@@ -3124,6 +3224,10 @@ def implement_single_issue(
                 print(f"  {diagnostic}")
                 post_attempt_failure(issue["number"], attempt, diagnostic)
                 empty_branch_failure = True
+                break
+
+            # Before the output of the tests or a review can say in public what is in the files.
+            if leaked := find_own_work(branch, work_dir, own_work):
                 break
 
             valid, errors = verify_implementation(
@@ -3184,6 +3288,10 @@ def implement_single_issue(
             print("  Review passed.")
             break
 
+        if success:  # right before the push
+            leaked = find_own_work(branch, work_dir, own_work)
+            success = not leaked
+
         elapsed = time.time() - start_time
         impl_cost = sum(r.cost_usd for r in claude_results)
         review_cost = sum(r.cost_usd for r in review_results)
@@ -3209,6 +3317,20 @@ def implement_single_issue(
                 print(f"  Implementation {what}. Labeling needs-human.")
             elif not_scored_failure:
                 print("  Mutants were not scored. Labeling needs-human.")
+            elif leaked:
+                hint = (
+                    "They are from commits on your local default branch that aren't on GitHub. "
+                    "The agent merged or copied them. If they may be public, push them first."
+                )
+                if own_work:
+                    commit = _get_commit_sha(branch, repo_dir)[:12]
+                    hint = "If a file is missing there now, run: "
+                    hint += f"git restore --source={commit} -- <file>"
+                print(
+                    "  Nothing was pushed, because the build's commits contain what was only in "
+                    f"your checkout: {shown(leaked, limit=20)}\n  {hint}\n  Labeling needs-human."
+                )
+                post_attempt_failure(issue["number"], final_attempt, OWN_WORK_DIAGNOSTIC)
             else:
                 print("  All retries exhausted. Labeling needs-human.")
             subprocess.run(

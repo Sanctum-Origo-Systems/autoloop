@@ -149,6 +149,7 @@ def test_each_git_command_fails_once(
     world = make_world(isolation)
     if isolation == "off":
         world.commit(world.repo, "hidden.txt")
+        _git(world.repo, "push", "-q", "origin", "main")
     contents = leave(world)
     before = tmp_path_factory.mktemp("before") / "world"
     shutil.copytree(tmp_path, before, symlinks=True)

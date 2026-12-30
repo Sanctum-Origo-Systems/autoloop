@@ -152,7 +152,23 @@ def _has_version_only_in_index(work_dir: Path) -> bool:
     return bool(both)
 
 
+def _unstage(work_dir: Path, earlier: Set[str] | None) -> None:
+    """Take a person's untracked files out of the index if the agent staged them, or git commits them.
+
+    They stay in the folder. A file that is in the last commit already isn't touched.
+    """
+    if not earlier:
+        return
+    root = Path(_run(["rev-parse", "--show-toplevel"], work_dir)[1].removesuffix("\n"))
+    committed = _names(root, "ls-tree", "-r", "-z", "--name-only", "HEAD")
+    repos = tuple(name for name in earlier if name.endswith("/"))
+    staged = set(_names(root, "ls-files", "-z")).difference(committed)
+    if own := [name for name in staged if name in earlier or f"{name}/".startswith(repos)]:
+        _run(["update-index", "--force-remove", "-z", "--stdin"], root, input="\0".join(own))
+
+
 def _commit_edits(work_dir: Path, branch: str, earlier: Set[str] | None, message: str) -> str:
+    _unstage(work_dir, earlier)
     changed, new = _find_edits(work_dir, earlier)
     _, head = _run(["symbolic-ref", "--quiet", "HEAD"], work_dir, ok=(0, 1))
     is_on_branch = head.strip() == f"refs/heads/{branch}"
@@ -365,6 +381,7 @@ def save_leftovers(
     it is in the pull request. Raise UnsavedEditsError if something can't be saved. It then stays in
     *work_dir*.
     """
+    _unstage(work_dir, earlier)
     changed, new = _find_edits(work_dir, earlier)
     if not changed and all(is_bytecode(name) for name in new):
         return ""

@@ -84,6 +84,10 @@ The command exits 0 whether or not there is anything to do. It exits non-zero if
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
 
+### v0.32.0
+
+Unless a repo sets `isolation`, builds, `review-pr` and `fix-pr` now run in a separate folder, so an agent's `git add -A` no longer picks up your private files. If your tests need ignored files such as `.env` in the folder, set `isolation = "off"` under `[implement]` in `autoloop.toml`, and read [what that doesn't protect](how-it-works.md#builds-in-your-own-checkout). In a Node project, add `"Bash(npm ci)"` and `"Bash(npm install)"` to `permissions.allow` in `.claude/settings.json`, so that agents can install the packages there. A build no longer updates your checkout, so a scheduled job has to run `git pull --ff-only` first: see [Running on a schedule](scheduling.md#with-systemd-timers-linux-vps).
+
 ### v0.31.0
 
 Install it, then run `autoloop upgrade` in each repo. It raises the version pins, and updates the two jobs in `autoloop-cleanup.yml` that run after a merge. There is no setting to change.

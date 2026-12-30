@@ -661,7 +661,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         cwd=cwd,
     )
     if checkout.returncode != 0:
-        print(f"Failed to checkout PR #{pr_number}", file=sys.stderr)
+        print(f"Failed to checkout PR #{pr_number}: {checkout.stderr.strip()}", file=sys.stderr)
         elapsed = time.time() - start_time
         impl.log_run(
             issue_number=0,

@@ -87,6 +87,11 @@ triage_labels = [
 # Override at runtime with the JEV_MODE env var: JEV_MODE=shadow autoloop triage
 [jev]
 mode = "off"
+
+# Builds run in a separate folder, which has none of the files that git ignores or doesn't track.
+# If your tests need such files, for example .env, build in your own checkout instead:
+# [implement]
+# isolation = "off"
 """
 
 WORKFLOW_TEMPLATE = """\
@@ -497,12 +502,23 @@ def _extract_command_prefixes(cmd_string: str) -> list[str]:
     return deduplicated
 
 
+def install_commands(*commands: str) -> list[str]:
+    """Return what installs a Node project's packages, if *commands* use one of its tools.
+
+    A build's folder starts without node_modules. Other tools, such as uv, install by themselves.
+    """
+    tools = set(re.findall(r"\b(?:npm|pnpm|yarn|bun)\b", " ".join(commands)))
+    return ["npm ci"] * ("npm" in tools) + [f"{tool} install" for tool in sorted(tools)]
+
+
 def build_settings_allowlist(verify_cmd: str, lint_cmd: str = "") -> dict:
     """Build a .claude/settings.json dict from verify and lint commands."""
     allow = list(BASE_ALLOWLIST)
     allow.extend(_extract_command_prefixes(verify_cmd))
     if lint_cmd:
         allow.extend(_extract_command_prefixes(lint_cmd))
+    # Without a `*`, so agents can only install what package.json names.
+    allow.extend(f"Bash({command})" for command in install_commands(verify_cmd, lint_cmd))
 
     # Deduplicate while preserving order
     seen: set[str] = set()
