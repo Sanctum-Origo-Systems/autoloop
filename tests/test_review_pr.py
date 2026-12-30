@@ -11,7 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from autoloop.cli import _run_jev_shadow, main, review_pr
-from autoloop.config import AutoLoopConfig, RepoContext
+from autoloop.config import AutoLoopConfig, RepoContext, SystemicError
 
 pytestmark = pytest.mark.usefixtures("own_pr")
 
@@ -65,7 +65,8 @@ def _claude_result(
         cache_read_tokens=cache_read_tokens,
         cache_creation_tokens=cache_creation_tokens,
         success=success,
-        timed_out=False,
+        timed_out=not success,
+        error="",
     )
 
 
@@ -124,15 +125,17 @@ class TestReviewPrHelp:
 
 
 class TestReviewPrHandler:
-    def test_checkout_failure_returns_false(self, capsys):
+    def test_checkout_failure_stops_the_run(self):
         cfg = _cfg()
         pr_data = json.dumps({"headRefName": "fix/42", "title": "Fix", "body": ""})
         failed = SimpleNamespace(returncode=1, stdout="", stderr="'fix/42' is in use at /fox\n")
         dispatch = _make_dispatcher(pr_data, {("gh", "pr", "checkout"): failed})
-        with patch("subprocess.run", side_effect=dispatch) as mock_run:
-            result = review_pr(42, cfg)
-        assert result["success"] is False
-        assert "Failed to checkout PR #42: 'fix/42' is in use at /fox" in capsys.readouterr().err
+        message = "^Failed to checkout PR #42: 'fix/42' is in use at /fox$"
+        with (
+            patch("subprocess.run", side_effect=dispatch) as mock_run,
+            pytest.raises(SystemicError, match=message),
+        ):
+            review_pr(42, cfg)
         checkout_calls = [
             c
             for c in mock_run.call_args_list
@@ -569,6 +572,7 @@ class TestReviewPrCostTracking:
         log_file = repo_ctx.data_dir / "run_history.jsonl"
         with (
             patch("subprocess.run", side_effect=dispatch),
+            pytest.raises(SystemicError),
         ):
             review_pr(42, cfg, ctx=repo_ctx)
         entry = json.loads(log_file.read_text().strip())
@@ -584,6 +588,7 @@ class TestReviewPrCostTracking:
         log_file = repo_ctx.data_dir / "run_history.jsonl"
         with (
             patch("subprocess.run", side_effect=dispatch),
+            pytest.raises(SystemicError),
         ):
             review_pr(42, cfg, ctx=repo_ctx)
         entry = json.loads(log_file.read_text().strip())
@@ -1408,7 +1413,7 @@ class TestReviewPrRepoDir:
         dispatch = _make_dispatcher(pr_data, {("gh", "pr", "checkout"): _ok(returncode=1)})
         ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path)
 
-        with patch("subprocess.run", side_effect=dispatch):
+        with patch("subprocess.run", side_effect=dispatch), pytest.raises(SystemicError):
             review_pr(42, cfg, repo_dir=tmp_path, ctx=ctx)
 
         log_file = ctx.data_dir / "run_history.jsonl"
@@ -1703,12 +1708,27 @@ class TestReviewPrFindings:
         result, _ = _review_capturing_comments(_claude_result(success=False))
         assert result["findings"] == []
 
-    def test_findings_empty_on_checkout_failure(self):
+
+class TestReviewPrFailedCall:
+    def test_the_pr_is_left_alone(self, tmp_path):
+        """Regression (#767): it got a "Semantic review failed" comment and `needs-human`."""
+        ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=tmp_path)
         pr_data = json.dumps({"headRefName": "fix/42", "title": "Fix", "body": ""})
-        dispatch = _make_dispatcher(pr_data, {("gh", "pr", "checkout"): _ok(returncode=1)})
-        with patch("subprocess.run", side_effect=dispatch):
-            result = review_pr(42, _cfg())
-        assert result["findings"] == []
+        failed = _claude_result(success=False, cost_usd=0.5)
+        failed.error = "Claude failed: limit"
+        with (
+            patch("subprocess.run", side_effect=_make_dispatcher(pr_data)) as run,
+            patch("autoloop.claude_runner.run_claude", return_value=failed),
+            patch("autoloop.cli._run_jev_shadow") as jev,
+            pytest.raises(SystemicError, match="^Claude failed: limit$"),
+        ):
+            review_pr(42, _cfg(jev_mode="shadow"), repo_dir=tmp_path, ctx=ctx)
+
+        commands = [call.args[0][:3] for call in run.call_args_list]
+        assert ["gh", "pr", "comment"] not in commands and ["gh", "pr", "edit"] not in commands
+        jev.assert_not_called()
+        entry = json.loads((ctx.data_dir / "run_history.jsonl").read_text())
+        assert (entry["success"], entry["cost_usd"]) == (False, 0.5)
 
 
 class TestReviewPrFindingsJsonFlag:
@@ -1822,7 +1842,7 @@ class TestReviewPrCwdStability:
         dispatch = _make_dispatcher(pr_data, {("gh", "pr", "checkout"): _ok(returncode=1)})
 
         cwd_before = os.getcwd()
-        with patch("subprocess.run", side_effect=dispatch):
+        with patch("subprocess.run", side_effect=dispatch), pytest.raises(SystemicError):
             review_pr(42, cfg, repo_dir=repo_dir)
         cwd_after = os.getcwd()
 

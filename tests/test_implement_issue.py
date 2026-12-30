@@ -878,11 +878,12 @@ def test_dependencies_met_false_when_non_first_dep_open(monkeypatch):
     assert implement_issue.dependencies_met({"body": "Depends on: #13, #14, #9, #12"}) is False
 
 
-def test_dependencies_met_false_when_gh_fails(monkeypatch):
+def test_dependencies_met_stops_the_run_when_gh_fails(monkeypatch):
     # Regression (#470): a failed gh call used to count as "dependency met".
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
     monkeypatch.setattr(implement_issue.subprocess, "run", _fake_gh_states({"10": None}))
-    assert implement_issue.dependencies_met({"body": "Depends on: #10"}) is False
+    with pytest.raises(SystemicError, match="Dependency #10 couldn't be read.*: network error"):
+        implement_issue.dependencies_met({"body": "Depends on: #10"})
 
 
 def test_dependencies_met_false_when_dep_closed_not_planned(monkeypatch):
@@ -943,18 +944,20 @@ def test_dependencies_met_does_not_request_state_reason_json_field(monkeypatch):
     assert not any("stateReason" in part for part in captured["cmd"])
 
 
-def test_dependencies_met_logs_gh_stderr_on_failure(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "stderr", ["gh: Not Found (HTTP 404)\n", "gh: This issue was deleted (HTTP 410)\n"]
+)
+def test_dependency_that_does_not_exist_is_unmet(monkeypatch, caplog, stderr):
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
 
     def fake_run(cmd, **kwargs):
-        stderr = 'Unknown JSON field: "stateReason"\n'
         return type("R", (), {"returncode": 1, "stdout": "", "stderr": stderr})()
 
     monkeypatch.setattr(implement_issue.subprocess, "run", fake_run)
     with caplog.at_level(logging.WARNING):
         assert implement_issue.dependencies_met({"body": "Depends on: #10"}) is False
 
-    assert 'Unknown JSON field: "stateReason"' in caplog.text
+    assert stderr.strip() in caplog.text
     assert "#10" in caplog.text
 
 
@@ -1302,9 +1305,10 @@ def test_verify_implementation_timeout_kills_test_process(monkeypatch, orphan_pr
         _test_cfg(verify_cmd=orphan_probe.command("grandchild"), test_timeout=2, lint_command=""),
     )
 
-    with pytest.raises(subprocess.TimeoutExpired):
-        implement_issue.verify_implementation("branch", repo_dir=tmp_path)
+    valid, errors = implement_issue.verify_implementation("branch", repo_dir=tmp_path)
 
+    assert valid is False
+    assert "stopped after 2 seconds" in errors and "test_timeout" in errors
     assert orphan_probe.alive() == []
 
 
@@ -2851,12 +2855,13 @@ def test_implement_targeted_issue_aborts_on_unmet_deps(monkeypatch, capsys):
     assert "dependencies not met" in capsys.readouterr().out
 
 
-def test_implement_targeted_issue_aborts_when_fetch_fails(monkeypatch, capsys):
+def test_implement_targeted_issue_aborts_when_fetch_fails(monkeypatch):
     monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
-    monkeypatch.setattr(implement_issue, "get_issue_by_number", lambda n: None)
+    failed = subprocess.CompletedProcess([], 1, "", "error connecting to api.github.com")
+    monkeypatch.setattr(implement_issue.subprocess, "run", lambda *a, **kw: failed)
 
-    assert implement_targeted_issue(28) is False
-    assert "could not fetch issue" in capsys.readouterr().out
+    with pytest.raises(SystemicError, match="#28: could not fetch issue: error connecting"):
+        implement_targeted_issue(28)
 
 
 # --- main() tests ---
@@ -3058,11 +3063,10 @@ def test_main_aborts_on_systemic_failure(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(implement_issue, "implement_single_issue", fake_implement_single)
 
     implement_issue.cfg = None
-    implement_issue.main(max_issues=5)
+    with pytest.raises(SystemicError, match="git auth failed"):
+        implement_issue.main(max_issues=5)
     out = capsys.readouterr().out
     assert attempted == [10]
-    assert "Systemic failure" in out
-    assert "git auth failed" in out
     assert "Implemented 0 issue(s), 1 failed this run." in out
 
 
@@ -3105,10 +3109,10 @@ def test_main_aborts_on_systemic_after_successful_issue(monkeypatch, tmp_path, c
     monkeypatch.setattr(implement_issue, "implement_single_issue", fake_implement_single)
 
     implement_issue.cfg = None
-    implement_issue.main(max_issues=5)
+    with pytest.raises(SystemicError, match="disk full"):
+        implement_issue.main(max_issues=5)
     out = capsys.readouterr().out
     assert attempted == [10, 11]
-    assert "Systemic failure" in out
     assert "Implemented 1 issue(s), 1 failed this run." in out
 
 
@@ -3142,7 +3146,8 @@ def test_main_releases_lock_on_systemic_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(implement_issue, "implement_single_issue", fake_implement_single)
 
     implement_issue.cfg = None
-    implement_issue.main(max_issues=5)
+    with pytest.raises(SystemicError, match="auth error"):
+        implement_issue.main(max_issues=5)
     lock_path = tmp_path / ".autoloop.lock"
     assert not lock_path.exists()
 
@@ -3512,7 +3517,7 @@ def test_main_batch_prints_skipped_issue_once(monkeypatch, tmp_path, capsys):
     ("reply", "reason"),
     [
         (_pr_reply(_closing_pr(fork=True)), "open pull request #77"),
-        *((reply, "could not check for open pull requests") for reply in FAILED_LOOKUPS.values()),
+        *((reply, implement_issue.LOOKUP_FAILED) for reply in FAILED_LOOKUPS.values()),
     ],
     ids=["open-pr", *FAILED_LOOKUPS],
 )
@@ -3522,9 +3527,13 @@ def test_main_issue_flag_changes_nothing_when_blocked(monkeypatch, tmp_path, cap
     pruned = []
     monkeypatch.setattr(implement_issue, "prune", lambda ctx, cfg: pruned.append(ctx))
 
-    implement_issue.main(issue=42)
-
-    out = capsys.readouterr().out
+    if reason == implement_issue.LOOKUP_FAILED:
+        with pytest.raises(SystemicError) as error:
+            implement_issue.main(issue=42)
+        out = str(error.value)
+    else:
+        implement_issue.main(issue=42)
+        out = capsys.readouterr().out
     assert built == pruned == []
     # RepoContext reads the remote URL to find its data dir; nothing else may run.
     commands = [cmd[:3] for cmd in calls if cmd[:3] != ["git", "remote", "get-url"]]
@@ -3940,7 +3949,6 @@ def test_empty_branch_diagnostic_content():
     assert "No changes were produced" in EMPTY_BRANCH_DIAGNOSTIC
     assert "Missing .claude/settings.json permissions" in EMPTY_BRANCH_DIAGNOSTIC
     assert "active Claude Code session" in EMPTY_BRANCH_DIAGNOSTIC
-    assert "inner claude invocation failed to start" in EMPTY_BRANCH_DIAGNOSTIC
 
 
 # --- detect_active_claude_session tests ---

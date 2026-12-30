@@ -50,12 +50,22 @@ The next build of the issue starts from the default branch again. Before that, i
 
 [`autoloop prune`](commands.md) lists these branches under "Needs human review". It deletes one when the issue is closed and the newest commit is more than 30 days old. To keep the code longer, rename the branch so that its name doesn't start with `autoloop/`. Branches that you made yourself are not deleted by this rule.
 
+### If Claude or GitHub can't be reached
+
+This says nothing about the issue: maybe your usage limit is reached, a login has expired, or GitHub is down. So the whole run stops. No other issue is tried, the last line of the output starts with `Run stopped:` and gives the reason, and the exit code is 1. A call that only takes too long is still treated as a failed build.
+
+- **While an issue is built,** also if the push or the creation of the pull request fails: the issue is `ready` again, without `needs-human`, and the next run builds it again. Unfinished work isn't reviewed or pushed. It is kept like [the code of a failed build](#if-a-build-fails). If the labels can't be changed because GitHub is down, the output has the command for later.
+- **If GitHub doesn't say whether it opened the pull request:** nothing is deleted, and the issue gets `in-review`. Look on GitHub. If there is no pull request, open one from the branch, or label the issue `ready`.
+- **When this stops the same issue three times in a row,** the issue gets `needs-human`, with the reason in a comment, because the issue itself may be the cause. Any other build of the issue in between starts the count again.
+- **After the pull request was opened,** with `--auto-fix`: the pull request stays as it is, and the issue keeps `in-review`. Run `autoloop review-pr` on it later.
+- **When the ready issues, or the state of an issue they depend on, can't be read,** nothing more is built.
+
 ### If someone else is already on it
 
 Just before building an issue, implement asks GitHub whether an open PR already closes it, for example with `Fixes #42` in the PR description. Autoloop's own PR, from an `autoloop/42-…` branch in the same repo, doesn't count. Any other PR does, whether it comes from a fork or from a branch in the repo. If there is one, or if GitHub can't be asked:
 
 - A batch run prints the reason and goes on to the next ready issue. The skipped issue keeps its labels and doesn't count toward `--max-issues` or as a failure.
-- `--issue N` prints the reason and stops without changing anything on GitHub. Add `--ignore-open-prs` to skip the check and build anyway. The flag only works with `--issue`.
+- `--issue N` prints the reason and stops without changing anything on GitHub. If GitHub can't be asked, the exit code is 1. Add `--ignore-open-prs` to skip the check and build anyway. The flag only works with `--issue`.
 
 ### Ask for a design first
 

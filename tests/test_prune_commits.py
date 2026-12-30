@@ -12,7 +12,7 @@ import pytest
 
 from autoloop import implement_issue, prune
 from autoloop.cli import review_pr
-from autoloop.config import AutoLoopConfig, RepoContext
+from autoloop.config import AutoLoopConfig, RepoContext, SystemicError
 from autoloop.unfinished import mark_unfinished
 
 BRANCH = "autoloop/7-greet-the-fox"
@@ -265,7 +265,8 @@ class TestReviewPr:
 
     def _review(self, world):
         world.leave()
-        assert review_pr(5, world.cfg, repo_dir=world.repo, ctx=world.ctx)["success"] is False
+        with pytest.raises(SystemicError, match="stop here"):
+            review_pr(5, world.cfg, repo_dir=world.repo, ctx=world.ctx)
 
     def _others(self, world) -> list[str]:
         names = _git(world.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads")
@@ -313,5 +314,6 @@ class TestReviewPr:
         world.pr("1" * 40)
         world.prs[0]["headRefName"] = "main"
         self_tip = world.tip("main")
-        assert review_pr(5, world.cfg, repo_dir=world.repo, ctx=world.ctx)["success"] is False
+        with pytest.raises(SystemicError, match="stop here"):
+            review_pr(5, world.cfg, repo_dir=world.repo, ctx=world.ctx)
         assert world.tip("main") == self_tip == local

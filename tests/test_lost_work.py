@@ -749,7 +749,7 @@ def test_locked_worktree_fails_only_its_own_issue(world, monkeypatch, capsys, re
     assert "Implemented 1 issue(s), 1 failed" in out
     assert world.branches()[BRANCH] == first
     assert "autoloop/43-feat-feed-the-fox" in world.branches()
-    [comment] = [c for c in world.gh_calls if c[:4] == ["gh", "issue", "comment", "42"]][1:]
+    [comment] = [c for c in world.gh_calls if c[:4] == ["gh", "issue", "comment", "42"]]
     assert "was not built" in comment[-1] and "git worktree unlock" in comment[-1]
     edits = [c for c in world.gh_calls if c[:4] == ["gh", "issue", "edit", "42"]]
     assert "needs-human" in edits[-1]

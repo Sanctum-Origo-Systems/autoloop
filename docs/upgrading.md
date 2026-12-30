@@ -88,6 +88,8 @@ The notes below explain what changed in each release. `autoloop upgrade` does th
 
 Unless a repo sets `isolation`, builds, `review-pr` and `fix-pr` now run in a separate folder, so an agent's `git add -A` no longer picks up your private files. If your tests need ignored files such as `.env` in the folder, set `isolation = "off"` under `[implement]` in `autoloop.toml`, and read [what that doesn't protect](how-it-works.md#builds-in-your-own-checkout). In a Node project, add `"Bash(npm ci)"` and `"Bash(npm install)"` to `permissions.allow` in `.claude/settings.json`, so that agents can install the packages there. A build no longer updates your checkout, so a scheduled job has to run `git pull --ff-only` first: see [Running on a schedule](scheduling.md#with-systemd-timers-linux-vps).
 
+If Claude or GitHub can't be reached, `autoloop implement` now stops with exit code 1, and the issue stays `ready`. Before, it gave one issue after another `needs-human`. If you have such issues, take the label off. See [If Claude or GitHub can't be reached](how-it-works.md#if-claude-or-github-cant-be-reached).
+
 ### v0.31.0
 
 Install it, then run `autoloop upgrade` in each repo. It raises the version pins, and updates the two jobs in `autoloop-cleanup.yml` that run after a merge. There is no setting to change.

@@ -28,6 +28,8 @@ Runs the review stage on an existing PR without merging:
 4. Posts findings as a PR comment. A passing review's comment includes the reviewer's one-line summary. Every failure comment starts with the hidden marker `<!-- autoloop:review-pr-failed -->`; the auto-fix loop falls back to it for the latest review findings when `review-pr --json` returns none, and ignores Fix-PR comments.
 5. Applies the `needs-human` label if either gate or review fails
 
+If Claude or GitHub can't be reached, there is no review: the PR gets no comment and no label, the reason is on stderr, and the exit code is 1. The same goes for `fix-pr` when its call of Claude fails.
+
 The reviewer's verdict JSON is accepted bare, in a fenced code block, or after prose or code. `--json` prints the full result (success, cost, tokens and `findings`) to stdout. `--findings-json` prints only `{"success": ..., "findings": [...]}`, where `findings` is the reviewer's list of issues (`[]` when there are none). Without either flag, nothing is printed to stdout.
 
 Use this to get automated review feedback on PRs that were opened manually. The command never merges — you always make the final call.

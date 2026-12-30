@@ -14,6 +14,7 @@ import logging
 import os
 import platform
 import re
+import shlex
 import stat
 import subprocess
 import tempfile
@@ -26,8 +27,10 @@ from pathlib import Path
 
 from autoloop.claude_runner import ClaudeResult, run_claude
 from autoloop.config import (
+    RUN_STOPPED,
     AutoLoopConfig,
     RepoContext,
+    SystemicError,
     default_branch_name,
     default_branch_ref,
     load_config,
@@ -87,6 +90,7 @@ from autoloop.prune import (
     set_aside_build,
 )
 from autoloop.redact import clean_output, code_block, publishable
+from autoloop.repo_pr import RepoPRError, _find_open_pr
 from autoloop.review_queue import (
     parse_dependency_numbers,
     refresh_review_queue,
@@ -106,17 +110,20 @@ from autoloop.unsaved import GitUnclearError, describe_names, describe_unsaved, 
 cfg = None
 
 
-class SystemicError(Exception):
-    """Environment-wide failure that should abort the entire run.
+# After this many builds in a row that a failed call stopped, the issue itself may be the reason.
+MAX_STOPPED_BUILDS = 3
+STOPPED_RUN_TYPE = "stopped"  # in the run history; eval counts only "implement"
 
-    Raised by implement_single_issue when the failure is not issue-specific
-    (e.g. auth/CLI errors, disk/network errors) so the caller can distinguish
-    from non-systemic failures (returned as False) and skip to the next issue.
-    """
+
+class UnclearPRError(SystemicError):
+    """GitHub may have opened the pull request, and can't be asked."""
 
 
 class OpenPRLookupError(Exception):
     """GitHub could not say which open pull requests close an issue."""
+
+
+LOOKUP_FAILED = "could not check for open pull requests"
 
 
 EMPTY_BRANCH_DIAGNOSTIC = """\
@@ -124,8 +131,7 @@ No changes were produced by the implementation agent.
 This usually means the agent could not act, not that the code is wrong.
 Likely causes:
  1. Missing .claude/settings.json permissions (run: autoloop init to scaffold)
- 2. An active Claude Code session in this directory (close it or run elsewhere)
- 3. The inner claude invocation failed to start (check claude CLI auth)"""
+ 2. An active Claude Code session in this directory (close it or run elsewhere)"""
 
 NOTHING_COMMITTED_DIAGNOSTIC = """\
 The implementation agent changed files, but committed nothing.
@@ -714,6 +720,13 @@ def select_top_issue(issues: list[dict]) -> dict | None:
     return best_sub or best_standalone
 
 
+def stop_if_failed(result: subprocess.CompletedProcess, what: str) -> None:
+    """Stop the run with *what* and the error text if this `gh` or `git` command failed."""
+    if result.returncode != 0:
+        reason = clean_output(result.stderr or "").strip()[-1000:]
+        raise SystemicError(f"{what}: {reason or f'exit code {result.returncode}'}")
+
+
 # Labels that keep a ready issue out of batch runs: it waits for a human, or an outside
 # contributor is working on it.
 PARKED_LABELS = frozenset({"needs-human", "needs-design", "external"})
@@ -744,8 +757,7 @@ def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dic
         capture_output=True,
         text=True,
     )
-    if result.returncode != 0:
-        return None
+    stop_if_failed(result, "The ready issues couldn't be read from GitHub")
     candidates = [
         issue
         for issue in json.loads(result.stdout)
@@ -755,7 +767,7 @@ def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dic
     return select_top_issue(candidates)
 
 
-def get_issue_by_number(number: int) -> dict | None:
+def get_issue_by_number(number: int) -> dict:
     """Fetch a specific issue by number, ignoring labels and story points."""
     result = subprocess.run(
         [
@@ -771,8 +783,7 @@ def get_issue_by_number(number: int) -> dict | None:
         capture_output=True,
         text=True,
     )
-    if result.returncode != 0:
-        return None
+    stop_if_failed(result, f"#{number}: could not fetch issue")
     return json.loads(result.stdout)
 
 
@@ -791,6 +802,9 @@ def dependencies_met(issue: dict) -> bool:
             text=True,
         )
         if result.returncode != 0:
+            # A wrong number or a deleted issue is no reason to stop the run.
+            if not re.search(r"HTTP 4(04|10)", result.stderr or ""):
+                stop_if_failed(result, f"Dependency #{dep_num} couldn't be read from GitHub")
             logging.warning(
                 "Could not check dependency #%s (gh exit %s): %s; treating as unmet",
                 dep_num,
@@ -854,7 +868,7 @@ def fetch_blocking_prs(number: int) -> list[dict]:
     except OSError as exc:
         raise OpenPRLookupError(f"could not run gh: {exc}") from exc
     if result.returncode != 0:
-        detail = " ".join((result.stderr or "").split())
+        detail = " ".join(clean_output(result.stderr or "").split())
         raise OpenPRLookupError(f"gh exit {result.returncode}: {detail}")
     try:
         reply = json.loads(result.stdout)
@@ -885,7 +899,7 @@ def open_pr_block_reason(number: int) -> str | None:
     try:
         prs = fetch_blocking_prs(number)
     except OpenPRLookupError as exc:
-        return f"could not check for open pull requests ({exc})"
+        return f"{LOOKUP_FAILED} ({exc})"
     if not prs:
         return None
     named = ", ".join(f"#{pr.get('number')} ({pr.get('url')})" for pr in prs)
@@ -893,11 +907,17 @@ def open_pr_block_reason(number: int) -> str | None:
 
 
 def targeted_issue_blocked(number: int) -> bool:
-    """Check open PRs for `implement --issue N`, printing the reason if the run must stop."""
+    """Check open PRs for `implement --issue N`, printing the reason if the run must stop.
+
+    Raises SystemicError if GitHub can't say.
+    """
     reason = open_pr_block_reason(number)
     if reason is None:
         return False
-    print(f"#{number}: {reason}, aborting. Use --ignore-open-prs to build it anyway.")
+    message = f"#{number}: {reason}, aborting. Use --ignore-open-prs to build it anyway."
+    if reason.startswith(LOOKUP_FAILED):
+        raise SystemicError(message)
+    print(message)
     return True
 
 
@@ -1123,7 +1143,10 @@ def design_issue(issue: dict, repo_dir: Path | None = None) -> str:
         body=issue.get("body", "") or "",
         conventions=claude_md,
     )
-    return run_claude(prompt, cfg.impl_model, cfg.impl_timeout, repo_dir=repo_dir).text
+    result = run_claude(prompt, cfg.impl_model, cfg.impl_timeout, repo_dir=repo_dir)
+    if result.error:
+        raise SystemicError(result.error)
+    return result.text
 
 
 def design_required(issue: dict, require_design: bool = False) -> bool:
@@ -1147,8 +1170,7 @@ def has_design_comment(number: int) -> bool:
         capture_output=True,
         text=True,
     )
-    if result.returncode != 0:
-        return False
+    stop_if_failed(result, f"The comments of #{number} couldn't be read from GitHub")
     data = json.loads(result.stdout)
     return any(DESIGN_COMMENT_MARKER in c.get("body", "") for c in data.get("comments", []))
 
@@ -1604,7 +1626,7 @@ def has_issue_to_build(number: int | None = None) -> bool:
     """
     if number is not None:
         issue = get_issue_by_number(number)
-        return issue is not None and not _is_protected(issue) and dependencies_met(issue)
+        return not _is_protected(issue) and dependencies_met(issue)
 
     def is_buildable(issue: dict) -> bool:
         return not _is_protected(issue) and open_pr_block_reason(issue["number"]) is None
@@ -1969,13 +1991,19 @@ def verify_implementation(
         text=True,
         cwd=cwd,
     )
-    tests = run_shell(
-        cfg.verify_cmd,
-        capture_output=True,
-        text=True,
-        cwd=cwd,
-        timeout=cfg.test_timeout,
-    )
+    try:
+        tests = run_shell(
+            cfg.verify_cmd,
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            timeout=cfg.test_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return False, (
+            f"Tests took too long: `{cfg.verify_cmd}` was stopped after {cfg.test_timeout} seconds."
+            " If they need more time, raise test_timeout in autoloop.toml."
+        )
     # npm and jest write errors to stderr. It goes first, because the end of stdout says the most.
     output = (tests.stderr or "") + (tests.stdout or "")
     if cfg.lint_command:
@@ -2205,7 +2233,7 @@ def review_implementation(
     else:
         approved, feedback = parse_review_response(result.text)
 
-    if cfg.jev_mode == "shadow":
+    if cfg.jev_mode == "shadow" and not result.error:
         from autoloop.jev import should_auto_merge
         from autoloop.jev_log import log_decision
 
@@ -2565,7 +2593,10 @@ def create_pr(
     repo_dir: Path | None = None,
     permission_denials: list[str] | None = None,
 ) -> int | None:
-    """Create PR with conventional format. Returns PR number or None."""
+    """Create PR with conventional format. Returns its number, or None if `gh` didn't name it.
+
+    Raises SystemicError if there is no PR, and UnclearPRError if GitHub can't say.
+    """
     issue_type = detect_issue_type(issue.get("body", ""), issue.get("title", ""))
     clean_title = strip_type_prefix(issue["title"])[:60]
     title = f"{issue_type}: {clean_title} (#{issue['number']})"
@@ -2601,11 +2632,59 @@ def create_pr(
         text=True,
         cwd=repo_dir,
     )
-    if result.returncode == 0 and result.stdout.strip():
-        match = re.search(r"/pull/(\d+)", result.stdout.strip())
-        if match:
-            return int(match.group(1))
-    return None
+    url = result.stdout
+    if result.returncode != 0:
+        # It also fails if GitHub opened the PR and only the answer got lost.
+        try:
+            url = _find_open_pr(cfg, branch, repo_dir)
+        except RepoPRError as exc:
+            raise UnclearPRError(
+                f"GitHub didn't say whether it opened a pull request for #{issue['number']}. The "
+                f"branch {branch} stays there, and the issue stays in `in-review`. If there is no "
+                "pull request, open one from the branch, or label the issue `ready` to build it "
+                f"again. {clean_output(str(exc))}"
+            ) from exc
+        if not url:
+            stop_if_failed(result, "The pull request couldn't be created")
+    match = re.search(r"/pull/(\d+)", url)
+    return int(match.group(1)) if match else None
+
+
+def count_stopped_builds(number: int, ctx: RepoContext) -> int:
+    """Count the latest builds of the issue that a failed call stopped, up to any other build."""
+    from autoloop.jev_log import load_run_history
+
+    types = [
+        run.get("type")
+        for run in reversed(load_run_history(ctx))
+        if run.get("issue") == number and run.get("type") in ("implement", STOPPED_RUN_TYPE)
+    ]
+    return (types + ["implement"]).index("implement")
+
+
+def change_labels(number: int, *options: str) -> None:
+    """Change the issue's labels. If that fails, print the command for later."""
+    command = ["gh", "issue", "edit", str(number), "--repo", cfg.repo, *options]
+    if subprocess.run(command).returncode != 0:
+        print(f"  The labels of #{number} couldn't be changed. When GitHub can be reached, run:")
+        print(f"  {shlex.join(command)}")
+
+
+def label_unbuilt_issue(number: int, stopped: str, attempt: int, ctx: RepoContext) -> None:
+    """Label an issue that got no PR `ready` again, and `needs-human`.
+
+    If a failed call *stopped* the build, a person is only needed after several of those in a row.
+    """
+    labels = ["--remove-label", "in-progress", "--add-label", "ready"]
+    stops = count_stopped_builds(number, ctx) + 1 if stopped else 0
+    # Not at each one after the third: once a person took the label off, it gets three more tries.
+    if stops % MAX_STOPPED_BUILDS == 0:
+        labels += ["--add-label", "needs-human"]
+        if stopped:
+            reason = f"The last {stops} builds of this issue were stopped by a failed call."
+            print(f"  {reason} Labeling needs-human.")
+            post_attempt_failure(number, attempt, f"{reason} {stopped}")
+    change_labels(number, *labels)
 
 
 def find_unblocked_issues() -> Iterator[dict]:
@@ -2703,20 +2782,7 @@ def post_in_progress_comment(number: int):
 
 def label_in_review(number: int):
     """Move issue from in-progress to in-review."""
-    subprocess.run(
-        [
-            "gh",
-            "issue",
-            "edit",
-            str(number),
-            "--repo",
-            cfg.repo,
-            "--remove-label",
-            "in-progress",
-            "--add-label",
-            "in-review",
-        ],
-    )
+    change_labels(number, "--remove-label", "in-progress", "--add-label", "in-review")
 
 
 # --- Auto-fix loop ---
@@ -2807,19 +2873,26 @@ def _get_commit_sha(ref: str, repo_dir: Path | None = None) -> str | None:
     return result.stdout.strip() or None
 
 
+def _run_autoloop(*args: str, repo_dir: Path | None) -> subprocess.CompletedProcess:
+    """Run another autoloop command. If it ended with a SystemicError, this run ends with it too."""
+    result = subprocess.run(["autoloop", *args], capture_output=True, text=True, cwd=repo_dir)
+    _, stopped, reason = (result.stderr or "").rpartition(RUN_STOPPED)
+    if stopped and result.returncode != 0:
+        raise SystemicError(reason.strip())
+    return result
+
+
 def _run_fix_pr(pr_number: int, findings: str, repo_dir: Path | None) -> None:
     """Run `autoloop fix-pr`, passing findings via a temp file that is always removed."""
-    cmd = ["autoloop", "fix-pr", str(pr_number)]
+    cmd = ["fix-pr", str(pr_number)]
     if not findings:
-        subprocess.run(cmd, capture_output=True, text=True, cwd=repo_dir)
+        _run_autoloop(*cmd, repo_dir=repo_dir)
         return
     fd, path = tempfile.mkstemp(prefix="autoloop-findings-", suffix=".md")
     try:
         with os.fdopen(fd, "w") as f:
             f.write(findings)
-        subprocess.run(
-            [*cmd, "--findings-file", path], capture_output=True, text=True, cwd=repo_dir
-        )
+        _run_autoloop(*cmd, "--findings-file", path, repo_dir=repo_dir)
     finally:
         Path(path).unlink(missing_ok=True)
 
@@ -2836,6 +2909,7 @@ def run_auto_fix_loop(
 
     Returns (passed, reviewed_sha): whether the last review passed, and the PR head commit
     it covered. reviewed_sha is None when the review didn't pass or the head is unknown.
+    Raises SystemicError, and leaves the labels alone, if Claude or GitHub can't be reached.
     """
     labels = {lbl["name"] for lbl in issue.get("labels", [])}
     if "needs-human" in labels:
@@ -2848,12 +2922,7 @@ def run_auto_fix_loop(
         is_closing_review = round_num > max_fixes
         # Read before the review: a commit pushed while it runs must not count as reviewed.
         reviewed_sha = _get_pr_head_sha(pr_number, cfg.repo)
-        review = subprocess.run(
-            ["autoloop", "review-pr", str(pr_number), "--json"],
-            capture_output=True,
-            text=True,
-            cwd=repo_dir,
-        )
+        review = _run_autoloop("review-pr", str(pr_number), "--json", repo_dir=repo_dir)
         step = "closing review" if is_closing_review else f"round {round_num}/{max_fixes}: review"
         print(f"  Auto-fix {step} {'passed' if review.returncode == 0 else 'failed'}")
 
@@ -3115,9 +3184,15 @@ def implement_single_issue(
     ctx: RepoContext | None = None,
     created_prs: list[dict] | None = None,
 ) -> bool:
-    """Implement one issue end-to-end. Returns True if PR created successfully."""
+    """Implement one issue end-to-end. Returns True if PR created successfully.
+
+    Returns False if this issue couldn't be built, and the next one can be tried. Raises
+    SystemicError if the run has to stop.
+    """
     repo_dir = ctx.repo_dir if ctx else None
     try:
+        # Run rows belong to the main checkout's data dir, never one derived from work_dir.
+        log_ctx = ctx if ctx is not None else RepoContext(Path.cwd())
         if _is_protected(issue):
             print(f"  #{issue['number']}: touches protected path, skipping.")
             subprocess.run(
@@ -3148,8 +3223,18 @@ def implement_single_issue(
         else:
             ensure_clean_main(repo_dir)
 
-        if not design_gate(issue, require_design, repo_dir=repo_dir):
-            return False
+        try:
+            if not design_gate(issue, require_design, repo_dir=repo_dir):
+                return False
+        except SystemicError as exc:
+            label_unbuilt_issue(issue["number"], str(exc), 1, log_ctx)
+            log_run(
+                *(issue["number"], False, 0, 0, 0),
+                ctx=log_ctx,
+                model=cfg.impl_model,
+                run_type=STOPPED_RUN_TYPE,
+            )
+            raise
 
         start_time = time.time()
         claude_results: list[ClaudeResult] = []
@@ -3158,22 +3243,6 @@ def implement_single_issue(
         success = False
 
         print(f"Implementing #{issue['number']}: {issue['title']}")
-
-        subprocess.run(
-            [
-                "gh",
-                "issue",
-                "edit",
-                str(issue["number"]),
-                "--repo",
-                cfg.repo,
-                "--remove-label",
-                "ready",
-                "--add-label",
-                "in-progress",
-            ],
-        )
-        post_in_progress_comment(issue["number"])
 
         own_work = earlier_files = None  # a worktree of our own has only the build's files
         # With worktree isolation, the agent and every git/gh step after branch creation
@@ -3194,10 +3263,28 @@ def implement_single_issue(
             earlier_files = own_work.files
         print(f"  Branch: {branch}")
 
+        # Only now: if git can't fetch the default branch, the issue has to stay `ready`.
+        subprocess.run(
+            [
+                "gh",
+                "issue",
+                "edit",
+                str(issue["number"]),
+                "--repo",
+                cfg.repo,
+                "--remove-label",
+                "ready",
+                "--add-label",
+                "in-progress",
+            ],
+        )
+        post_in_progress_comment(issue["number"])
+
         last_errors = None
         empty_branch_failure = False
         timeout_failure = False
         not_scored_failure = False
+        stopped = ""  # the reason, if a call of Claude or GitHub failed
         approved = False
         reviewed_sha = None
         mutation_report = None
@@ -3217,6 +3304,10 @@ def implement_single_issue(
                 print(f"  Implementation timed out after {cfg.impl_timeout}s.")
                 post_timeout_failure(issue["number"], attempt, cfg.impl_timeout)
                 timeout_failure = True
+                break
+
+            # Whatever it had already changed or committed is unfinished.
+            if stopped := result.error:
                 break
 
             if is_branch_empty(branch, work_dir):
@@ -3275,6 +3366,8 @@ def implement_single_issue(
                 issue, branch, repo_dir=work_dir, ctx=ctx
             )
             review_results.append(review_result)
+            if stopped := review_result.error:
+                break
             if not approved:
                 print(f"  Review failed:\n{feedback}")
                 last_errors = feedback
@@ -3302,11 +3395,36 @@ def implement_single_issue(
         total_cache_read = sum(r.cache_read_tokens for r in all_results)
         total_cache_creation = sum(r.cache_creation_tokens for r in all_results)
         total_all = total_input + total_cache_creation + total_cache_read + total_output
-        # Run rows belong to the main checkout's data dir, never one derived from work_dir.
-        log_ctx = ctx if ctx is not None else RepoContext(Path.cwd())
+
+        if success:
+            integrity = check_test_integrity(branch, work_dir)
+            try:
+                push = ["git", "push", "-u", "origin", branch]
+                pushed = subprocess.run(push, cwd=work_dir, capture_output=True, text=True)
+                stop_if_failed(pushed, "The branch couldn't be pushed")
+                pr_number = create_pr(
+                    issue,
+                    branch,
+                    attempts=final_attempt,
+                    duration=elapsed,
+                    cost_usd=total_cost,
+                    input_tokens=total_input,
+                    output_tokens=total_output,
+                    cache_creation_tokens=total_cache_creation,
+                    cache_read_tokens=total_cache_read,
+                    repo_dir=work_dir,
+                    permission_denials=denials,
+                )
+            except UnclearPRError as exc:
+                # A rebuild would delete the branch of the PR, so it has to look built.
+                pr_number, stopped = None, str(exc)
+            except SystemicError as exc:
+                stopped, success = str(exc), False
 
         if not success:
-            if timeout_failure:
+            if stopped:
+                print("  A call failed. Stopping the build.")
+            elif timeout_failure:
                 print("  Implementation timed out. Labeling needs-human.")
             elif empty_branch_failure:
                 what = (
@@ -3333,22 +3451,7 @@ def implement_single_issue(
                 post_attempt_failure(issue["number"], final_attempt, OWN_WORK_DIAGNOSTIC)
             else:
                 print("  All retries exhausted. Labeling needs-human.")
-            subprocess.run(
-                [
-                    "gh",
-                    "issue",
-                    "edit",
-                    str(issue["number"]),
-                    "--repo",
-                    cfg.repo,
-                    "--remove-label",
-                    "in-progress",
-                    "--add-label",
-                    "ready",
-                    "--add-label",
-                    "needs-human",
-                ],
-            )
+            label_unbuilt_issue(issue["number"], stopped, final_attempt, log_ctx)
             if use_worktree:
                 kept = cleanup_worktree_branch(ctx, work_dir, branch)
             else:
@@ -3367,27 +3470,14 @@ def implement_single_issue(
                 total_cache_creation,
                 ctx=log_ctx,
                 model=cfg.impl_model,
+                run_type=STOPPED_RUN_TYPE if stopped else "implement",
                 impl_cost_usd=impl_cost,
                 review_cost_usd=review_cost,
             )
+            if stopped:
+                raise SystemicError(stopped)
             return False
 
-        integrity = check_test_integrity(branch, work_dir)
-
-        subprocess.run(["git", "push", "-u", "origin", branch], cwd=work_dir)
-        pr_number = create_pr(
-            issue,
-            branch,
-            attempts=final_attempt,
-            duration=elapsed,
-            cost_usd=total_cost,
-            input_tokens=total_input,
-            output_tokens=total_output,
-            cache_creation_tokens=total_cache_creation,
-            cache_read_tokens=total_cache_read,
-            repo_dir=work_dir,
-            permission_denials=denials,
-        )
         if pr_number is not None:
             # From here on, the state of the PR decides what happens to the branch.
             clear_unfinished(branch, work_dir)
@@ -3400,7 +3490,8 @@ def implement_single_issue(
                 }
             )
         label_in_review(issue["number"])
-        print(f"  PR created for #{issue['number']}.")
+        if not stopped:
+            print(f"  PR created for #{issue['number']}.")
 
         if pr_number is not None and (integrity.violations or integrity.changes):
             subprocess.run(
@@ -3496,7 +3587,11 @@ def implement_single_issue(
             )
 
         if auto_fix and pr_number is not None and not approved:
-            approved, reviewed_sha = run_auto_fix_loop(pr_number, issue, cfg, repo_dir)
+            try:
+                approved, reviewed_sha = run_auto_fix_loop(pr_number, issue, cfg, repo_dir)
+            except SystemicError as exc:
+                # The PR exists, so the issue stays in review. A rebuild would delete the branch.
+                stopped = f"PR #{pr_number} is open, but its review isn't finished. {exc}"
         elif review_passed_comment:
             comment = (
                 "**Review passed:** mutation gate and semantic review both passed."
@@ -3576,7 +3671,11 @@ def implement_single_issue(
         elif use_worktree and (left := unsaved_work(work_dir)):
             print(f"  The build left {describe_unsaved(left)}. Prune keeps the worktree for it.")
 
+        if stopped:
+            raise SystemicError(stopped)
         return True
+    except SystemicError:
+        raise
     except Exception as exc:
         logging.exception("implement_single_issue failed for #%s", issue.get("number"))
         raise SystemicError(str(exc)) from exc
@@ -3594,10 +3693,6 @@ def implement_targeted_issue(
     Stops if an open PR already closes the issue, unless *ignore_open_prs* is set.
     """
     issue = get_issue_by_number(number)
-    if not issue:
-        print(f"#{number}: could not fetch issue, aborting.")
-        return False
-
     if not dependencies_met(issue):
         print(f"#{number}: dependencies not met, aborting.")
         return False
@@ -3605,10 +3700,12 @@ def implement_targeted_issue(
     if not ignore_open_prs and targeted_issue_blocked(number):
         return False
 
-    success = implement_single_issue(
-        issue, require_design=require_design, auto_fix=auto_fix, ctx=ctx
-    )
-    _refresh_review_queue_safely()
+    try:
+        success = implement_single_issue(
+            issue, require_design=require_design, auto_fix=auto_fix, ctx=ctx
+        )
+    finally:
+        _refresh_review_queue_safely()
     print(f"\nImplemented {1 if success else 0} issue(s) this run.")
     return success
 
@@ -3631,7 +3728,7 @@ def main(
 ):
     """Implement *issue*, or a batch of ready issues. *ignore_open_prs* only affects *issue*.
 
-    A batch run raises SystemExit(1) if the default branch's own tests would fail every build.
+    Raises SystemicError if a failed call of Claude or GitHub stopped the run.
     """
     global cfg
     if cfg is None:
@@ -3685,6 +3782,7 @@ def main(
         # Issues left to an open PR; they count neither toward max_issues nor as failures.
         skipped: set[int] = set()
         implemented = 0
+        stopped = None
         while len(tried) < max_issues:
             top_issue = get_top_ready_issue(exclude=tried | skipped)
             if not top_issue:
@@ -3706,7 +3804,7 @@ def main(
                     ctx=ctx,
                 )
             except SystemicError as exc:
-                print(f"Systemic failure, aborting run: {exc}")
+                stopped = exc
                 break
 
             if success:
@@ -3715,6 +3813,8 @@ def main(
         _refresh_review_queue_safely()
 
         print(f"\nImplemented {implemented} issue(s), {len(tried) - implemented} failed this run.")
+        if stopped:
+            raise stopped
     finally:
         release_lock(ctx.repo_dir)
 

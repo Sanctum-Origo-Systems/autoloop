@@ -409,9 +409,8 @@ def test_batch_run_with_nothing_to_build_skips_the_check(
         (_issue(42), True, True),
         (_issue(42), False, False),
         (_issue(42, body="**File:** `autoloop/config.py`"), True, False),
-        (None, True, False),
     ],
-    ids=["builds", "dependency", "protected", "not-found"],
+    ids=["builds", "dependency", "protected"],
 )
 @worktree_only
 def test_targeted_issue_that_cannot_be_built(checked, monkeypatch, issue, met, expected):

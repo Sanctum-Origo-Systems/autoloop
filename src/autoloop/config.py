@@ -227,6 +227,18 @@ class RepoConfigError(ValueError):
     """`repo` is missing or isn't owner/name. The message tells the user what to do."""
 
 
+# In the output of a command that ended with a SystemicError, this comes before the reason.
+RUN_STOPPED = "Run stopped: "
+
+
+class SystemicError(Exception):
+    """The whole run has to stop, for example because Claude or GitHub can't be reached.
+
+    It isn't about one issue, so no other issue is tried. The message is the reason. The command
+    ends with it and exit code 1.
+    """
+
+
 def repo_problem(repo: object) -> str:
     """Return what is wrong with *repo* as the config's `repo`, or "" if it is owner/name."""
     if repo is None or repo == "":
@@ -238,11 +250,18 @@ def repo_problem(repo: object) -> str:
 
 @contextmanager
 def exit_on_config_error() -> Iterator[None]:
-    """End the command with exit code 1 and only the message if there is no usable config."""
+    """End the command with exit code 1 and only the message if there is no usable config.
+
+    The same goes for a SystemicError.
+    """
     try:
         yield
     except (ConfigNotFoundError, RepoConfigError) as exc:
         print(exc, file=sys.stderr)
+        sys.exit(1)
+    except SystemicError as exc:
+        sys.stdout.flush()  # so that the reason comes last in a log with both
+        print(f"{RUN_STOPPED}{exc}", file=sys.stderr)
         sys.exit(1)
 
 
