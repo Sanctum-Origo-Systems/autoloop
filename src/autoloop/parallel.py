@@ -52,13 +52,15 @@ _CHILD = "from autoloop.parallel import build_in_child; build_in_child()"
 
 # --- Which issues go together ---
 
+# Up to the next heading that isn't a subheading.
 _FILES_SECTION = re.compile(
-    r"^#+[ \t]*Files to Modify[ \t]*:?[ \t]*$(.*?)(?=^#|\Z)",
+    r"^(#+)[ \t]*Files to Modify[ \t]*:?[ \t]*$(?P<list>.*?)(?=^(?!\1#)#|\Z)",
     re.IGNORECASE | re.MULTILINE | re.DOTALL,
 )
 _NO_FILE = {"?", "n/a", "none", "tbd", "unknown"}
+# Any change of one of these can break or change the other build.
 _SHARED_FILE = re.compile(
-    r"(.*/)?(pyproject\.toml|[^/]*\.lockb?|[^/]*[-.]lock\.(json|ya?ml)|npm-shrinkwrap\.json|go\.sum)"
+    r"(.*/)?(pyproject\.toml|[^/]*[-.]lock(b|file|\.\w+)?|npm-shrinkwrap\.json|go\.sum)"
 )
 
 
@@ -71,21 +73,23 @@ def _to_path(name: str) -> str:
 
 
 def list_files(issue: dict) -> set[str]:
-    """Return the paths under `Files to Modify`, in lower case. Empty if any line there has none.
+    """Return the paths under `Files to Modify`, in lower case. Empty if a line isn't clear.
 
-    A word that is taken for a path does no harm: the issue then only waits for others more often.
+    A line has one path, or starts with one. A later word that is taken for a path does no harm:
+    the issue then only waits for others more often.
     """
     # GitHub's editor ends lines with \r\n.
     body = strip_markdown_code((issue.get("body") or "").replace("\r\n", "\n"))
     paths: set[str] = set()
-    for section in _FILES_SECTION.findall(body):
-        for line in filter(None, map(str.strip, section.splitlines())):
-            text = re.sub(r"^([-*+]|\d+[.)])\s+", "", line).casefold()
+    for section in _FILES_SECTION.finditer(body):
+        for line in filter(None, map(str.strip, section["list"].splitlines())):
+            text = re.sub(r"^([-*+]|\d+[.)])\s+(\[.\]\s+)?", "", line).casefold()
             words = [word for word in re.split(r"[\s,;()\[\]<>\"'`]+", text) if word]
-            if len(words) > 1:  # there can be a remark next to the path
-                words = [word for word in words if re.search(r"/|\.\w", word)]
-            found = {_to_path(word) for word in words} - _NO_FILE
-            if not found or "://" in line:
+            if len(words) == 1:
+                found = {_to_path(words[0])} - _NO_FILE
+            else:
+                found = {_to_path(word) for word in words if re.search(r"/|\.\w", word)}
+            if not found or _to_path(words[0]) not in found or "://" in line:
                 return set()
             paths |= found
     return paths
@@ -126,8 +130,10 @@ def _depends_on(issue: dict, number: int, known: dict[int, list[int]]) -> bool:
 
 def can_build_beside(issue: dict, others: list[dict], known: dict[int, list[int]]) -> bool:
     """True if *issue* can be built at the same time as all of the *others*."""
+    if not others:
+        return True
     lists = [list_files(i) for i in (issue, *others)]
-    if others and not all(paths and not any(map(_SHARED_FILE.fullmatch, paths)) for paths in lists):
+    if not all(paths and not any(map(_SHARED_FILE.fullmatch, paths)) for paths in lists):
         return False
     return not any(
         _overlap(lists[0], paths)

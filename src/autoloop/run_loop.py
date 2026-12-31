@@ -315,18 +315,19 @@ class _Run:
         self.ctx, self.cfg, self.options = ctx, cfg, options
         self.max_parallel = max_parallel
         self.id = uuid.uuid4().hex
-        self.issues: list[int] = []  # the ones that are being built
+        self.issues: dict[int, str] = {}  # the ones that are being built, and since when
         self.stop_time = ""
         self.built: set[int] = set()  # the issues that got a pull request
         self.latest: dict[int, bool | None] = {}  # the outcome of the last build
         self.put_aside: set[int] = set()  # the issues that need a person before a build
         self.unsettled: set[int] = set()
 
-    def set_issues(self, numbers: list[int]) -> None:
+    def set_issues(self, issues: dict[int, str]) -> None:
         """Remember what is being built, also for `--stop` in another terminal."""
-        self.issues = numbers
-        state = {"id": self.id, "pid": os.getpid(), "issues": numbers, "since": _now()}
-        _write(_run_file(self.ctx), {**state, "issue": numbers[0] if numbers else None})
+        self.issues = issues
+        first, since = next(iter(issues.items()), (None, _now()))
+        state = {"id": self.id, "pid": os.getpid(), "issue": first, "since": since}
+        _write(_run_file(self.ctx), {**state, "issues": list(issues)})
 
     def on_ctrl_c(self) -> None:
         self.stop_time = _now()
@@ -364,14 +365,14 @@ class _Run:
             self.unsettled.remove(number)
 
     def before_build(self, number: int) -> bool:
-        self.set_issues([*self.issues, number])  # first: see `request_stop`
+        self.set_issues({**self.issues, number: _now()})  # first: see `request_stop`
         if self.is_stopped():
             self.after_build(number)
             return False
         return True
 
     def after_build(self, number: int) -> None:
-        self.set_issues([n for n in self.issues if n != number])
+        self.set_issues({n: since for n, since in self.issues.items() if n != number})
 
     def build(self, exclude: set[int], is_retry: bool) -> impl.BatchResult:
         """Build one issue, or up to `max_parallel` at the same time, from the newest default branch.
@@ -393,7 +394,7 @@ class _Run:
                 **self.options,
             )
         finally:
-            self.set_issues([])
+            self.set_issues({})
         self.latest = {} if result.stopped else result.outcomes
         for number, is_built in result.outcomes.items():
             stop = result.stops.get(number)
@@ -505,7 +506,7 @@ def run(
             code, reason = 1, "an unknown error"
             try:
                 _end_file(ctx).unlink(missing_ok=True)
-                this.set_issues([])
+                this.set_issues({})
                 code, reason = this.work()
             except Interrupted as exc:
                 code, reason = exc.code, f"stopped at once by {exc.signal_name}"

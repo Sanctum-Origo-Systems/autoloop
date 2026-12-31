@@ -1281,8 +1281,9 @@ def test_options_are_passed_on(monkeypatch, tmp_path):
     monkeypatch.setattr(run_loop, "run", run)
     monkeypatch.chdir(tmp_path)
     argv = ["autoloop", "run", "--auto-fix", "--require-design", "--max-pr-review-rounds", "5"]
+    argv += ["--max-parallel", "2"]
     monkeypatch.setattr("sys.argv", argv)
     with pytest.raises(SystemExit) as ended:
         main()
     assert ended.value.code == 1
-    assert seen == {"auto_fix": True, "require_design": True, "rounds": 5}
+    assert seen == {"auto_fix": True, "require_design": True, "rounds": 5, "max_parallel": 2}

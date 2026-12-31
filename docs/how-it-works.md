@@ -43,6 +43,7 @@ autoloop implement              # implements the top ready issue
 autoloop implement --issue 42   # implements a specific issue
 autoloop implement --issue 42 --ignore-open-prs  # even if an open PR already closes it
 autoloop implement --max-issues 5  # attempts up to 5 issues in sequence, each once
+autoloop implement --max-issues 5 --max-parallel 2  # the same, with up to 2 at the same time
 ```
 
 For each issue, autoloop:
@@ -110,6 +111,31 @@ Just before building an issue, implement asks GitHub whether an open PR already 
 
 Put the label `design-required` on an issue, or run `autoloop implement --require-design`. autoloop then writes a design as a comment on the issue, adds `needs-design` and stops. Read the design, remove `needs-design` if you agree, and the next run builds it.
 
+### Build several issues at the same time
+
+`--max-parallel N` for `implement` and `run` builds up to N issues at once. The default is 1. Without `--max-issues`, `implement --max-parallel N` attempts up to N issues. It needs [worktree isolation](#worktree-isolation). Without that, autoloop says so and builds one issue at a time.
+
+Two issues are built at the same time only if all of this is true:
+
+- Neither depends on the other, also not through a third issue.
+- Both have a section `Files to Modify` with one path per line. An issue without that section, with `Unknown`, or with a line that doesn't start with a path is built alone.
+- No path is in both lists. A folder stands for everything in it.
+- Neither list has `pyproject.toml` or a lock file such as `uv.lock` or `package-lock.json`.
+
+The issues start in the usual order. If the next one can't be built beside a running one, it waits, and so do all after it.
+
+- **An agent can change files that aren't in the list.** If two builds that ran at the same time changed the same file, a comment on the later pull request names the other one and the file.
+- **Only one mutation check runs at a time** on your machine, also if the builds are in different repos. Normal test runs don't wait for each other. Waiting counts as "other" in the [times](#where-the-time-goes), and never towards a time limit.
+- **Stay at 1 on a small machine.** Two agents and two test runs need about twice the memory. If one run of your tests already uses all processor cores, two at once can be slow enough to reach `test_timeout`.
+- **Output:** each line of a build starts with the number of its issue, for example `#42 | `. `autoloop status` shows all builds.
+- **If Claude or GitHub can't be reached in one build,** no other one starts, and those that are running finish.
+- **Ctrl-C and `kill`** end all builds in the same way as [a single one](#if-you-stop-a-build). A build can't ask you for a password, so `git push` has to work without one.
+- **After `kill -9` of autoloop itself,** its builds go on and finish. Until then, `implement` and `run` start nothing in this checkout and name the builds. If only one build is killed, for example because the memory is full, autoloop ends its agent and tests, labels the issue `ready` again and counts the build as failed. The other builds go on.
+
+#### Two pull requests that only fail together
+
+Two pull requests can each pass their tests and still break the default branch once both are merged, even if they share no file. This isn't special to parallel builds: it can happen with any two open pull requests. GitHub can prevent it. In the rules for your default branch, require the status checks to pass, and require branches to be up to date before merging. If your plan has the merge queue, it does the updating for you. Your CI workflow then also needs the trigger `merge_group`. If GitHub refuses to merge a pull request because its branch is behind, [auto-merge](auto-merge.md) leaves it open for you.
+
 ## Build until nothing is left
 
 ```bash
@@ -117,20 +143,21 @@ autoloop run --auto-fix   # builds one issue after another, until nothing is lef
 autoloop run --stop       # from another terminal: finish the current build, then end
 ```
 
-If issues [depend on each other](writing-issues.md#put-issues-in-order), `autoloop implement` stops after the first ones, because the rest waits until you merge their pull requests. `autoloop run` waits for the merge and goes on by itself. It takes the options `--auto-fix`, `--max-pr-review-rounds` and `--require-design` of `implement`, and builds each issue in the same way, from the newest default branch on GitHub. After each build it decides:
+If issues [depend on each other](writing-issues.md#put-issues-in-order), `autoloop implement` stops after the first ones, because the rest waits until you merge their pull requests. `autoloop run` waits for the merge and goes on by itself. It takes the options `--auto-fix`, `--max-pr-review-rounds`, `--require-design` and `--max-parallel` of `implement`, and builds each issue in the same way, from the newest default branch on GitHub. After each build it decides:
 
 | What it finds | What it does |
 |---|---|
 | An issue can be built | Builds it |
 | Nothing can be built, but a pull request of autoloop is open, or an issue waits for another one that is open or for someone's pull request | Waits, and looks again every 5 minutes. It says once what it waits for. No agent runs meanwhile |
 | Nothing is left | Ends with exit code 0 |
-| Two builds in a row without a pull request | Ends with exit code 1 |
+| The last two builds to end have no pull request | Ends with exit code 1 |
 | Claude or GitHub can't be reached | Tries again after 5, 15 and 60 minutes, then ends with exit code 1. For the [three stops](#if-claude-or-github-cant-be-reached) after which an issue gets `needs-human`, these tries count as one |
 
 - **It waits as long as it takes,** also for a pull request or an issue that needs you. The line then names it, with `needs-human`.
 - **It doesn't wait for what can't happen:** an issue that depends on one that was closed as not planned or doesn't exist, or issues that depend on each other in a circle. It names them when it waits for something else or ends. Change their `Depends on:` line.
 - **It doesn't merge or triage.** Run [triage on a timer](scheduling.md), or by hand while `run` is waiting.
-- **One at a time.** While it runs, also while it waits, a second `run` in the same checkout ends with exit code 1, and an `implement` that a timer starts skips its run. Both name the process ID of the first one.
+- **With `--max-parallel N`,** it builds up to N issues, [as `implement` does](#build-several-issues-at-the-same-time), and waits for all of them before it decides again.
+- **One run at a time.** While it runs, also while it waits, a second `run` in the same checkout ends with exit code 1, and an `implement` that a timer starts skips its run. Both name the process ID of the first one.
 - **It puts an issue aside once.** If an issue needs you before a build, for example to approve [its design](#ask-for-a-design-first), this run doesn't look at it again. Start `run` again after you approved it.
 - **It reads `autoloop.toml` once, at the start.** Start it again after you change it.
 - **It can't ask you for a password.** `git push` has to work without one, for example with `gh auth setup-git` or an SSH agent.
@@ -138,7 +165,7 @@ If issues [depend on each other](writing-issues.md#put-issues-in-order), `autolo
 
 ### Stop it
 
-- **After the current build:** `autoloop run --stop`, or Ctrl-C once in its own terminal. The build ends normally, with its review, its fixes and its pull request, and no other issue is started. If no build is running, it ends within a minute. The exit code is 0.
+- **After the current build:** `autoloop run --stop`, or Ctrl-C once in its own terminal. The build ends normally, or each of them with `--max-parallel`, with its review, its fixes and its pull request, and no other issue is started. If no build is running, it ends within a minute. The exit code is 0.
 - **At once:** press Ctrl-C a second time, or `kill` the process ID that `--stop` shows. It then does the same as [a build that you stop](#if-you-stop-a-build), with the same exit codes.
 
 In `autoloop run | tee log.txt`, Ctrl-C also ends `tee`. The build still finishes, but without output. How the run ended is then in `run_end.json`, see below.

@@ -9,8 +9,8 @@ Every command explains itself with `--help`, for example `autoloop implement --h
 | `autoloop doctor` | Check your tools, logins and settings (`--live` adds a paid permission probe) |
 | `autoloop plan` | Create issues from a spec file |
 | `autoloop triage` | Read new issues, label them and split the ones that are too big |
-| `autoloop implement` | Build the top ready issue and open a PR, unless an open PR already closes it (`--issue N --ignore-open-prs` skips that check) |
-| `autoloop run` | [Build until nothing is left](how-it-works.md#build-until-nothing-is-left): one ready issue after another, waiting for merges in between. `--stop` lets the current build finish and then ends it |
+| `autoloop implement` | Build the top ready issue and open a PR, unless an open PR already closes it (`--issue N --ignore-open-prs` skips that check). `--max-parallel N` builds up to N [independent issues at the same time](how-it-works.md#build-several-issues-at-the-same-time) |
+| `autoloop run` | [Build until nothing is left](how-it-works.md#build-until-nothing-is-left): one ready issue after another, waiting for merges in between. `--stop` lets the current build finish and then ends it. It takes `--max-parallel` too |
 | `autoloop fix-pr` | Fix a PR (rebase, resolve conflicts, fix checks). `--findings-file PATH` also has Claude address review findings, even when checks pass. Refuses [PRs from outside](pull-requests.md#pull-requests-from-outside) |
 | `autoloop review-pr` | Review a PR (mutation gate + semantic review, no merge). Refuses [PRs from outside](pull-requests.md#pull-requests-from-outside) |
 | `autoloop status` | Show [what needs you](review-queue.md#what-needs-you), what is running and what comes next. `--json` prints the same for scripts |

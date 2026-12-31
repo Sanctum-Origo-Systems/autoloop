@@ -13,6 +13,8 @@ With `[mutation] mode = "changed-lines"`, implement makes small changes (mutants
 - **Survived:** the tests passed, so nothing checks that line closely enough.
 - **Timed out:** the tests didn't finish within `mutation.timeout`. This is neither killed nor survived, because a slow machine gives the same result as an endless loop.
 
+Only one build at a time runs its mutation check on a machine. Another one waits, because the check can use all processor cores, and slow tests time out.
+
 The kill rate is `killed / (killed + survived)`. Timed-out mutants are listed separately and don't change it.
 
 ## When a result is not scored

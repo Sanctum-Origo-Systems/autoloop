@@ -482,12 +482,13 @@ def wait_for_git_lock(
     end = time.monotonic() + _GIT_LOCK_SECONDS
     while True:
         result = run(command, **kwargs)
-        is_locked = result.returncode != 0 and _GIT_LOCKED.search(result.stderr or "")
+        errors = getattr(result, "stderr", None) or ""
+        is_locked = result.returncode != 0 and _GIT_LOCKED.search(errors)
         if not is_locked or time.monotonic() > end:
             break
         time.sleep(0.2)
-    if is_shown and result.stderr:
-        print(result.stderr, end="", file=sys.stderr, flush=True)
+    if is_shown and errors:
+        print(errors, end="", file=sys.stderr, flush=True)
     if check:
         result.check_returncode()
     return result

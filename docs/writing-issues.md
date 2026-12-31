@@ -27,7 +27,7 @@ Make the CLI better. It should show more stuff.
 
 ## Which files?
 
-You don't need to list which files to modify. Triage identifies the relevant files automatically from the issue description and codebase. Including file paths is helpful if you know them, but not required.
+You don't need to list which files to modify. Triage identifies the relevant files automatically from the issue description and codebase. Including file paths is helpful if you know them, but not required. Only [builds at the same time](how-it-works.md#build-several-issues-at-the-same-time) need a section `Files to Modify`, with one path per line.
 
 ## How big can an issue be?
 
