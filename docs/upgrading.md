@@ -89,7 +89,7 @@ The notes below explain what changed in each release. `autoloop upgrade` does th
 
 Install it, then run `autoloop upgrade` in each repo. It raises the version pins. There is no setting to change.
 
-- **If you use the MCP server,** install it with the `mcp` extra and the address of this repo, as shown under [Install the new version](#install-the-new-version). Don't use `uv tool install 'autoloop[mcp]'`, which older versions suggested: on PyPI, that name belongs to another project.
+- **If you use the MCP server,** install it with the `mcp` extra and the address of this repo, as shown under [Install the new version](#install-the-new-version). Don't follow the hint of older versions, which leaves out the address: on PyPI, the name `autoloop` belongs to another project.
 - **If you use the [attack review](pull-requests.md#attack-risky-changes),** rare faults are now listed as known limits and don't fail it. To accept any other fault as it is, comment `autoloop accept <ID>: <reason>`.
 
 ### v0.34.0
