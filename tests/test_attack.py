@@ -910,6 +910,38 @@ def test_accepting_does_not_finish_an_attack(world, text):
     assert len(world.prompts) == 2
 
 
+def test_unfinished_attack_never_passes(world):
+    """Also if its marker had IDs, which AutoLoop doesn't write."""
+    text = attack.Finding("", "A", "").shown
+    fault_id = attack.Finding("", "A", "").id
+    marker = attack._MARKER.format("incomplete", "a" * 40, f"{'b' * 40} faults={fault_id}")
+    comments = [
+        {"login": ME, "body": f"{marker}\n{text}"},
+        {"login": ME, "body": f"autoloop accept {fault_id}: fine"},
+    ]
+    results, accepted = attack.read_results(comments, ME)
+    assert (list(accepted), results["b" * 40].result) == ([fault_id], attack.INCOMPLETE)
+
+
+def test_fault_that_the_comment_does_not_show_cannot_be_accepted(world):
+    """The marker has its ID, but nobody has seen it."""
+    world.attack(answer(*(finding(reproduction=f"No. {n}") for n in range(11))))
+    marker = world.comments[0]["body"].split("\n")[0]
+    ids = re.search(r"faults=(\S+)", marker)[1].split(",")
+    assert (len(ids), len(_ids(world))) == (11, 10)
+    for fault_id in ids:
+        _say(world, f"autoloop accept {fault_id}: fine")
+    assert not world.was_checked()
+
+
+def test_accepted_known_limit_is_listed_once(world):
+    world.attack(answer(finding(), RARE))
+    _say(world, f"autoloop accept {attack.Finding('', 'DEEP', '').id}: fine")
+    world.edit("is not None:", "== 2:")
+    world.attack(_check(False))
+    assert "**1 accepted fault**" in _first_lines(world)
+
+
 def test_accepted_fault_starts_no_fix(world, fixes):
     world.attack(answer(finding()))
     _say(world, f"autoloop accept {_ids(world)[0]}: fine")
