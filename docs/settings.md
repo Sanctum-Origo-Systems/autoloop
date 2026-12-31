@@ -28,7 +28,7 @@ mode = "changed-lines"
 | Setting | Default | What it does |
 |---|---|---|
 | `repo` | (required) | GitHub repo as `owner/name`. If it is missing, empty or in another form, commands stop with a message, unless `AUTOLOOP_REPO` sets it |
-| `forge` | `"github"` | Where the repo is. `"gitlab"` is a trial: only `implement`, `review-pr`, `fix-pr` and `prune` work, and they need [`glab`](https://gitlab.com/gitlab-org/cli) |
+| `forge` | `"github"` | Where the repo is. `"gitlab"` is a trial: only `implement`, `review-pr`, `fix-pr`, `prune` and `status` work, and they need [`glab`](https://gitlab.com/gitlab-org/cli). `repo` can then have groups within groups, such as `group/subgroup/name` |
 | `default_branch` | `""` (auto-detect) | Branch that PRs target and worktrees branch from (e.g. `"trunk"`). Empty (default) auto-detects it from `origin/HEAD` (`git symbolic-ref refs/remotes/origin/HEAD`), and falls back to `main` when that is unset or git fails. Run `git remote set-head origin --auto` if detection picks the wrong branch |
 | `verify_cmd` | `uv run pytest` | Command to validate implementation |
 | `lint_command` | `""` (none) | Lint check command, e.g. `ruff check && ruff format --check`. Empty skips linting. `autoloop setup` fills it in if it finds one |

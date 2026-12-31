@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shlex
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -11,6 +10,7 @@ from pathlib import Path
 
 from autoloop import config, implement_issue
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_branch_name
+from autoloop.gitlab import as_typed
 from autoloop.mcp_server import _format_remaining, _read_last_runs
 from autoloop.redact import clean_output
 from autoloop.review_queue import (
@@ -146,7 +146,7 @@ def _waiting_issues(issues: list[dict], is_running, cfg: AutoLoopConfig) -> list
         if "in-progress" in labels and not is_running(number):
             reasons.append("in-progress, but no build is running on this machine")
             change = ["gh", "issue", "edit", str(number), "--repo", cfg.repo]
-            command = shlex.join([*change, *implement_issue.BACK_TO_READY])
+            command = as_typed([*change, *implement_issue.BACK_TO_READY], cfg.forge)
         if reasons:
             entries.append(_issue_entry(issue, "; ".join(reasons), command))
     return entries
@@ -251,7 +251,9 @@ def build_report(cfg: AutoLoopConfig, ctx: RepoContext) -> dict:
         report["last_run_end"] = {**end, "reason": _plain(end["reason"])}
 
     if issues is not None:
-        ask("issues", lambda: report["next"].update(_sort_ready(issues, prs or [])))
+        # On GitLab, merge requests have numbers of their own.
+        numbered_with = prs or [] if cfg.forge == "github" else []
+        ask("issues", lambda: report["next"].update(_sort_ready(issues, numbered_with)))
     last_impl, last_review = ask("run history", lambda: _read_last_runs(ctx)) or (None, None)
     report["last_implement"] = _last_run(last_impl, "issue")
     report["last_review"] = _last_run(last_review, "pr_number")

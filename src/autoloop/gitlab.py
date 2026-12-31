@@ -4,7 +4,7 @@ The rest of autoloop goes on asking in the terms of `gh`. `prepare` makes each `
 this process starts run this module instead, as a process of its own. So time limits, signals and
 exit codes work as with `gh`. It asks GitLab through `glab api`, and prints what `gh` would print.
 
-Only what `implement`, `review-pr`, `fix-pr` and `prune` ask for is here. Anything else fails with
+Only what the commands in COMMANDS ask for is here. Anything else fails with
 the reason: a wrong answer would be worse than none.
 """
 
@@ -13,21 +13,24 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
 import tomllib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from autoloop.config import SystemicError
 from autoloop.redact import clean_output
 
-COMMANDS = ("implement", "review-pr", "fix-pr", "prune")
+COMMANDS = ("implement", "review-pr", "fix-pr", "prune", "status")
 PAGE = 100  # GitLab's maximum
 # After a push, GitLab updates the merge request in the background.
 SETTLE_SECONDS = 60
+PARALLEL_CALLS = 8
 
 
 class GitLabError(Exception):
@@ -69,21 +72,30 @@ def replace_gh() -> None:
     subprocess.Popen = PopenForGitLab
 
 
+def as_typed(command: list[str], forge: str) -> str:
+    """Return a `gh issue edit` command that changes labels as a person has to type it."""
+    if forge == "gitlab":
+        options = {"--add-label": "--label", "--remove-label": "--unlabel"}
+        command = ["glab", "issue", "update", *(options.get(word, word) for word in command[3:])]
+    return shlex.join(command)
+
+
 # --- Asking GitLab ---
 
 
 def _reason(result: subprocess.CompletedProcess) -> str:
-    """Say why `glab api` failed. The status is in stderr, and the details are in the answer."""
-    status = re.search(r"HTTP (\d{3})", result.stderr)
-    if not status:
+    """Say why `glab api` failed. GitLab's reason is in stdout, and the status in stderr."""
+    if not result.stdout.strip():
         return "GitLab can't be reached: " + " ".join(clean_output(result.stderr).split())
     try:
         answer = json.loads(result.stdout)
-        text = answer.get("error_description") or answer.get("message") or answer.get("error")
-    except (ValueError, AttributeError):
-        text = ""
+        text = answer.get("error_description") or answer.get("message") or answer["error"]
+    except (ValueError, AttributeError, KeyError):
+        text = result.stdout[:300]
     text = text if isinstance(text, str) else json.dumps(text)
-    return f"GitLab: {clean_output(text).strip()} (HTTP {status[1]})"
+    # glab leaves the status out if the reason is a list, as when a merge request exists already.
+    status = re.search(r"HTTP \d{3}", result.stderr)
+    return f"GitLab: {clean_output(text).strip()}" + (f" ({status[0]})" if status else "")
 
 
 def _glab(path: str, method: str = "GET", data: dict | None = None) -> str:
@@ -189,6 +201,7 @@ def _mergeable(mr: dict) -> str:
     return "UNKNOWN" if status in ("unchecked", "checking", "preparing") else "MERGEABLE"
 
 
+# Of jobs and pipelines. All others are still going on.
 _CONCLUSIONS = {
     "success": "SUCCESS",
     "failed": "FAILURE",
@@ -198,20 +211,35 @@ _CONCLUSIONS = {
 }
 
 
+def _read_jobs(repo: str, pipeline_id: int | str) -> list[dict]:
+    """Return the jobs of a pipeline, with gh's `conclusion`, which is "" for a running one."""
+    jobs = ask_all(f"{_project(repo)}/pipelines/{pipeline_id}/jobs")
+    for job in jobs:
+        job["conclusion"] = _CONCLUSIONS.get(job["status"], "")
+        if job["conclusion"] == "FAILURE" and job["allow_failure"]:
+            job["conclusion"] = "NEUTRAL"
+    return jobs
+
+
 def _checks(mr: dict, repo: str) -> list[dict]:
     """Return the jobs of the newest pipeline as checks. A project without pipelines has none."""
     pipeline = mr["head_pipeline"]
     if not pipeline:
         return []
+    conclusion = _CONCLUSIONS.get(pipeline["status"], "")
+    whole = [{"name": "pipeline", "conclusion": conclusion, "link": pipeline["web_url"]}]
     if pipeline["sha"] != mr["sha"]:  # the one for the last push isn't there yet
-        return [{"name": "pipeline", "conclusion": ""}]
-    checks = []
-    for job in ask_all(f"{_project(repo)}/pipelines/{pipeline['id']}/jobs"):
-        conclusion = _CONCLUSIONS.get(job["status"], "")
-        if conclusion == "FAILURE" and job["allow_failure"]:
-            conclusion = "NEUTRAL"
-        checks.append({"name": job["name"], "conclusion": conclusion})
-    return checks
+        return [{**whole[0], "conclusion": ""}]
+    # Without a job, it failed at the start: a mistake in the file, or an account that GitLab
+    # hasn't verified.
+    return [
+        {"name": job["name"], "conclusion": job["conclusion"], "link": job["web_url"]}
+        for job in _read_jobs(repo, pipeline["id"])
+    ] or whole
+
+
+def _changed_files(path: str) -> list[str]:
+    return [file["new_path"] for file in ask_all(f"{path}/diffs")]
 
 
 Field = Callable[[dict, str], object]
@@ -235,7 +263,11 @@ _MR: dict[str, Field] = _BOTH | {
     "headRefOid": lambda mr, repo: mr["sha"],
     "isCrossRepository": lambda mr, repo: _is_from_outside(mr),
     "mergeable": lambda mr, repo: _mergeable(mr),
+    "isDraft": lambda mr, repo: mr["draft"],
     "statusCheckRollup": _checks,
+    "files": lambda mr, repo: [
+        {"path": path} for path in _changed_files(f"{_project(repo)}/merge_requests/{mr['iid']}")
+    ],
     "commits": lambda mr, repo: [
         {"oid": commit["id"]}
         for commit in ask_all(f"{_project(repo)}/merge_requests/{mr['iid']}/commits")
@@ -267,7 +299,10 @@ def _list(kind: str, options: dict) -> str:
     if branch := options.get("--head"):
         search["source_branch"] = branch
     found = ask_all(f"{_project(repo)}/{kind}", int(options.get("--limit", 30)), **search)
-    return json.dumps([_pick(item, fields, names, repo) for item in found])
+    if "statusCheckRollup" in names:
+        raise GitLabError("GitLab's list of merge requests has no pipelines")
+    with ThreadPoolExecutor(PARALLEL_CALLS) as pool:  # some fields take a question each
+        return json.dumps(list(pool.map(lambda item: _pick(item, fields, names, repo), found)))
 
 
 def _view_issue(options: dict, number: str) -> str:
@@ -332,7 +367,7 @@ def _diff(options: dict, number: str) -> str:
     _read_mr(repo, number, settled=True)
     path = f"{_project(repo)}/merge_requests/{number}"
     if "--name-only" in options:
-        return "\n".join(file["new_path"] for file in ask_all(f"{path}/diffs"))
+        return "\n".join(_changed_files(path))
     return _glab(f"{path}/raw_diffs")
 
 
@@ -356,6 +391,48 @@ def _checkout(options: dict, number: str) -> str:
         if (result := git(*step)).returncode != 0:
             raise GitLabError(result.stderr.strip() or f"git {step[0]} failed")
     return ""
+
+
+_BUCKETS = {
+    "SUCCESS": "pass",
+    "FAILURE": "fail",
+    "CANCELLED": "cancel",
+    "SKIPPED": "skipping",
+    "NEUTRAL": "skipping",
+    "": "pending",
+}
+
+
+def _list_checks(options: dict, number: str) -> str:
+    repo = options["--repo"]
+    mr = _read_mr(repo, number, settled=True)
+    checks = [{**check, "bucket": _BUCKETS[check["conclusion"]]} for check in _checks(mr, repo)]
+    if not checks:
+        raise GitLabError(f"no checks reported on the '{mr['source_branch']}' branch")
+    fields = {
+        name: lambda check, repo, name=name: check[name] for name in ("bucket", "name", "link")
+    }
+    names = _names(options, fields)
+    return json.dumps([_pick(check, fields, names, repo) for check in checks])
+
+
+_RUN: dict[str, Field] = {
+    "databaseId": lambda pipeline, repo: pipeline["id"],
+    # A project has one pipeline for a push, where GitHub can have several workflows.
+    "workflowDatabaseId": lambda pipeline, repo: 1,
+    "workflowName": lambda pipeline, repo: "Pipeline",
+    "conclusion": lambda pipeline, repo: _CONCLUSIONS.get(pipeline["status"], "").lower(),
+    "url": lambda pipeline, repo: pipeline["web_url"],
+}
+
+
+def _list_runs(options: dict) -> str:
+    if options.get("--event") != "push" or options.get("--status") != "completed":
+        raise GitLabError("the trial for GitLab only lists finished pipelines for a push")
+    repo, names = options["--repo"], _names(options, _RUN)
+    search = {"ref": options["--branch"], "source": "push", "scope": "finished"}
+    found = ask_all(f"{_project(repo)}/pipelines", int(options.get("--limit", 20)), **search)
+    return json.dumps([_pick(pipeline, _RUN, names, repo) for pipeline in found])
 
 
 def _closing_mrs(options: dict) -> str:
@@ -416,6 +493,12 @@ def _api(options: dict, path: str) -> str:
         notes = _comments(f"{_project(match[1])}/merge_requests/{match[2]}")
         lines = ({"login": note["author"]["username"], "body": note["body"]} for note in notes)
         return "\n".join(map(json.dumps, lines))
+    if match := re.fullmatch(r"repos/(.+)/actions/runs/(\d+)/jobs\?per_page=100", path):
+        jobs = [
+            {"id": job["id"], "name": job["name"], "conclusion": job["conclusion"].lower()}
+            for job in _read_jobs(match[1], match[2])
+        ]
+        return json.dumps({"jobs": jobs})
     raise GitLabError("the trial for GitLab doesn't know this command")
 
 
@@ -443,6 +526,12 @@ _COMMANDS: dict[tuple[str, str], tuple[Callable[..., str], int, tuple[str, ...]]
     ("pr", "create"): (_create_mr, 0, ("--title", "--body", "--head", "--base", "--assignee")),
     ("pr", "diff"): (_diff, 1, ("--name-only",)),
     ("pr", "checkout"): (_checkout, 1, ()),
+    ("pr", "checks"): (_list_checks, 1, ("--json",)),
+    ("run", "list"): (
+        _list_runs,
+        0,
+        ("--branch", "--event", "--status", "--limit", "--json"),
+    ),
     ("api", ""): (_api, 1, ("--jq", "--paginate", "-f", "-F")),
 }
 _FLAGS = ("--name-only", "--paginate")
@@ -470,7 +559,12 @@ def answer(args: list[str]) -> str:
             options.setdefault(arg, []).append(next(rest))
         else:
             options[arg] = next(rest)
-    needed = {"list": ("--json",), "view": ("--json",), "comment": ("--body",)}.get(name[1], ())
+    needed = {
+        "list": ("--json",),
+        "view": ("--json",),
+        "checks": ("--json",),
+        "comment": ("--body",),
+    }.get(name[1], ())
     if name[0] != "api":
         needed += ("--repo",)
     if len(others) != count or not all(option in options for option in needed):
