@@ -1,20 +1,27 @@
-"""Run shell commands so that a timeout, memory limit or stop kills every process they started."""
+"""Run commands so that a timeout, memory limit, stop or signal ends every process they started."""
 
 from __future__ import annotations
 
+import calendar
+import contextlib
 import os
 import signal
 import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
+
+from autoloop.interrupt import exit_on_signals, signals_held
 
 _MEMORY_POLL_SECONDS = 0.1
 _STOP_POLL_SECONDS = 0.1
 # `ps` can take seconds on a busy machine, which is when the limit matters most, so a slow
 # answer is waited for. Only a `ps` that takes longer than this counts as stuck.
 _PS_TIMEOUT_SECONDS = 10
+# Ending processes takes at most the grace period and 3 more seconds. See `_end_tree`.
+_GRACE_SECONDS = 3
+_KILL_SECONDS = 3
 
 _memory_warning_shown = False
 
@@ -33,6 +40,100 @@ def _kill_group(proc: subprocess.Popen) -> None:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
+
+
+class _Process(NamedTuple):
+    parent: int
+    group: int
+    is_running: bool  # False for a zombie
+    started: int  # in seconds
+
+
+def _list_processes(timeout: float) -> dict[int, _Process]:
+    """Return all processes by PID, or {} if `ps` can't say within `timeout` seconds."""
+    try:
+        listed = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid=,pgid=,stat=,lstart="],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            # Fixed, so that the times can be read and compared.
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
+            # Ctrl-C a second time must not end it.
+            start_new_session=True,
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+    processes = {}
+    for line in listed.stdout.splitlines():
+        try:
+            pid, parent, group, state, started = line.split(None, 4)
+            started = calendar.timegm(time.strptime(started.strip(), "%a %b %d %H:%M:%S %Y"))
+            row = _Process(int(parent), int(group), not state.startswith("Z"), started)
+            processes[int(pid)] = row
+        except ValueError:
+            continue
+    return processes
+
+
+def _end_tree(proc: subprocess.Popen, grace: float) -> None:
+    """End `proc` and all processes that it started, also those in sessions of their own.
+
+    With `grace`, they first get SIGTERM, so that git can remove its lock files, and SIGKILL
+    after that many seconds.
+
+    Before each round of signals, `ps` says which processes these are: a process belongs here if
+    its parent does, or the leader of its process group. A PID that was found before only counts
+    if its start time is the same, because it may belong to another process by now. A process
+    that has lost its parent and left the group before the first round isn't found.
+    """
+    kill_at = time.monotonic() + grace
+    give_up_at = kill_at + _KILL_SECONDS
+    found: dict[int, int] = {}
+    asked: set[int] = set()
+    while (left := give_up_at - time.monotonic()) > 0:
+        processes = _list_processes(min(left, _KILL_SECONDS))
+        if not processes:
+            break
+        # Until we wait for `proc`, no other process can get its PID.
+        is_reused = proc.returncode is not None and proc.pid in processes
+        new = [] if is_reused else [proc.pid]
+        # Nor can one get the ID of a group that still has a process, so ended leaders count too.
+        # On Linux, the start time of the same process can differ by a second between two calls.
+        new += [
+            pid
+            for pid, started in found.items()
+            if pid not in processes or abs(processes[pid].started - started) <= 1
+        ]
+        ours = dict.fromkeys(new)
+        while new:  # parents come before their children
+            new = [
+                pid
+                for pid, process in processes.items()
+                if pid not in ours and (process.parent in ours or process.group in ours)
+            ]
+            ours.update(dict.fromkeys(new))
+        found |= {pid: processes[pid].started for pid in ours if pid in processes}
+        running = [
+            pid
+            for pid in ours
+            if pid in processes and processes[pid].is_running and pid not in (0, 1, os.getpid())
+        ]
+        if not running:
+            return
+        is_kill = time.monotonic() >= kill_at
+        for pid in running:
+            if is_kill or pid not in asked:
+                asked.add(pid)
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, signal.SIGKILL if is_kill else signal.SIGTERM)
+        time.sleep(0.05)
+    # Without `ps`, or if something can't be ended, do what is possible.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        if proc.returncode is None and os.getpgid(proc.pid) != proc.pid:
+            proc.kill()  # It is in the group of autoloop itself.
+        else:
+            _kill_group(proc)
 
 
 def _warn_memory_unreadable(reason: str) -> None:
@@ -152,6 +253,66 @@ def _communicate_within_memory(
             )
 
 
+def _run(
+    command: str | list[str],
+    *,
+    timeout: float | None,
+    capture_output: bool,
+    grace: float,
+    memory_limit: float = 0,
+    stop: threading.Event | None = None,
+    **kwargs: Any,
+) -> subprocess.CompletedProcess:
+    if capture_output:
+        kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
+    proc = None
+    with exit_on_signals():
+        try:
+            with signals_held():  # or a process that just started would be lost
+                proc = subprocess.Popen(command, **kwargs)
+            if memory_limit > 0:
+                stdout, stderr = _communicate_within_memory(proc, timeout, memory_limit, stop)
+            else:
+                stdout, stderr = _communicate(proc, timeout, stop)
+        except BaseException:
+            if proc is not None:
+                with signals_held():
+                    _end_tree(proc, grace)
+            raise
+        finally:
+            if proc is not None:
+                with proc:  # closes its pipes and waits for it
+                    pass
+    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+
+
+def run_command(
+    command: list[str],
+    *,
+    timeout: float | None = None,
+    capture_output: bool = False,
+    own_session: bool = True,
+    **kwargs: Any,
+) -> subprocess.CompletedProcess:
+    """Run `command` like `subprocess.run`, but leave nothing behind that it started.
+
+    `subprocess.run` only kills the command itself on a timeout or an interrupt. Here, everything
+    that it started is ended too, on any exception. The exception then propagates. SIGINT,
+    SIGTERM and SIGHUP raise Interrupted meanwhile.
+
+    In its `own_session`, a command doesn't get Ctrl-C from the terminal, which would end it
+    before its processes can be found. It can't ask for a password there either.
+    """
+    return _run(
+        command,
+        timeout=timeout,
+        capture_output=capture_output,
+        grace=_GRACE_SECONDS,
+        start_new_session=own_session,
+        **kwargs,
+    )
+
+
 def run_shell(
     command: str,
     *,
@@ -164,9 +325,10 @@ def run_shell(
     """Run `command` with `shell=True` in its own session, like `subprocess.run`.
 
     `subprocess.run` only kills the shell on timeout, leaving its descendants running.
-    Here the whole process group is killed on timeout and on any other exception
-    (including KeyboardInterrupt, which a child in its own session no longer receives
-    from the terminal). The exception then propagates.
+    Here everything that it started is killed on timeout and on any other exception
+    (including an interrupt, which a child in its own session no longer receives from
+    the terminal). The exception then propagates. SIGINT, SIGTERM and SIGHUP raise
+    Interrupted meanwhile.
 
     `memory_limit` caps the total RSS of the process group in MB (0 = off). Going over it
     kills the group and raises MemoryLimitExceeded. If memory can't be read, a warning is
@@ -177,19 +339,14 @@ def run_shell(
     """
     if stop is not None and stop.is_set():
         raise CommandStopped(f"Command '{command}' was stopped before it started")
-    if capture_output:
-        kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
-    with subprocess.Popen(command, shell=True, start_new_session=True, **kwargs) as proc:
-        try:
-            if memory_limit > 0:
-                stdout, stderr = _communicate_within_memory(proc, timeout, memory_limit, stop)
-            else:
-                stdout, stderr = _communicate(proc, timeout, stop)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
-            proc.wait()
-            raise
-        except BaseException:
-            _kill_group(proc)
-            raise
-    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+    return _run(
+        command,
+        timeout=timeout,
+        capture_output=capture_output,
+        grace=0,
+        memory_limit=memory_limit,
+        stop=stop,
+        shell=True,
+        start_new_session=True,
+        **kwargs,
+    )

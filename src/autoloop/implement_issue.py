@@ -62,6 +62,7 @@ from autoloop.integrity import (
     is_collected_file,
     tests_in,
 )
+from autoloop.interrupt import Interrupted, exit_on_signals, seconds_left
 from autoloop.mutation import (
     Mutant,
     MutationResult,
@@ -96,7 +97,7 @@ from autoloop.review_queue import (
     refresh_review_queue,
     strip_markdown_code,
 )
-from autoloop.shell import run_shell
+from autoloop.shell import run_command, run_shell
 from autoloop.unfinished import (
     KEEP_FAILED_DAYS,
     clear_unfinished,
@@ -468,9 +469,10 @@ def acquire_lock(repo_dir: Path) -> bool:
 
 
 def release_lock(repo_dir: Path):
-    """Remove the lockfile."""
+    """Remove the lockfile, unless it belongs to another run."""
     lockfile = repo_dir / ".autoloop.lock"
-    lockfile.unlink(missing_ok=True)
+    if lockfile.exists() and lockfile.read_text().strip() == str(os.getpid()):
+        lockfile.unlink(missing_ok=True)
 
 
 def log_run(
@@ -2662,12 +2664,27 @@ def count_stopped_builds(number: int, ctx: RepoContext) -> int:
     return (types + ["implement"]).index("implement")
 
 
-def change_labels(number: int, *options: str) -> None:
-    """Change the issue's labels. If that fails, print the command for later."""
-    command = ["gh", "issue", "edit", str(number), "--repo", cfg.repo, *options]
-    if subprocess.run(command).returncode != 0:
+BACK_TO_READY = ("--remove-label", "in-progress", "--add-label", "ready")
+
+
+def _label_command(number: int, *options: str) -> list[str]:
+    return ["gh", "issue", "edit", str(number), "--repo", cfg.repo, *options]
+
+
+def change_labels(number: int, *options: str, **how) -> bool:
+    """Change the issue's labels. If that fails, print the command for later.
+
+    *how* is for `subprocess.run`. Returns whether it worked.
+    """
+    command = _label_command(number, *options)
+    try:
+        is_changed = subprocess.run(command, **how).returncode == 0
+    except subprocess.TimeoutExpired:
+        is_changed = False
+    if not is_changed:
         print(f"  The labels of #{number} couldn't be changed. When GitHub can be reached, run:")
         print(f"  {shlex.join(command)}")
+    return is_changed
 
 
 def label_unbuilt_issue(number: int, stopped: str, attempt: int, ctx: RepoContext) -> None:
@@ -2675,7 +2692,7 @@ def label_unbuilt_issue(number: int, stopped: str, attempt: int, ctx: RepoContex
 
     If a failed call *stopped* the build, a person is only needed after several of those in a row.
     """
-    labels = ["--remove-label", "in-progress", "--add-label", "ready"]
+    labels = list(BACK_TO_READY)
     stops = count_stopped_builds(number, ctx) + 1 if stopped else 0
     # Not at each one after the third: once a person took the label off, it gets three more tries.
     if stops % MAX_STOPPED_BUILDS == 0:
@@ -2685,6 +2702,39 @@ def label_unbuilt_issue(number: int, stopped: str, attempt: int, ctx: RepoContex
             print(f"  {reason} Labeling needs-human.")
             post_attempt_failure(number, attempt, f"{reason} {stopped}")
     change_labels(number, *labels)
+
+
+def settle_interrupted_build(
+    number: int, branch: str, work_dir: Path | None, is_claimed: bool, has_pr: bool | None
+) -> None:
+    """Label the issue of a build that a signal ended, and say where the unfinished work is.
+
+    *is_claimed*: this run labeled it `in-progress`, and nothing else since. *has_pr* is None if
+    only GitHub knows whether it opened the pull request.
+    """
+    # In a session of its own, so that a second Ctrl-C can't stop the call.
+    how = {"start_new_session": True}
+    if is_claimed and has_pr is None:
+        try:
+            has_pr = bool(_find_open_pr(cfg, branch, work_dir, timeout=seconds_left(), **how))
+        except RepoPRError:
+            print(f"  GitHub didn't say whether it opened a pull request for #{number}, so the")
+            print("  issue stays `in-progress`. If there is none, run this to build it again:")
+            print(f"  {shlex.join(_label_command(number, *BACK_TO_READY))}")
+            is_claimed = False
+    if has_pr:
+        clear_unfinished(branch, work_dir)
+    if is_claimed:
+        labels = ("--remove-label", "in-progress", "--add-label", "in-review")
+        if change_labels(
+            number, *(labels if has_pr else BACK_TO_READY), timeout=seconds_left(), **how
+        ):
+            print(f"  #{number} is `{'in-review' if has_pr else 'ready'}`.")
+    if has_pr:
+        print(f"  The pull request of #{number} is open. What comes after that wasn't finished.")
+    else:
+        print(f"  The unfinished work is on the branch {branch} in {work_dir or Path.cwd()}")
+        print("  The next build of the issue saves it before it starts.")
 
 
 def find_unblocked_issues() -> Iterator[dict]:
@@ -2875,7 +2925,9 @@ def _get_commit_sha(ref: str, repo_dir: Path | None = None) -> str | None:
 
 def _run_autoloop(*args: str, repo_dir: Path | None) -> subprocess.CompletedProcess:
     """Run another autoloop command. If it ended with a SystemicError, this run ends with it too."""
-    result = subprocess.run(["autoloop", *args], capture_output=True, text=True, cwd=repo_dir)
+    # It answers to Ctrl-C itself, and git may ask for a password in the terminal.
+    command = ["autoloop", *args]
+    result = run_command(command, own_session=False, capture_output=True, text=True, cwd=repo_dir)
     _, stopped, reason = (result.stderr or "").rpartition(RUN_STOPPED)
     if stopped and result.returncode != 0:
         raise SystemicError(reason.strip())
@@ -3190,6 +3242,9 @@ def implement_single_issue(
     SystemicError if the run has to stop.
     """
     repo_dir = ctx.repo_dir if ctx else None
+    # If a signal ends the build: did this run label the issue `in-progress`, and is there a pull
+    # request? None means that only GitHub knows.
+    branch, is_claimed, has_pr = "", False, False
     try:
         # Run rows belong to the main checkout's data dir, never one derived from work_dir.
         log_ctx = ctx if ctx is not None else RepoContext(Path.cwd())
@@ -3264,6 +3319,7 @@ def implement_single_issue(
         print(f"  Branch: {branch}")
 
         # Only now: if git can't fetch the default branch, the issue has to stay `ready`.
+        is_claimed = True
         subprocess.run(
             [
                 "gh",
@@ -3400,8 +3456,11 @@ def implement_single_issue(
             integrity = check_test_integrity(branch, work_dir)
             try:
                 push = ["git", "push", "-u", "origin", branch]
-                pushed = subprocess.run(push, cwd=work_dir, capture_output=True, text=True)
+                pushed = run_command(
+                    push, own_session=False, cwd=work_dir, capture_output=True, text=True
+                )
                 stop_if_failed(pushed, "The branch couldn't be pushed")
+                has_pr = None
                 pr_number = create_pr(
                     issue,
                     branch,
@@ -3415,11 +3474,12 @@ def implement_single_issue(
                     repo_dir=work_dir,
                     permission_denials=denials,
                 )
+                has_pr = True
             except UnclearPRError as exc:
                 # A rebuild would delete the branch of the PR, so it has to look built.
                 pr_number, stopped = None, str(exc)
             except SystemicError as exc:
-                stopped, success = str(exc), False
+                stopped, success, has_pr = str(exc), False, False
 
         if not success:
             if stopped:
@@ -3452,6 +3512,7 @@ def implement_single_issue(
             else:
                 print("  All retries exhausted. Labeling needs-human.")
             label_unbuilt_issue(issue["number"], stopped, final_attempt, log_ctx)
+            is_claimed = False
             if use_worktree:
                 kept = cleanup_worktree_branch(ctx, work_dir, branch)
             else:
@@ -3490,6 +3551,7 @@ def implement_single_issue(
                 }
             )
         label_in_review(issue["number"])
+        is_claimed = False
         if not stopped:
             print(f"  PR created for #{issue['number']}.")
 
@@ -3674,6 +3736,12 @@ def implement_single_issue(
         if stopped:
             raise SystemicError(stopped)
         return True
+    except Interrupted as exc:
+        with contextlib.suppress(OSError):  # the output may be a terminal that was closed
+            if branch:
+                settle_interrupted_build(issue["number"], branch, work_dir, is_claimed, has_pr)
+            print(f"Interrupted by {exc.signal_name}.", flush=True)
+        raise
     except SystemicError:
         raise
     except Exception as exc:
@@ -3704,8 +3772,10 @@ def implement_targeted_issue(
         success = implement_single_issue(
             issue, require_design=require_design, auto_fix=auto_fix, ctx=ctx
         )
-    finally:
+    except Exception:  # not after a signal: GitHub may hang
         _refresh_review_queue_safely()
+        raise
+    _refresh_review_queue_safely()
     print(f"\nImplemented {1 if success else 0} issue(s) this run.")
     return success
 
@@ -3718,6 +3788,7 @@ def _refresh_review_queue_safely() -> None:
         logging.exception("Failed to refresh review queue")
 
 
+@exit_on_signals()
 def main(
     ctx: RepoContext | None = None,
     issue=None,
@@ -3728,7 +3799,8 @@ def main(
 ):
     """Implement *issue*, or a batch of ready issues. *ignore_open_prs* only affects *issue*.
 
-    Raises SystemicError if a failed call of Claude or GitHub stopped the run.
+    Raises SystemicError if a failed call of Claude or GitHub stopped the run, and Interrupted if
+    a signal did.
     """
     global cfg
     if cfg is None:
@@ -3748,11 +3820,11 @@ def main(
             )
             return
 
-    if not acquire_lock(ctx.repo_dir):
-        print("Another implementation is running. Exiting.")
-        return
-
     try:
+        if not acquire_lock(ctx.repo_dir):
+            print("Another implementation is running. Exiting.")
+            return
+
         # Checked before the housekeeping below, which edits labels on GitHub: a blocked
         # --issue run must change nothing.
         if issue is not None and not ignore_open_prs and targeted_issue_blocked(issue):
