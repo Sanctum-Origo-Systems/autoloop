@@ -22,7 +22,7 @@ from autoloop import interrupt, shell
 from autoloop.claude_runner import run_claude
 from autoloop.implement_issue import release_lock
 from autoloop.interrupt import Interrupted, exit_on_signals, signals_held
-from tests.test_failed_calls import APPROVED, BRANCH, REJECTED, _commit, _git, works, world
+from tests.test_failed_calls import APPROVED, BRANCH, REJECTED, _commit, _git, fails, works, world
 
 __all__ = ["world"]
 
@@ -350,17 +350,23 @@ def test_hangup_under_nohup_does_not_end_the_build(world, helpers, build):
     assert world.labels() == {"in-review"}
 
 
-@pytest.mark.parametrize("world", ["worktree"], indirect=True)
-@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
-def test_signal_while_git_makes_the_worktree(world, helpers, build, signum):
-    """Regression: git was killed at once. The half-made worktree blocked the next build."""
+def _add_slow_file(world, helpers) -> None:
+    """When git writes slow.txt for the first time, it waits for the helper `checkout`."""
     (world.repo / ".gitattributes").write_text("slow.txt filter=slow\n")
     (world.repo / "slow.txt").write_text("slow\n")
     _git(world.repo, "add", ".")
     _git(world.repo, "commit", "-qm", "slow")
     _git(world.repo, "push", "-q")
-    # git waits for this when it writes the file.
-    _git(world.repo, "config", "filter.slow.smudge", f"cat; {helpers.command('checkout')}")
+    seen = shlex.quote(str(helpers.folder / "seen"))
+    wait = f"cat; [ -e {seen} ] || {{ touch {seen}; {helpers.command('checkout')}; }}"
+    _git(world.repo, "config", "filter.slow.smudge", wait)
+
+
+@pytest.mark.parametrize("world", ["worktree"], indirect=True)
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_signal_while_git_makes_the_worktree(world, helpers, build, signum):
+    """Regression: git was killed at once. The half-made worktree blocked the next build."""
+    _add_slow_file(world, helpers)
     proc = build()
     helpers.wait_ready("checkout")
 
@@ -375,6 +381,49 @@ def test_signal_while_git_makes_the_worktree(world, helpers, build, signum):
     code, output = world.run(*BUILD, args=("--issue", "1"))
     assert code == 0, output
     assert world.labels() == {"in-review"}
+
+
+@pytest.mark.parametrize("world", ["off"], indirect=True)
+@pytest.mark.parametrize("during", ["mutation check", "return to main"])
+def test_signal_while_git_changes_a_checkout(world, helpers, build, during):
+    """Regression: git was killed at once. Its lock file blocked the next build."""
+    if during == "mutation check":
+        _set_mutation(world, test_cmd="true")
+        _git(world.repo, "commit", "-qam", "mutation")
+    _add_slow_file(world, helpers)
+    change = f"{ADD_CALC} && echo new > slow.txt && git commit -qam slow"
+    proc = build(works(change) if during == "mutation check" else fails(change))
+    helpers.wait_ready("checkout")
+
+    proc.send_signal(signal.SIGTERM)
+    code, output = _finish(proc)
+
+    assert code == 143, output
+    assert helpers.running() == []
+    assert not (world.repo / ".git" / "index.lock").exists()
+    assert world.labels() == {"ready"}
+    code, output = world.run(works(change), works(result=APPROVED), args=("--issue", "1"))
+    assert code == 0, output
+    assert world.labels() == {"in-review"}
+
+
+def test_signal_while_git_saves_the_edits(world, helpers, build):
+    """Regression: git was killed at once. Its lock file blocked the next build of a checkout."""
+    # git waits for this when it adds the file.
+    _git(world.repo, "config", "filter.slow.clean", f"cat; {helpers.command('add')}")
+    (world.repo / ".git" / "info" / "attributes").write_text("slow.txt filter=slow\n")
+    proc = build(works("echo slow > slow.txt"))
+    helpers.wait_ready("add")
+
+    proc.send_signal(signal.SIGTERM)
+    code, output = _finish(proc)
+
+    assert code == 143, output
+    assert helpers.running() == []
+    assert list((world.repo / ".git").rglob("index.lock")) == []
+    helpers.stop()
+    code, output = world.run(*BUILD, args=("--issue", "1"))
+    assert code == 0, output
 
 
 def test_signal_after_a_failed_build_was_labeled(world, helpers, build, monkeypatch):

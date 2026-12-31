@@ -170,8 +170,8 @@ def ensure_worktree(ctx: RepoContext, branch: str) -> Path:
     if wt_path.exists():
         return wt_path
     ctx.worktree_dir.mkdir(parents=True, exist_ok=True)
-    # On a signal, git gets the time to remove a half-made worktree. Killed at once, it would
-    # leave one that is locked, and that blocks the next build.
+    # On a signal, git gets the time to remove a half-made worktree, or its lock file in the other
+    # calls like this one. Killed at once, it would leave them, and they block the next build.
     run_command(
         ["git", "worktree", "add", str(wt_path), "-B", branch, default_branch_ref(cfg)],
         own_session=False,
@@ -1632,8 +1632,9 @@ def mutation_gate(
                 cwd=repo_dir,
                 check=True,
             ).stdout.strip()
-            subprocess.run(
+            run_command(
                 ["git", "checkout", merge_base, "--"] + modified,
+                own_session=False,
                 cwd=repo_dir,
                 check=True,
             )
@@ -1647,8 +1648,9 @@ def mutation_gate(
         if result.returncode == 0:
             raise RuntimeError("tests pass without the implementation")
     finally:
-        subprocess.run(
+        run_command(
             ["git", "checkout", branch, "--"] + all_paths,
+            own_session=False,
             cwd=repo_dir,
         )
         _restore_states(before)
@@ -2350,7 +2352,7 @@ def ensure_clean_main(repo_dir: Path | None = None):
     base = default_branch_name(cfg)
     if stash := stash_edits(repo_dir or Path.cwd(), base):
         print(f"  The uncommitted edits in this checkout are in {stash}")
-    subprocess.run(["git", "checkout", base], cwd=repo_dir)
+    run_command(["git", "checkout", base], own_session=False, cwd=repo_dir)
     subprocess.run(["git", "pull", "--ff-only", "origin", base], cwd=repo_dir)
 
 
@@ -2497,7 +2499,7 @@ def leave_build_branch(branch: str, repo_dir: Path | None) -> None:
     except UnsavedEditsError as exc:
         print(f"  Didn't switch back to {base}: {exc}")
         return
-    subprocess.run(["git", "checkout", base], cwd=repo_dir)
+    run_command(["git", "checkout", base], own_session=False, cwd=repo_dir)
 
 
 def cleanup_branch(

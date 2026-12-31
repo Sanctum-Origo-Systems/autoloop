@@ -284,8 +284,11 @@ def _run(
     grace: float,
     memory_limit: float = 0,
     stop: threading.Event | None = None,
+    input: str | None = None,
     **kwargs: Any,
 ) -> ShellResult:
+    if input is not None:
+        kwargs["stdin"] = subprocess.PIPE
     if capture_output:
         kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
     proc = None
@@ -298,6 +301,8 @@ def _run(
                 stdout, stderr, peak_memory_mb = _communicate_within_memory(
                     proc, timeout, memory_limit, stop
                 )
+            elif input is not None:
+                stdout, stderr = proc.communicate(input, timeout=timeout)
             else:
                 stdout, stderr = _communicate(proc, timeout, stop)
         except BaseException:
