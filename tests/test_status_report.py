@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -72,6 +73,8 @@ class GitHub:
         self.closed: dict[int, str] = {}  # issue: reason
         self.down: dict[str, str] = {}
         self.slow = ""
+        self.odd = self.odd_answer = ""  # a call that gets this answer with exit code 0
+        self.on_issue_list = lambda: None
         self.calls: list[str] = []
 
     def run(self, command, **options):
@@ -87,6 +90,10 @@ class GitHub:
         for start, reason in self.down.items():
             if call.startswith(start):
                 return subprocess.CompletedProcess(command, 1, "", reason)
+        if self.odd and call.startswith(self.odd):
+            return subprocess.CompletedProcess(command, 0, self.odd_answer, "")
+        if call.startswith("issue list") and "--label" not in call:
+            self.on_issue_list()
         out = self._answer(command[1:], call)
         if isinstance(out, subprocess.CompletedProcess):
             return out
@@ -245,6 +252,7 @@ def test_an_issue_that_was_put_off_is_left_alone(github, status):
 )
 def test_ci_of_the_default_branch(github, status, runs, reasons):
     github.runs = [_run(conclusion, number=9 - i) for i, conclusion in enumerate(runs)]
+    github.jobs = dict.fromkeys(range(10), {"jobs": []})
     code, report = status("--json")
     assert [entry["reason"] for entry in report["needs_you"]] == reasons
     assert code == 0
@@ -253,6 +261,7 @@ def test_ci_of_the_default_branch(github, status, runs, reasons):
 
 def test_each_workflow_of_the_default_branch_counts(github, status):
     github.runs = [_run("success", 1), _run("failure", 2, number=7)]
+    github.jobs = {7: {"jobs": []}}
     _, out = status()
     assert f"  CI 2 on main: the last CI run failed\n    {SITE}/actions/runs/7\n" in out
 
@@ -292,6 +301,8 @@ def test_failed_job_without_steps_is_not_run(github):
     assert _ci(github, _check("pass"), _check("fail", 1), jobs=[empty]) == "not run"
     assert _ci(github, _check("fail", 1), _check("fail", 2), jobs=[empty, failed]) == "fail"
     assert _ci(github, _check("fail", 3), jobs=[empty]) == "fail"
+    unclear = {"id": 1, "conclusion": "failure"}  # GitHub didn't say anything about steps
+    assert _ci(github, _check("fail", 1), jobs=[unclear]) == "fail"
 
 
 def test_failed_job_whose_steps_cannot_be_read_is_failed(github):
@@ -299,6 +310,23 @@ def test_failed_job_whose_steps_cannot_be_read_is_failed(github):
     assert _ci(github, _check("fail", 1)) == "fail"
     other = {"bucket": "fail", "name": "scan", "link": "https://ci.example.com/7"}
     assert _ci(github, other, jobs=[]) == "fail"
+
+
+@pytest.mark.parametrize("odd_answer", [None, "", "{}", "half {"])
+def test_note_that_the_steps_could_not_be_read(github, status, odd_answer):
+    """The job is shown as failed. That isn't `unknown`, so the exit code stays 0."""
+    github.prs, github.checks = [_pr(11)], {11: [_check("fail", 1)]}
+    github.runs = [_run("failure")]
+    if odd_answer is not None:
+        github.odd, github.odd_answer = "api repos/acme-corp/widget/actions", odd_answer
+    code, report = status("--json")
+    note = "the steps of the failed job couldn't be read"
+    assert [entry["reason"] for entry in report["needs_you"]] == [
+        f"the last CI run failed; {note}",
+        f"CI failing; {note}",
+    ]
+    assert report["needs_you"][1]["command"] == "autoloop fix-pr 11"
+    assert (code, report["unknown"]) == (0, [])
 
 
 def test_one_question_for_all_failed_jobs_of_a_run(github):
@@ -420,8 +448,36 @@ def test_strange_answers(github, status, monkeypatch, answer):
     reply = subprocess.CompletedProcess([], 0, answer, "")
     monkeypatch.setattr(subprocess, "run", lambda *args, **options: reply)
     code, report = status("--json")
-    assert code == (1 if answer else 0)
-    assert bool(report["unknown"]) == bool(code)
+    assert code == 1
+    assert report["unknown"]
+
+
+@pytest.mark.parametrize("answer", ["", "{}", "half ["])
+@pytest.mark.parametrize("call", ["pr list", "issue list", "run list", "pr checks"])
+def test_broken_answer_to_one_question(github, status, call, answer):
+    """Regression: with exit code 0 and no text, it said that nothing needs a person."""
+    github.prs = [_pr(11)]
+    github.odd, github.odd_answer = call, answer
+    code, report = status("--json")
+    assert code == 1
+    [unknown] = report["unknown"]
+    assert unknown["reason"].endswith("unreadable answer from gh")
+    github.prs = []
+    if call != "pr checks":
+        assert status()[1].startswith("Needs you: unknown\n")
+
+
+@pytest.mark.parametrize("answer", ["", "null", "half {"])
+def test_broken_answer_about_a_dependency(github, status, answer):
+    """Regression: the pull request was hidden as blocked, and nothing said why."""
+    github.odd, github.odd_answer = "api repos/acme-corp/widget/issues/90", answer
+    github.prs = [_pr(11, body="Depends on: #90")]
+    code, out = status()
+    assert code == 1
+    assert "  pull requests: unknown (dependency #90: unreadable answer from gh)\n" in out
+    github.prs, github.issues = [], [_issue(1, "ready", body="Depends on: #90")]
+    code, out = status()
+    assert (code, "Next: unknown\n" in out) == (1, True)
 
 
 @pytest.mark.parametrize("toml", [None, "", 'repo = "fox"\n', "= broken"])
@@ -519,6 +575,35 @@ def test_running_build(github, status, tmp_path):
     assert [entry["number"] for entry in status("--json")[1]["needs_you"]] == [1, 2]
 
 
+def test_a_build_that_starts_during_the_query(github, status, tmp_path):
+    github.issues = [_issue(1, "in-progress")]
+    started = []
+    ctx = RepoContext(tmp_path / "repo")
+    github.on_issue_list = lambda: started.append(RunningBuild(1, ctx))
+    _, report = status("--json")
+    assert [build["issue"] for build in report["running"]] == [1]
+    assert report["needs_you"] == []
+    started[0].close()
+
+
+def test_a_build_that_ends_during_the_query(github, status, tmp_path):
+    github.issues = [_issue(1, "in-progress")]
+    github.on_issue_list = RunningBuild(1, RepoContext(tmp_path / "repo")).close
+    _, report = status("--json")
+    assert (report["running"], report["needs_you"]) == ([], [])
+
+
+def test_a_run_of_another_user(github, status, tmp_path, monkeypatch):
+    def refuse(pid, signum):
+        raise PermissionError
+
+    github.issues = [_issue(1, "in-progress")]
+    (tmp_path / "repo" / ".autoloop.lock").write_text("4711")
+    monkeypatch.setattr("autoloop.running.os.kill", refuse)
+    _, report = status("--json")
+    assert ([run["pid"] for run in report["running"]], report["needs_you"]) == ([4711], [])
+
+
 def test_a_run_without_an_issue(github, status, tmp_path):
     """The run of an earlier version doesn't say what it builds, so nothing is wrong with #1."""
     github.issues = [_issue(1, "in-progress")]
@@ -590,6 +675,7 @@ def test_after_a_build(world):
         works(_commit("fox.txt")), works(result=APPROVED), args=("--issue", "1")
     )
     assert code == 0, output
+    assert list(Path.home().glob(".autoloop/*/running/*")) == []
     code, report = _real_status(world)
     assert (code, report["running"], report["needs_you"]) == (0, [], [])
     assert report["last_implement"]["issue"] == 1

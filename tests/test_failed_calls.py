@@ -34,7 +34,7 @@ sys.exit(step.get("code", 0))
 """
 
 GH = """\
-import json, subprocess, sys
+import json, os, subprocess, sys
 from pathlib import Path
 world, args = Path(__file__).parent.parent, sys.argv[1:]
 state = json.loads((world / "github.json").read_text())
@@ -91,7 +91,10 @@ def reply():
     return 0
 
 code = reply()
-(world / "github.json").write_text(json.dumps(state))
+# Replaced as a whole, because a call at the same time must not read half a file.
+new = world / f"github-{os.getpid()}.json"
+new.write_text(json.dumps(state))
+new.replace(world / "github.json")
 sys.exit(code)
 """
 

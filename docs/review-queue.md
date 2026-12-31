@@ -27,7 +27,7 @@ The CI column has one of these:
 | `no checks` | The PR has no checks |
 | `unknown` | GitHub couldn't be asked. The next refresh settles it |
 
-In a private repo, GitHub only tells a job that failed from one that never ran if the `review-queue` job in `autoloop-cleanup.yml` has the permission `actions: read`. `autoloop setup` and `autoloop init` write it. In a repo set up earlier, add it below `checks: read`. Without it, such a job is shown as `fail`.
+In a private repo, GitHub only tells a job that failed from one that never ran if the `review-queue` job in `autoloop-cleanup.yml` has the permission `actions: read`. `autoloop setup` and `autoloop init` write it. In a repo set up earlier, add it below `checks: read`. Without it, such a job is shown as `fail`, with a note that its steps couldn't be read.
 
 **Done** lists the 10 most recently closed PRs, newest first, as `merged <date>` or `closed, not merged`. It's read from GitHub on every refresh, never from the previous body, so it survives a failed run and stays visible after the last open PR merges.
 

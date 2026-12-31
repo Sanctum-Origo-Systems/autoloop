@@ -34,6 +34,26 @@ def gh_error(result: subprocess.CompletedProcess) -> str:
     return reason[:300] or f"gh ended with exit code {result.returncode}"
 
 
+UNREADABLE = "unreadable answer from gh"
+
+
+def read_list(*args: str) -> list[dict]:
+    """Return the list that this `gh` command prints. Raises RuntimeError if there is none.
+
+    Without any entries, `gh` prints `[]`. So an empty answer means that something went wrong.
+    """
+    result = run_gh(*args)
+    if result.returncode != 0:
+        raise RuntimeError(gh_error(result))
+    try:
+        answer = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        answer = None
+    if not isinstance(answer, list):
+        raise RuntimeError(UNREADABLE)
+    return answer
+
+
 def _is_missing(result: subprocess.CompletedProcess) -> bool:
     """True if `gh` failed because there is no issue or pull request with this number."""
     return bool(re.search(r"HTTP 4(04|10)|Could not resolve to an issue", result.stderr or ""))
@@ -78,16 +98,19 @@ REVIEW_QUEUE_CHECK_NAME = "review-queue"
 _JOB_LINK_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
 
 
-def fetch_jobs(run_id: int | str, cfg: AutoLoopConfig) -> list[dict]:
-    """Return the jobs of a workflow run, or [] if GitHub doesn't say.
+STEPS_UNREADABLE = "the steps of the failed job couldn't be read"
+
+
+def fetch_jobs(run_id: int | str, cfg: AutoLoopConfig) -> list[dict] | None:
+    """Return the jobs of a workflow run, or None if GitHub doesn't say.
 
     In a private repo, a workflow needs `actions: read` for this.
     """
     result = run_gh("api", f"repos/{cfg.repo}/actions/runs/{run_id}/jobs?per_page=100")
     try:
-        return json.loads(result.stdout)["jobs"] if result.returncode == 0 else []
+        return json.loads(result.stdout)["jobs"] if result.returncode == 0 else None
     except (ValueError, KeyError, TypeError):
-        return []
+        return None
 
 
 def ran_no_step(job: dict) -> bool:
@@ -95,8 +118,11 @@ def ran_no_step(job: dict) -> bool:
     return job.get("steps") == []
 
 
-def _has_real_failure(checks: list[dict], cfg: AutoLoopConfig) -> bool:
-    """True if one of these failed checks ran, or if GitHub doesn't say whether it did."""
+def _has_real_failure(checks: list[dict], cfg: AutoLoopConfig, notes: list[str]) -> bool:
+    """True if one of these failed checks ran, or if GitHub doesn't say whether it did.
+
+    If its steps couldn't be read, *notes* gets a note about that.
+    """
     not_run: dict[str, set[str]] = {}
     for check in checks:
         link = _JOB_LINK_RE.search(check.get("link") or "")
@@ -105,18 +131,27 @@ def _has_real_failure(checks: list[dict], cfg: AutoLoopConfig) -> bool:
         run_id, job_id = link.groups()
         if run_id not in not_run:
             jobs = fetch_jobs(run_id, cfg)
+            if jobs is None:
+                notes.append(STEPS_UNREADABLE)
+                return True
             not_run[run_id] = {str(job.get("id")) for job in jobs if ran_no_step(job)}
         if job_id not in not_run[run_id]:
             return True
     return False
 
 
-def fetch_ci_status(pr_number: int, cfg: AutoLoopConfig, problems: list[str] | None = None) -> str:
+def fetch_ci_status(
+    pr_number: int,
+    cfg: AutoLoopConfig,
+    problems: list[str] | None = None,
+    notes: list[str] | None = None,
+) -> str:
     """Return the state of a pull request's checks, as `gh pr checks` lists them.
 
     It is the first of these that fits: ``fail``, ``not run`` (a job was cancelled, or failed
     without running a step), ``pending``, ``pass``. ``no checks`` means that there are none, and
     ``unknown`` that GitHub can't be asked. The reason for that is added to *problems*.
+    A job whose steps can't be read counts as failed, and *notes* says so.
 
     The ``review-queue`` job's own check run is excluded.
     """
@@ -129,16 +164,16 @@ def fetch_ci_status(pr_number: int, cfg: AutoLoopConfig, problems: list[str] | N
         checks = json.loads(result.stdout) if result.returncode == 0 else None
     except json.JSONDecodeError:
         checks = None
-    if checks is None:
+    if not isinstance(checks, list):
         if problems is not None:
-            reason = gh_error(result) if result.returncode else "unreadable answer from gh"
+            reason = gh_error(result) if result.returncode else UNREADABLE
             problems.append(f"CI of PR #{pr_number}: {reason}")
         return "unknown"
     checks = [c for c in checks if c.get("name") != REVIEW_QUEUE_CHECK_NAME]
     if not checks:
         return "no checks"
     failed = [c for c in checks if c.get("bucket") == "fail"]
-    if failed and _has_real_failure(failed, cfg):
+    if failed and _has_real_failure(failed, cfg, [] if notes is None else notes):
         return "fail"
     buckets = {c.get("bucket", "") for c in checks}
     if failed or "cancel" in buckets:
@@ -322,13 +357,13 @@ def priority_rank(pr_labels: set[str], issue_labels: set[str]) -> int:
 
 def list_open_prs(cfg: AutoLoopConfig) -> list[dict]:
     """Return every open PR in the repo, regardless of author."""
-    result = run_gh(
-        *("pr", "list", "--repo", cfg.repo, "--state", "open", "--limit", "500"),
-        *("--json", "number,title,body,url,isDraft,mergeable,labels,files"),
-    )
-    if result.returncode != 0:
-        raise RuntimeError(f"Failed to list open PRs: {gh_error(result)}")
-    return json.loads(result.stdout or "[]")
+    try:
+        return read_list(
+            *("pr", "list", "--repo", cfg.repo, "--state", "open", "--limit", "500"),
+            *("--json", "number,title,body,url,isDraft,mergeable,labels,files"),
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(f"Failed to list open PRs: {exc}") from exc
 
 
 def _list_closed_prs(cfg: AutoLoopConfig) -> list[dict]:
@@ -366,6 +401,7 @@ def _fetch_mergeable(pr_number: int, cfg: AutoLoopConfig, problems: list[str]) -
     try:
         return json.loads(result.stdout).get("mergeable") or "UNKNOWN"
     except json.JSONDecodeError:
+        problems.append(f"merge status of PR #{pr_number}: {UNREADABLE}")
         return "UNKNOWN"
 
 
@@ -399,19 +435,22 @@ def _fetch_issue_details(issue_number: int, cfg: AutoLoopConfig, problems: list[
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
-        problems.append(f"issue #{issue_number}: unreadable answer from gh")
+        problems.append(f"issue #{issue_number}: {UNREADABLE}")
         return {"body": "", "labels": set()}
     return {"body": data.get("body", "") or "", "labels": _label_names(data.get("labels"))}
 
 
 def _is_open(number: int, cfg: AutoLoopConfig, problems: list[str]) -> bool:
-    """Return True when issue or PR *number* is open. Fails closed (True) on gh errors."""
+    """Return True when issue or PR *number* is open, or when GitHub doesn't say."""
     result = run_gh("api", f"repos/{cfg.repo}/issues/{number}", "--jq", ".state")
     if result.returncode != 0:
         if not _is_missing(result):
-            problems.append(f"#{number}: {gh_error(result)}")
+            problems.append(f"dependency #{number}: {gh_error(result)}")
         return True
-    return result.stdout.strip().lower() != "closed"
+    state = result.stdout.strip().lower()
+    if state not in ("open", "closed"):
+        problems.append(f"dependency #{number}: {UNREADABLE}")
+    return state != "closed"
 
 
 def find_overlaps(prs: list[dict]) -> dict[int, list[int]]:
@@ -474,7 +513,8 @@ def build_open_rows(
                 deps.append(dep)
         blocking = [d for d in deps if dep_is_open(d, unknown)]
 
-        ci = fetch_ci_status(number, cfg, unknown)
+        ci_notes: list[str] = []
+        ci = fetch_ci_status(number, cfg, unknown, ci_notes)
         notes = []
         if pr.get("isDraft"):
             state = "draft"
@@ -486,7 +526,7 @@ def build_open_rows(
             if mergeable == "CONFLICTING":
                 notes.append("merge conflict")
             if ci == "fail":
-                notes.append("CI failing")
+                notes += ["CI failing", *ci_notes]
             elif ci == "not run":
                 notes.append("CI not run")
             if notes:

@@ -14,13 +14,13 @@ from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_
 from autoloop.mcp_server import _format_remaining, _read_last_runs
 from autoloop.redact import clean_output
 from autoloop.review_queue import (
+    STEPS_UNREADABLE,
     build_open_rows,
     fetch_jobs,
-    gh_error,
     list_open_prs,
     parse_dependency_numbers,
     ran_no_step,
-    run_gh,
+    read_list,
 )
 from autoloop.running import find_run_without_issue, list_running_builds
 
@@ -45,19 +45,8 @@ def _labels(issue: dict) -> set[str]:
 # --- Questions to GitHub ---
 
 
-def _read_list(*args: str) -> list[dict]:
-    """Return the list that this `gh` command prints. Raises RuntimeError if there is none."""
-    result = run_gh(*args)
-    if result.returncode != 0:
-        raise RuntimeError(gh_error(result))
-    answer = json.loads(result.stdout or "[]")
-    if not isinstance(answer, list):
-        raise TypeError("not a list")
-    return answer
-
-
 def _list_open_issues(cfg: AutoLoopConfig) -> list[dict]:
-    issues = _read_list(
+    issues = read_list(
         *("issue", "list", "--repo", cfg.repo, "--state", "open", "--limit", str(_ISSUE_LIMIT)),
         *("--json", "number,title,body,labels,url"),
     )
@@ -71,7 +60,7 @@ def _find_failed_ci(cfg: AutoLoopConfig) -> list[dict]:
     A run that was cancelled says nothing, so the one before it counts.
     """
     branch = default_branch_name(cfg)
-    runs = _read_list(
+    runs = read_list(
         *("run", "list", "--repo", cfg.repo, "--branch", branch, "--event", "push"),
         *("--status", "completed", "--limit", "50"),
         *("--json", "databaseId,workflowDatabaseId,workflowName,conclusion,url"),
@@ -84,14 +73,18 @@ def _find_failed_ci(cfg: AutoLoopConfig) -> list[dict]:
     for run in last.values():
         if run["conclusion"] == "success":
             continue
-        failed = [j for j in fetch_jobs(run["databaseId"], cfg) if j.get("conclusion") in _FAILED]
+        jobs = fetch_jobs(run["databaseId"], cfg)
+        failed = [job for job in jobs or [] if job.get("conclusion") in _FAILED]
         is_not_run = bool(failed) and all(map(ran_no_step, failed))
+        reason = f"the last CI run {'did not run' if is_not_run else 'failed'}"
+        if jobs is None:
+            reason += f"; {STEPS_UNREADABLE}"
         entries.append(
             {
                 "type": "default branch",
                 "number": None,
                 "title": f"{_plain(run['workflowName'])} on {_plain(branch)}",
-                "reason": f"the last CI run {'did not run' if is_not_run else 'failed'}",
+                "reason": reason,
                 "url": run["url"],
                 "command": None,
             }
