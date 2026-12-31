@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from autoloop import implement_issue, prune
+from autoloop import implement_issue, prune, shell
 from autoloop.claude_runner import ClaudeResult
 from autoloop.config import AutoLoopConfig, RepoContext
 from autoloop.mutation import MutationResult
@@ -35,11 +35,12 @@ class World:
 
     def __init__(self, tmp_path: Path, monkeypatch, isolation: str):
         self.origin, self.repo = tmp_path / "origin.git", tmp_path / "repo"
-        _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(self.origin))
-        _git(tmp_path, "clone", "-q", str(self.origin), str(self.repo))
-        _git(self.repo, "checkout", "-q", "-B", "main")
-        self.commit(self.repo, "README.md")
-        _git(self.repo, "push", "-q", "-u", "origin", "main")
+        if not self.repo.exists():
+            _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(self.origin))
+            _git(tmp_path, "clone", "-q", str(self.origin), str(self.repo))
+            _git(self.repo, "checkout", "-q", "-B", "main")
+            self.commit(self.repo, "README.md")
+            _git(self.repo, "push", "-q", "-u", "origin", "main")
         self.ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=self.repo)
         self.cfg = AutoLoopConfig(
             repo="example-org/fox",
@@ -381,7 +382,8 @@ class TestMarkedBranchWithAPR:
             assert f"`{name}`" in exception and "never deleted" in exception
             assert "is open, or was merged without this commit, or GitHub can't" in exception
 
-    def test_mark_stays_if_the_branch_cannot_be_renamed(self, world):
+    def test_mark_stays_if_the_branch_cannot_be_renamed(self, world, monkeypatch):
+        monkeypatch.setattr(shell, "_GIT_LOCK_SECONDS", 0.5)  # nobody deletes the lock file
         world.approved = False
         world.build()
         world.pr_states[BRANCH] = ["MERGED"]

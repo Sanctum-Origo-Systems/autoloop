@@ -5,7 +5,6 @@ command after the other fail while that happens. Real git repos; only gh is a fa
 """
 
 import os
-import shutil
 import subprocess
 from pathlib import Path
 
@@ -16,7 +15,7 @@ from autoloop.edits import BlockedWorktreeError, UnsavedEditsError, save_leftove
 from autoloop.unfinished import mark_unfinished
 from autoloop.unsaved import GitUnclearError
 from tests.test_failed_builds import BRANCH, ISSUE, _git
-from tests.test_lost_work import make_world
+from tests.test_lost_work import make_world, replace_folder
 
 __all__ = ["make_world"]
 
@@ -152,7 +151,7 @@ def test_each_git_command_fails_once(
         _git(world.repo, "push", "-q", "origin", "main")
     contents = leave(world)
     before = tmp_path_factory.mktemp("before") / "world"
-    shutil.copytree(tmp_path, before, symlinks=True)
+    replace_folder(before, tmp_path)
     git = FailingGit(monkeypatch, how)
 
     stopped = 0
@@ -176,6 +175,5 @@ def test_each_git_command_fails_once(
         if not failed:
             assert not message, "nothing failed, so the build must be able to start"
             break
-        shutil.rmtree(tmp_path)
-        shutil.copytree(before, tmp_path, symlinks=True)
+        replace_folder(tmp_path, before)
     assert number > 15 and stopped > 5

@@ -1732,6 +1732,9 @@ class TestControls:
             exec(compile(broken, "broken", "exec"), {})
 
 
+LONG_WAIT = 60  # only a broken test waits this long
+
+
 class TestParallelCleanup:
     @pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
     @pytest.mark.parametrize("stage", ["control", "mutants"])
@@ -1744,13 +1747,15 @@ class TestParallelCleanup:
             f"if os.getcwd() != {str(parallel.path.resolve())!r} and {condition}:\n"
             f"    with open({str(orphan_probe.pid_file)!r}, 'a') as f:\n"
             "        f.write(f'{os.getpid()} ')\n"
-            "    time.sleep(60)\n"
+            f"    time.sleep({4 * LONG_WAIT})\n"
         )
+        interrupted_at = []
 
         def interrupt_when_both_run():
-            deadline = time.monotonic() + 30
+            deadline = time.monotonic() + LONG_WAIT
             while len(orphan_probe.pids()) < 2 and time.monotonic() < deadline:
                 time.sleep(0.02)
+            interrupted_at.append(time.monotonic())
             os.kill(os.getpid(), signal.SIGINT)
 
         def handler(signum, frame):
@@ -1760,14 +1765,14 @@ class TestParallelCleanup:
         previous = signal.signal(signal.SIGINT, handler)
         thread = threading.Thread(target=interrupt_when_both_run)
         thread.start()
-        started = time.monotonic()
         try:
             with pytest.raises(error, match="stop"):
-                parallel.run(_value_mutants(7, 7, 7, 7), mutation_timeout=50)
+                parallel.run(_value_mutants(7, 7, 7, 7), mutation_timeout=3 * LONG_WAIT)
         finally:
             thread.join()
             signal.signal(signal.SIGINT, previous)
-        assert time.monotonic() - started < 40
+        # Ended by the interrupt, and not by the time limit of the mutants.
+        assert time.monotonic() - interrupted_at[0] < LONG_WAIT
         assert len(orphan_probe.pids()) == 2
         assert orphan_probe.alive() == []
 
@@ -1813,6 +1818,29 @@ class TestParallelCleanup:
             mutation._run_side_by_side(task, [1, 0, *[2] * 20], 2)
         assert stopped and all(stopped)
         assert len(stopped) < 21  # items that had not started were dropped
+
+    def test_side_by_side_notices_a_signal_that_does_not_wake_the_main_thread(self):
+        """Regression: Ctrl-C right before the main thread began to wait only counted once a task
+        had ended. The signal goes to another thread here, which has the same effect."""
+
+        def interrupt(signum, frame):
+            raise RuntimeError("stop")
+
+        stopped = []
+
+        def task(item, stop):
+            if item == 0:
+                time.sleep(0.5)  # the main thread waits by then
+                signal.pthread_kill(threading.get_ident(), signal.SIGINT)
+            stopped.append(stop.wait(LONG_WAIT))
+
+        previous = signal.signal(signal.SIGINT, interrupt)
+        try:
+            with pytest.raises(RuntimeError, match="stop"):
+                mutation._run_side_by_side(task, [0, 1], 2)
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        assert stopped == [True, True]
 
     def test_replaced_files_are_restored_after_an_exception(self, tmp_path):
         path = tmp_path / "f.py"

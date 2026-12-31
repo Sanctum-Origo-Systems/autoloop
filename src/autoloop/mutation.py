@@ -28,7 +28,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -660,8 +660,13 @@ def _run_side_by_side[Item, Result](
     with ThreadPoolExecutor(max_workers=workers) as pool:
         try:
             futures = [pool.submit(task, item, stop) for item in items]
-            for future in as_completed(futures):
-                future.result()
+            pending = set(futures)
+            while pending:
+                # In short steps: a signal that comes right before a wait doesn't end that wait,
+                # and Python only handles it after it.
+                done, pending = wait(pending, timeout=1, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
         except BaseException:
             stop.set()
             pool.shutdown(wait=False, cancel_futures=True)  # leaving the `with` block waits
