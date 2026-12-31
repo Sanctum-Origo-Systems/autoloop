@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -17,12 +18,14 @@ if TYPE_CHECKING:
     from autoloop.config import AutoLoopConfig, RepoContext
 
 from autoloop.claude_runner import ClaudeResult, extract_json_object, run_claude
-from autoloop.config import REVIEW_QUEUE_LABEL
+from autoloop.config import QUESTION_LABEL, REVIEW_QUEUE_LABEL
 from autoloop.create_issue import build_issue_body
 from autoloop.implement_issue import detect_issue_type, parse_spec_references, read_conventions
+from autoloop.integrity import _span
 from autoloop.redact import publishable
 from autoloop.review_queue import (
     _DEPENDS_ON_RE,
+    _ZWSP,
     iter_markdown_segments,
     parse_dependency_numbers,
     strip_markdown_code,
@@ -119,6 +122,16 @@ VERDICT:
 - "needs-decomposition" if template complete BUT >{limit} points
 - "rejected" if template incomplete or vague
 
+OPEN QUESTIONS:
+Look for these three gaps, which an implementer would have to fill by guessing:
+1. Does the issue contradict a line of a referenced spec section, if any are given at the end?
+2. Does the issue list the files to change, but leave out a file that has to change too?
+3. Does it delete, overwrite, publish or migrate something without saying what happens
+   when a step fails?
+Ask only about a gap that you can show with a line of the issue. Most issues have none.
+Don't ask what the issue or a comment on it already asks or answers.
+Questions never change the verdict, the points, the priority or the reason.
+
 Respond with JSON only:
 {{{{
   "verdict": "ready" | "needs-decomposition" | "rejected",
@@ -126,11 +139,18 @@ Respond with JSON only:
   "priority": "p0" | "p1" | "p2",
   "reason": "one line",
   "files_missing": true | false,
-  "decomposition": [...]
+  "decomposition": [...],
+  "questions": [...]
 }}}}
 
 Include "decomposition" only if verdict is "needs-decomposition".
 Each sub-issue: {{{{order, title, points, depends_on, files, why_first/why_after}}}}.
+
+Include "questions" only if you found such a gap, and put it last.
+Each question: {{{{question, issue_line, spec_line}}}}.
+- question: one short question. For gap 2, name the file.
+- issue_line: the line of the issue it is about, copied exactly.
+- spec_line: only for gap 1: the line of the spec that says something else, copied exactly.
 """
 
 
@@ -255,9 +275,10 @@ def inherited_labels(parent_labels: list[dict] | None, cfg: AutoLoopConfig) -> l
     """Return the parent's label names that a sub-issue should be created with.
 
     Labels describing the parent's own triage state (including priority) are left out.
-    ``blocked`` is left out too: it is added in a separate step after creation.
+    ``blocked`` is left out too: it is added in a separate step after creation. So is
+    ``question``: each sub-issue is triaged itself.
     """
-    skip = {*cfg.triage_labels, REVIEW_QUEUE_LABEL, *PRIORITY_LABELS, "blocked"}
+    skip = {*cfg.triage_labels, REVIEW_QUEUE_LABEL, *PRIORITY_LABELS, "blocked", QUESTION_LABEL}
     names = [lbl.get("name", "") for lbl in (parent_labels or [])]
     return [name for name in names if name and name not in skip]
 
@@ -502,10 +523,69 @@ def detect_duplicate_issues(
 
 def parse_triage_response(stdout: str) -> dict:
     """Extract JSON verdict from Claude's triage output."""
-    data = extract_json_object(stdout, "verdict")
+    data = extract_json_object(stdout, "verdict") or _parse_without_questions(stdout)
     if data is None:
         return {"verdict": "rejected", "reason": "Failed to parse triage response"}
     return data
+
+
+def _parse_without_questions(stdout: str) -> dict | None:
+    """Read an answer whose questions, which come last, broke the JSON.
+
+    They quote lines of the issue, and a backslash or a quote in one can do that.
+    """
+    match = re.search(r',\s*"questions"\s*:', stdout)
+    if match is None:
+        return None
+    data = extract_json_object(stdout[: match.start()] + "}", "verdict")
+    if data is None:
+        return None
+    needed = {"priority", "reason"}
+    if data["verdict"] == "needs-decomposition":
+        needed.add("decomposition")
+    if not needed <= data.keys():
+        return None
+    logging.warning("The open questions in the triage response could not be parsed")
+    return data
+
+
+MAX_QUESTIONS = 5
+MAX_QUESTION_CHARS = 300
+
+
+def _clean_question_text(value: object) -> str:
+    """Return *value* as one line without secrets, or "" if it isn't text."""
+    if not isinstance(value, str):
+        return ""
+    # Half of a surrogate pair, which JSON can contain, can't be given to `gh`.
+    text = value.encode(errors="replace").decode()
+    return " ".join(publishable(text).split())
+
+
+def format_questions(verdict: dict) -> str:
+    """Return the usable questions of a triage answer as a Markdown list, or "" without any.
+
+    The text is cleaned before it is cut, because half a secret is not recognized. Nothing in it
+    mentions a person or refers to an issue.
+    """
+    questions = verdict.get("questions")
+    items: list[str] = []
+    for entry in questions if isinstance(questions, list) else []:
+        if not isinstance(entry, dict):
+            continue
+        question, issue_line, spec_line = (
+            _clean_question_text(entry.get(key)) for key in ("question", "issue_line", "spec_line")
+        )
+        if not question or not issue_line:
+            continue
+        if len(question) > MAX_QUESTION_CHARS:
+            question = question[: MAX_QUESTION_CHARS - 1] + "…"
+        item = f"{len(items) + 1}. " + re.sub(r"@|#(?=\d)", rf"\g<0>{_ZWSP}", question)
+        item += f"\n   - Issue: {_span(issue_line, MAX_QUESTION_CHARS)}"
+        if spec_line:
+            item += f"\n   - Spec: {_span(spec_line, MAX_QUESTION_CHARS)}"
+        items.append(item)
+    return "\n".join(items[:MAX_QUESTIONS])
 
 
 def parse_duplicate_confirmation(stdout: str) -> dict | None:
@@ -1197,6 +1277,69 @@ def approve_issue(number: int, priority: str, reason: str, cfg: AutoLoopConfig):
     )
 
 
+def _questions_marker(body: str) -> str:
+    """Return the hidden line that says for which issue text the questions were asked."""
+    # GitHub changes line ends and cuts spaces at the end.
+    digest = hashlib.sha256(" ".join(body.split()).encode(errors="replace")).hexdigest()[:16]
+    return f"<!-- autoloop:open-questions {digest} -->"
+
+
+def _has_comment(number: int, marker: str, cfg: AutoLoopConfig) -> bool | None:
+    """Return whether this account or a trusted one posted *marker*. None if that is unknown."""
+    proc = subprocess.run(
+        ["gh", "issue", "view", str(number), "--repo", cfg.repo, "--json", "comments"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    try:
+        return any(
+            marker in comment["body"]
+            for comment in json.loads(proc.stdout)["comments"]
+            if comment.get("viewerDidAuthor")
+            or comment.get("authorAssociation") in TRUSTED_AUTHOR_ASSOCIATIONS
+        )
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def post_open_questions(number: int, body: str, verdict: dict, cfg: AutoLoopConfig):
+    """Post the open questions of a ready issue in one comment, and add the label `question`.
+
+    Each text of an issue gets this once, whatever Claude asks the next time: so a rephrased
+    question isn't posted again, and the label doesn't come back after a person took it off.
+    """
+    questions = format_questions(verdict)
+    if not questions:
+        return
+    marker = _questions_marker(body)
+    has_comment = _has_comment(number, marker, cfg)
+    if has_comment:
+        return
+    comment = (
+        f"{marker}\n\n**Auto-triage — Open questions:**\n\n{questions}\n\n"
+        "They don't stop the build: without an answer, the agent decides. To decide yourself, "
+        f"edit the issue or answer in a comment. Then take the label `{QUESTION_LABEL}` off."
+    )
+    command = ["gh", "issue", "comment", str(number), "--repo", cfg.repo]
+    # Without the comments, nobody knows whether these questions were already asked.
+    if (
+        has_comment is None
+        or subprocess.run([*command, "--body", publishable(comment)]).returncode != 0
+    ):
+        print(f"  The open questions of #{number} couldn't be posted:\n{questions}")
+        return
+    labeled = subprocess.run(
+        ["gh", "issue", "edit", str(number), "--repo", cfg.repo, "--add-label", QUESTION_LABEL],
+    )
+    if labeled.returncode != 0:
+        print(
+            f"  #{number} has open questions, but the label `{QUESTION_LABEL}` couldn't be set. "
+            "If the repo doesn't have it, run `autoloop upgrade`."
+        )
+
+
 def suggest_sub_issue_fields(
     parent_number: int,
     parent_summary: str,
@@ -1419,6 +1562,7 @@ def decompose_issue(
             "decomposition collapsed to a single unit; implementing as-is",
             cfg,
         )
+        post_open_questions(number, parent_summary, result, cfg)
         return
 
     subprocess.run(
@@ -1580,6 +1724,7 @@ def triage_issue(
             )
             results.append(rewrite_result)
             if new_body:
+                new_body = publishable(new_body)  # the text that is on GitHub from now on
                 apply_rewrite(issue["number"], new_body, cfg)
                 results.extend(triage_issue(ctx, {**issue, "body": new_body}, cfg, auto_fix=False))
                 return results
@@ -1676,6 +1821,7 @@ def triage_issue(
         if overlap_notes:
             reason += "\n\n" + "\n".join(overlap_notes)
         approve_issue(issue["number"], verdict["priority"], reason, cfg)
+        post_open_questions(issue["number"], body, verdict, cfg)
     elif verdict["verdict"] == "needs-decomposition":
         points = verdict.get("points") or 0
         limit = size_limit(cfg, depth)
@@ -1687,6 +1833,7 @@ def triage_issue(
                 f" needs-decomposition verdict. Model's note: {verdict['reason']}"
             )
             approve_issue(issue["number"], verdict["priority"], reason, cfg)
+            post_open_questions(issue["number"], issue.get("body") or "", verdict, cfg)
         elif depth >= cfg.max_decomposition_depth:
             print(
                 f"  #{issue['number']}: depth {depth} >= max {cfg.max_decomposition_depth},"

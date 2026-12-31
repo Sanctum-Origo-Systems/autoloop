@@ -24,6 +24,18 @@ autoloop triage --issue 42              # triage a specific issue
 
 By default, triage runs a single pass over untriaged issues. Use `--drain` to loop until no untriaged issues remain — this is useful when decomposition creates new sub-issues that themselves need triage. The `--max-rounds` flag sets a safety limit on drain iterations (default 5).
 
+### Open questions
+
+Before an issue becomes `ready`, triage also looks for three gaps in its text:
+
+1. It contradicts a section of a spec it links to with a `Spec:` line. This needs [`context_paths`](settings.md).
+2. It lists the files to change, but leaves out one that has to change too.
+3. It deletes, overwrites, publishes or migrates something, and doesn't say what happens when a step fails.
+
+If there is such a gap, the issue gets a comment "Open questions", which quotes the line each question is about, and the label `question`. Nothing waits for you: the issue is still `ready`, and without an answer the agent decides itself. To decide yourself, edit the issue or answer in a comment, then take the label off.
+
+Triage asks once for each version of the issue's text. Running it again on the same text posts nothing new and doesn't put the label back. An issue that is rejected, split or handed to a person gets no questions, and one that you label `ready` yourself doesn't go through triage.
+
 ## Implement
 
 ```bash
