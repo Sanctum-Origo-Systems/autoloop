@@ -130,7 +130,7 @@ Look for these three gaps, which an implementer would have to fill by guessing:
    when a step fails?
 Ask only about a gap that you can show with a line of the issue. Most issues have none.
 Don't ask what the issue or a comment on it already asks or answers.
-Questions never change the verdict, the points, the priority or the reason.
+Questions never change the verdict, the points, the priority, the reason or files_missing.
 
 Respond with JSON only:
 {{{{
@@ -523,21 +523,23 @@ def detect_duplicate_issues(
 
 def parse_triage_response(stdout: str) -> dict:
     """Extract JSON verdict from Claude's triage output."""
-    data = extract_json_object(stdout, "verdict") or _parse_without_questions(stdout)
+    # A question can quote a verdict. The answer itself starts before its questions.
+    questions = re.search(r',?\s*"questions"\s*:', stdout)
+    start = questions.start() if questions else None
+    data = extract_json_object(stdout, "verdict", before=start)
+    if data is None and start is not None:
+        data = _parse_without_questions(stdout[:start])
     if data is None:
         return {"verdict": "rejected", "reason": "Failed to parse triage response"}
     return data
 
 
-def _parse_without_questions(stdout: str) -> dict | None:
-    """Read an answer whose questions, which come last, broke the JSON.
+def _parse_without_questions(head: str) -> dict | None:
+    """Read an answer whose questions, which come last, broke the JSON. *head* is what comes before.
 
     They quote lines of the issue, and a backslash or a quote in one can do that.
     """
-    match = re.search(r',\s*"questions"\s*:', stdout)
-    if match is None:
-        return None
-    data = extract_json_object(stdout[: match.start()] + "}", "verdict")
+    data = extract_json_object(head + "}", "verdict")
     if data is None:
         return None
     needed = {"priority", "reason"}
@@ -566,7 +568,7 @@ def format_questions(verdict: dict) -> str:
     """Return the usable questions of a triage answer as a Markdown list, or "" without any.
 
     The text is cleaned before it is cut, because half a secret is not recognized. Nothing in it
-    mentions a person or refers to an issue.
+    mentions a person, refers to an issue or is HTML, which could hide the lines below.
     """
     questions = verdict.get("questions")
     items: list[str] = []
@@ -580,7 +582,7 @@ def format_questions(verdict: dict) -> str:
             continue
         if len(question) > MAX_QUESTION_CHARS:
             question = question[: MAX_QUESTION_CHARS - 1] + "…"
-        item = f"{len(items) + 1}. " + re.sub(r"@|#(?=\d)", rf"\g<0>{_ZWSP}", question)
+        item = f"{len(items) + 1}. " + re.sub(r"[@<]|#(?=\d)", rf"\g<0>{_ZWSP}", question)
         item += f"\n   - Issue: {_span(issue_line, MAX_QUESTION_CHARS)}"
         if spec_line:
             item += f"\n   - Spec: {_span(spec_line, MAX_QUESTION_CHARS)}"

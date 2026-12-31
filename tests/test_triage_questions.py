@@ -121,7 +121,9 @@ def test_prompt_asks_the_three_questions(world):
     assert "leave out a file that has to change too" in rules
     assert "delete, overwrite, publish or migrate" in rules
     assert "when a step fails" in rules
-    assert "never change the verdict" in rules
+    assert (
+        "never change the verdict, the points, the priority, the reason or files_missing" in rules
+    )
     assert "already asks or answers" in rules
     assert '"questions": [...]' in prompt
     assert ISSUE_LINE in prompt and SPEC_LINE in prompt
@@ -198,6 +200,34 @@ def test_a_broken_answer_that_lacks_more_than_the_questions_is_rejected_as_befor
         r'"questions": ["\d"], "decomposition": []}',
     ):
         assert triage_issues.parse_triage_response(text) == rejected
+
+
+# Unescaped quotes, as an issue about triage itself could have.
+QUOTED_VERDICTS = [
+    '{"verdict": "rejected"}',
+    '{"verdict": "rejected", "priority": "p2", "reason": "vague", "questions": []}',
+]
+
+
+@pytest.mark.parametrize("line", QUOTED_VERDICTS)
+def test_a_quoted_verdict_is_not_the_answer(world, line):
+    questions = f'"questions": [{{"question": "Why?", "issue_line": "{line}"}}]'
+    world.answer = f"{json.dumps(READY)[:-1]}, {questions}}}"
+    world.triage()
+
+    assert len(world.prompts) == 1, "the issue isn't rewritten"
+    assert world.labels == {"ready", "p1"}
+    assert not world.questions()
+
+    # With the questions first, nothing of the answer can be read.
+    unreadable = triage_issues.parse_triage_response("no JSON")
+    answer = f"{{{questions}, {json.dumps(READY)[1:]}"
+    assert triage_issues.parse_triage_response(answer) == unreadable
+
+
+def test_a_quoted_verdict_in_valid_json_is_kept_in_its_question(world):
+    world.ask(NO_FAILURE | {"issue_line": QUOTED_VERDICTS[1]})
+    assert f"Issue: `{QUOTED_VERDICTS[1]}`" in world.questions()[0]
 
 
 @pytest.mark.parametrize("verdict", ["rejected", "needs-human"])
@@ -325,6 +355,16 @@ def test_comment_mentions_nobody_and_closes_nothing(world, monkeypatch):
     assert not re.search(r"@\w|#\d", prose)
     assert "\nCloses" not in comment
     assert "`` `x` @jordan-example #14 *** ``" in comment, "a code span, in which nothing is linked"
+
+
+def test_question_can_not_hide_text_as_html(world):
+    text = "<!-- Is <name> kept? --> <b>@jordan-example"
+    world.ask(CONTRADICTION | {"question": text})
+
+    comment = world.questions()[0].partition("-->")[2]  # after the marker
+    assert not re.search(r"<\S*[\w!/?]", comment.replace("<\u200b", ""))
+    assert comment.replace("\u200b", "").count(text) == 1, "the question can still be read"
+    assert f"Issue: `{ISSUE_LINE}`" in comment and f"Spec: `{SPEC_LINE}`" in comment
 
 
 def test_long_answers_are_cut_after_cleaning(world):
