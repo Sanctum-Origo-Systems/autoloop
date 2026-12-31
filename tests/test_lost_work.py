@@ -597,6 +597,13 @@ def _is_there(world) -> bool:
     return _is_in_a_file(world.repo.parent) or _is_in_git(world.repo.parent)
 
 
+def replace_folder(folder: Path, source: Path) -> None:
+    """Make *folder* a copy of *source*. `shutil.copytree` needs five times as long as `cp`."""
+    if folder.exists():
+        shutil.rmtree(folder)
+    subprocess.run(["cp", "-a", str(source), str(folder)], check=True)
+
+
 class Starts:
     """What the tests below start with. Half of their time went into making it again and again.
 
@@ -612,8 +619,7 @@ class Starts:
         if key not in self.saved:
             self.saved[key] = self._make(make_world, *key)
         saved, state = self.saved[key]
-        shutil.rmtree(self.place, ignore_errors=True)
-        shutil.copytree(saved, self.place, symlinks=True)
+        replace_folder(self.place, saved)
         world = make_world(key[0], self.place)
         vars(world).update(copy.deepcopy(state))
         # The index has the inode and the times of each file. `git status` writes the new ones.
@@ -622,7 +628,8 @@ class Starts:
         return world
 
     def _make(self, make_world, isolation, has_submodule, is_built) -> tuple[Path, dict]:
-        shutil.rmtree(self.place, ignore_errors=True)
+        if self.place.exists():
+            shutil.rmtree(self.place)
         self.place.mkdir()
         world = make_world(isolation, self.place)
         _add_folder(world)
@@ -631,7 +638,7 @@ class Starts:
         if is_built:
             assert world.build() is True
         saved = self.folder / f"start-{len(self.saved)}"
-        shutil.copytree(self.place, saved, symlinks=True)
+        replace_folder(saved, self.place)
         names = ("gh_calls", "pr_states", "pr_heads", "builds", "last_commit")
         state = {name: value for name, value in vars(world).items() if name in names}
         return saved, {**state, "is_built": is_built}
