@@ -719,6 +719,8 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
     )
     if checkout.returncode != 0:
         stop(f"Failed to checkout PR #{pr_number}: {checkout.stderr}")
+    # Read before the review: a commit that comes later must not count as reviewed.
+    reviewed_sha = impl._get_commit_sha("HEAD", cwd) if cfg.has_merge_rules else None
 
     try:
         pr_view = subprocess.run(
@@ -874,8 +876,11 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             # On approval, review_feedback is the reviewer's one-line summary.
             summary = str(review_feedback or "").strip()
             summary_line = f"\n\n**Reviewer summary:** {summary}" if summary else ""
+            from autoloop.would_merge import mark_review
+
             comment = (
-                "**Review passed:** mutation gate and semantic review both passed."
+                mark_review(pr_number, reviewed_sha, cwd, cfg)
+                + "**Review passed:** mutation gate and semantic review both passed."
                 + summary_line
                 + missing_issue_note
                 + cost_line

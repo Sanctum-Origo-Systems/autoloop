@@ -3788,7 +3788,9 @@ def implement_single_issue(
                 )
 
         mutation_section = build_mutation_review_section(mutation_report)
-        review_passed_comment = auto_fix and pr_number is not None and approved
+        review_passed_comment = (
+            (auto_fix or cfg.has_merge_rules) and pr_number is not None and approved
+        )
         if mutation_section and pr_number is not None and not review_passed_comment:
             subprocess.run(
                 [
@@ -3810,7 +3812,9 @@ def implement_single_issue(
                 # The PR exists, so the issue stays in review. A rebuild would delete the branch.
                 stopped = f"PR #{pr_number} is open, but its review isn't finished. {exc}"
         elif review_passed_comment:
-            comment = (
+            from autoloop.would_merge import mark_review
+
+            comment = mark_review(pr_number, reviewed_sha, work_dir or log_ctx.repo_dir, cfg) + (
                 "**Review passed:** mutation gate and semantic review both passed."
                 f"\n\n**Cost:** ${total_cost:.2f} total "
                 f"(${impl_cost:.2f} implementation + ${review_cost:.2f} review), "

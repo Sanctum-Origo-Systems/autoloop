@@ -125,6 +125,11 @@ class AutoLoopConfig:
     auto_merge: bool = False
     # Extra labels that block auto-merge; needs-human always blocks.
     auto_merge_block_labels: list[str] = field(default_factory=list)
+    # The [merge] section: which pull requests could be merged without the owner. Merges nothing.
+    merge_low_paths: list[str] = field(default_factory=list)
+    merge_high_paths: list[str] = field(default_factory=list)
+    merge_high_labels: list[str] = field(default_factory=list)
+    merge_account: str = ""
     eval_min_n: int = 20
     fixup_window_days: int = 7
     fixup_ignore: list[str] = field(default_factory=list)
@@ -162,6 +167,11 @@ class AutoLoopConfig:
     default_branch: str = ""
     # Cache for default_branch_name(); filled on first detection so git runs once per config.
     _detected_default_branch: str = field(default="", init=False, repr=False, compare=False)
+
+    @property
+    def has_merge_rules(self) -> bool:
+        """True if autoloop says which pull requests could be merged without the owner."""
+        return bool(self.merge_low_paths or self.merge_high_paths or self.merge_high_labels)
 
     def jev_band(self, point: str, prob: str) -> tuple[float, float]:
         """Resolve the (low, high) Jev band for one probability, falling back to gate_low/high."""
@@ -211,6 +221,34 @@ def parse_upgrade_skip(data: dict) -> list[str]:
     if not isinstance(skip, list) or not all(isinstance(name, str) for name in skip):
         raise ValueError("upgrade.skip must be a list of step names (strings)")
     return skip
+
+
+def read_merge_rules(data: dict, config: AutoLoopConfig) -> None:
+    """Set what decides whether a pull request needs a person, from the parsed autoloop.toml."""
+    if "protected_paths" in data:
+        config.protected_paths = list(data["protected_paths"])
+
+    # A bare string would become a list of letters and silently block nothing.
+    def is_list(value: object) -> bool:
+        return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+    if "auto_merge_block_labels" in data:
+        if not is_list(data["auto_merge_block_labels"]):
+            raise ValueError("auto_merge_block_labels must be a list of label names")
+        config.auto_merge_block_labels = data["auto_merge_block_labels"]
+
+    merge = data.get("merge", {})
+    if not isinstance(merge, dict):
+        raise ValueError("merge must be a table")
+    lists = ("low_paths", "high_paths", "high_labels")
+    if unexpected := sorted(set(merge) - {*lists, "account"}):
+        print(f"Warning: unexpected key(s) in [merge]: {', '.join(unexpected)}", file=sys.stderr)
+    for key in lists:
+        if key in merge:
+            if not is_list(merge[key]):
+                raise ValueError(f"merge.{key} must be a list of strings")
+            setattr(config, f"merge_{key}", merge[key])
+    config.merge_account = str(merge.get("account", ""))
 
 
 _ENV_MAP: dict[str, tuple[str, type]] = {
@@ -343,12 +381,7 @@ def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoL
     if "auto_merge" in data:
         config.auto_merge = bool(data["auto_merge"])
 
-    if "auto_merge_block_labels" in data:
-        block_labels = data["auto_merge_block_labels"]
-        # A bare string would become a list of letters and silently block nothing.
-        if not isinstance(block_labels, list) or not all(isinstance(n, str) for n in block_labels):
-            raise ValueError("auto_merge_block_labels must be a list of label names")
-        config.auto_merge_block_labels = block_labels
+    read_merge_rules(data, config)
 
     if "auto_merge_promotion_level" in data:
         level = str(data["auto_merge_promotion_level"])
@@ -394,9 +427,6 @@ def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoL
         # so an empty table resets it to gate_low/gate_high.
         for point, probs in _parse_jev_bands(jev["bands"]).items():
             config.jev_bands.setdefault(point, {}).update(probs)
-    if "protected_paths" in data:
-        config.protected_paths = list(data["protected_paths"])
-
     if "context_paths" in data:
         config.context_paths = list(data["context_paths"])
 

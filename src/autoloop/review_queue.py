@@ -357,10 +357,13 @@ def priority_rank(pr_labels: set[str], issue_labels: set[str]) -> int:
 
 def list_open_prs(cfg: AutoLoopConfig) -> list[dict]:
     """Return every open PR in the repo, regardless of author."""
+    fields = ["number,title,body,url,isDraft,mergeable,labels,files"]
+    if cfg.has_merge_rules:
+        fields.append("headRefName,headRefOid,baseRefName,isCrossRepository,changedFiles")
     try:
         return read_list(
             *("pr", "list", "--repo", cfg.repo, "--state", "open", "--limit", "500"),
-            *("--json", "number,title,body,url,isDraft,mergeable,labels,files"),
+            *("--json", ",".join(fields)),
         )
     except RuntimeError as exc:
         raise RuntimeError(f"Failed to list open PRs: {exc}") from exc
@@ -426,17 +429,20 @@ def resolve_mergeable(
 
 
 def _fetch_issue_details(issue_number: int, cfg: AutoLoopConfig, problems: list[str]) -> dict:
-    """Return ``{"body": str, "labels": set[str]}`` for an issue (empty on failure)."""
+    """Return ``{"body": str, "labels": set[str]}`` for an issue (empty on failure).
+
+    On a failure, ``is_read`` is False.
+    """
     result = run_gh("issue", "view", str(issue_number), "--repo", cfg.repo, "--json", "body,labels")
     if result.returncode != 0:
         if not _is_missing(result):
             problems.append(f"issue #{issue_number}: {gh_error(result)}")
-        return {"body": "", "labels": set()}
+        return {"body": "", "labels": set(), "is_read": False}
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
         problems.append(f"issue #{issue_number}: {UNREADABLE}")
-        return {"body": "", "labels": set()}
+        return {"body": "", "labels": set(), "is_read": False}
     return {"body": data.get("body", "") or "", "labels": _label_names(data.get("labels"))}
 
 
@@ -478,7 +484,14 @@ def build_open_rows(
     has the reason for everything that couldn't be read.
 
     *open_issues*, with body and labels, saves asking GitHub about these again.
+
+    With merge rules, ``merge`` says whether the PR could be merged without the owner, and why.
     """
+    judge = None
+    if cfg.has_merge_rules:
+        from autoloop.would_merge import Judge
+
+        judge = Judge(cfg)
     open_pr_numbers = {pr["number"] for pr in prs}
     known = {
         issue["number"]: {
@@ -538,7 +551,7 @@ def build_open_rows(
         if number in overlaps:
             notes.append("overlaps " + ", ".join(f"#{n}" for n in overlaps[number]))
 
-        return {
+        row = {
             "pr_number": number,
             "issue_number": issue_number,
             "title": pr.get("title", ""),
@@ -550,6 +563,11 @@ def build_open_rows(
             "next": False,
             "unknown": unknown,
         }
+        if judge:
+            row["merge"] = judge.judge(
+                pr, row, issue["labels"] if issue.get("is_read", True) else None
+            )
+        return row
 
     with ThreadPoolExecutor(_PARALLEL_CALLS) as pool:
         rows = list(pool.map(build_row, prs))
@@ -561,14 +579,24 @@ def build_open_rows(
     return rows
 
 
+def describe_merge(merge: dict) -> str:
+    """Return on one line whether a PR could be merged without the owner, and why."""
+    return f"{merge['level']}, {merge['verdict']}: {merge['reason']}"
+
+
 def format_open_table(rows: list[dict]) -> str:
-    """Return the Open markdown table with columns Next/PR/Issue/Title/State/CI/Notes."""
+    """Return the Open markdown table with columns Next/PR/Issue/Title/State/CI/Notes.
+
+    With merge rules, there is one more, Merge.
+    """
     if not rows:
         return "_No open PRs._"
     lines = [
         "| Next | PR | Issue | Title | State | CI | Notes |",
         "| --- | --- | --- | --- | --- | --- | --- |",
     ]
+    if "merge" in rows[0]:
+        lines = [f"{lines[0]} Merge |", f"{lines[1]} --- |"]
     for row in rows:
         issue = f"#{row['issue_number']}" if row["issue_number"] is not None else "-"
         lines.append(
@@ -576,6 +604,8 @@ def format_open_table(rows: list[dict]) -> str:
             f" | {escape_cell(row['title'])} | {row['state']} | {row['ci']}"
             f" | {'; '.join(row['notes'])} |"
         )
+        if "merge" in row:
+            lines[-1] += f" {escape_cell(describe_merge(row['merge']))} |"
     return "\n".join(lines)
 
 
@@ -640,7 +670,12 @@ def refresh_review_queue(cfg: AutoLoopConfig) -> None:
     except RuntimeError:
         return None
 
-    rows = build_open_rows(list_open_prs(cfg), cfg)
+    prs = list_open_prs(cfg)
+    rows = build_open_rows(prs, cfg)
+    if cfg.has_merge_rules:
+        from autoloop.would_merge import log_statements
+
+        log_statements(prs, rows, cfg)
     done = format_done_table(_list_closed_prs(cfg))
     body = build_queue_body(format_open_table(rows), done)
 
