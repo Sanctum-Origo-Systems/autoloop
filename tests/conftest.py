@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from autoloop import claude_runner, implement_issue
+from autoloop import claude_runner, edits, implement_issue
 from autoloop.config import RepoContext
 from autoloop.shell import run_command
 
@@ -132,7 +132,7 @@ def isolated_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch) -> Path
 def replaced_run_replaces_run_command(monkeypatch) -> None:
     """A test that replaces `subprocess.run` replaces `run_command` too.
 
-    Otherwise such a test would start the real `claude`.
+    Otherwise such a test would start the real `claude` or `git`.
     """
 
     def run(command, *, own_session=True, **kwargs):
@@ -140,7 +140,7 @@ def replaced_run_replaces_run_command(monkeypatch) -> None:
             return run_command(command, own_session=own_session, **kwargs)
         return subprocess.run(command, **kwargs)
 
-    for module in (claude_runner, implement_issue):
+    for module in (claude_runner, edits, implement_issue):
         monkeypatch.setattr(module, "run_command", run)
 
 
