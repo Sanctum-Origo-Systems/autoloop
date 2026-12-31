@@ -306,8 +306,8 @@ def test_upgraded_v0_21_0_becomes_the_current_template():
 def test_upgraded_v0_1_0_becomes_the_template_file():
     """That workflow had only pull_request_target, so it gets pull_request instead."""
     after = move_merged_pr_jobs(RELEASED["v0.1.0-upgraded-by-v0.32.0"])
-    assert after == WORKFLOWS["template"]
-    assert "autoloop@v0.32.0" in after
+    # The template has the pin of the newest release. This step keeps the installed version.
+    assert after == re.sub(r"autoloop@v[\d.]+", "autoloop@v0.32.0", WORKFLOWS["template"])
 
 
 @pytest.mark.parametrize("ref", ["v0.31.0", "v0.32.0", "my-branch"])
@@ -474,7 +474,7 @@ def test_upgrade_of_a_workflow_on_the_blocked_event(repo, commands, monkeypatch,
     assert f"    {MergedPRJobs().summary[0]}\n" in capsys.readouterr().out
     after = _committed(repo, WORKFLOW_PATH)
     current = WORKFLOWS["template"] if "v0.1.0" in version else WORKFLOW_TEMPLATE
-    assert _load(after) == _load(current.replace("autoloop@v0.32.0", "autoloop@v0.33.0"))
+    assert _load(after) == _load(re.sub(r"autoloop@v[\d.]+", "autoloop@v0.33.0", current))
     assert TARGET not in after
 
     state = FakeState(after)
