@@ -283,22 +283,22 @@ def _pick(item: dict, fields: dict[str, Field], names: list[str], repo: str) -> 
 
 
 def _names(options: dict, fields: dict[str, Field]) -> list[str]:
-    names = options["--json"].split(",")
+    names = options["json"].split(",")
     if unknown := [name for name in names if name not in fields]:
         raise GitLabError(f"the trial for GitLab doesn't know the field(s) {', '.join(unknown)}")
     return names
 
 
 def _list(kind: str, options: dict) -> str:
-    repo, fields = options["--repo"], _ISSUE if kind == "issues" else _MR
+    repo, fields = options["repo"], _ISSUE if kind == "issues" else _MR
     names = _names(options, fields)
     states = {"open": "opened", "closed": "closed", "all": "all"}
-    search = {"state": states[options.get("--state", "open")]}
-    if label := options.get("--label"):
+    search = {"state": states[options.get("state", "open")]}
+    if label := options.get("label"):
         search["labels"] = label
-    if branch := options.get("--head"):
+    if branch := options.get("head"):
         search["source_branch"] = branch
-    found = ask_all(f"{_project(repo)}/{kind}", int(options.get("--limit", 30)), **search)
+    found = ask_all(f"{_project(repo)}/{kind}", int(options.get("limit", 30)), **search)
     if "statusCheckRollup" in names:
         raise GitLabError("GitLab's list of merge requests has no pipelines")
     with ThreadPoolExecutor(PARALLEL_CALLS) as pool:  # some fields take a question each
@@ -306,12 +306,12 @@ def _list(kind: str, options: dict) -> str:
 
 
 def _view_issue(options: dict, number: str) -> str:
-    repo, names = options["--repo"], _names(options, _ISSUE)
+    repo, names = options["repo"], _names(options, _ISSUE)
     return json.dumps(_pick(ask(f"{_project(repo)}/issues/{number}"), _ISSUE, names, repo))
 
 
 def _view_mr(options: dict, number: str) -> str:
-    repo, names = options["--repo"], _names(options, _MR)
+    repo, names = options["repo"], _names(options, _MR)
     mr = _read_mr(repo, number, settled=bool(_OF_LAST_PUSH & set(names)))
     return json.dumps(_pick(mr, _MR, names, repo))
 
@@ -321,14 +321,14 @@ def _edit(kind: str, options: dict, number: str) -> str:
     data = {
         name: ",".join(labels)
         for name, labels in (
-            ("add_labels", options.get("--add-label")),
-            ("remove_labels", options.get("--remove-label")),
+            ("add_labels", options.get("add-label")),
+            ("remove_labels", options.get("remove-label")),
         )
         if labels
     }
     if not data:
         raise GitLabError("the trial for GitLab can only edit labels")
-    return ask(f"{_project(options['--repo'])}/{kind}/{number}", "PUT", data)["web_url"]
+    return ask(f"{_project(options['repo'])}/{kind}/{number}", "PUT", data)["web_url"]
 
 
 def for_gitlab(text: str) -> str:
@@ -342,38 +342,38 @@ def for_gitlab(text: str) -> str:
 
 
 def _comment(kind: str, options: dict, number: str) -> str:
-    path = f"{_project(options['--repo'])}/{kind}/{number}/notes"
-    ask(path, "POST", {"body": for_gitlab(options["--body"])})
+    path = f"{_project(options['repo'])}/{kind}/{number}/notes"
+    ask(path, "POST", {"body": for_gitlab(options["body"])})
     return ""
 
 
 def _create_mr(options: dict) -> str:
     data = {
-        "source_branch": options["--head"],
-        "target_branch": options["--base"],
-        "title": options["--title"],
-        "description": for_gitlab(options["--body"]),
+        "source_branch": options["head"],
+        "target_branch": options["base"],
+        "title": options["title"],
+        "description": for_gitlab(options["body"]),
     }
-    if login := options.get("--assignee"):
+    if login := options.get("assignee"):
         people = ask(f"users?{urlencode({'username': login})}")
         if not people:
             raise GitLabError(f"there is no GitLab user {login!r} to assign")
         data["assignee_id"] = people[0]["id"]
-    return ask(f"{_project(options['--repo'])}/merge_requests", "POST", data)["web_url"]
+    return ask(f"{_project(options['repo'])}/merge_requests", "POST", data)["web_url"]
 
 
 def _diff(options: dict, number: str) -> str:
-    repo = options["--repo"]
+    repo = options["repo"]
     _read_mr(repo, number, settled=True)
     path = f"{_project(repo)}/merge_requests/{number}"
-    if "--name-only" in options:
+    if "name-only" in options:
         return "\n".join(_changed_files(path))
     return _glab(f"{path}/raw_diffs")
 
 
 def _checkout(options: dict, number: str) -> str:
     """Check out the branch of the merge request in the current folder, as `gh` does."""
-    mr = _read_mr(options["--repo"], number)
+    mr = _read_mr(options["repo"], number)
     if _is_from_outside(mr):
         raise GitLabError(f"!{number} comes from another project")
     branch = mr["source_branch"]
@@ -404,7 +404,7 @@ _BUCKETS = {
 
 
 def _list_checks(options: dict, number: str) -> str:
-    repo = options["--repo"]
+    repo = options["repo"]
     mr = _read_mr(repo, number, settled=True)
     checks = [{**check, "bucket": _BUCKETS[check["conclusion"]]} for check in _checks(mr, repo)]
     if not checks:
@@ -427,17 +427,17 @@ _RUN: dict[str, Field] = {
 
 
 def _list_runs(options: dict) -> str:
-    if options.get("--event") != "push" or options.get("--status") != "completed":
+    if options.get("event") != "push" or options.get("status") != "completed":
         raise GitLabError("the trial for GitLab only lists finished pipelines for a push")
-    repo, names = options["--repo"], _names(options, _RUN)
-    search = {"ref": options["--branch"], "source": "push", "scope": "finished"}
-    found = ask_all(f"{_project(repo)}/pipelines", int(options.get("--limit", 20)), **search)
+    repo, names = options["repo"], _names(options, _RUN)
+    search = {"ref": options["branch"], "source": "push", "scope": "finished"}
+    found = ask_all(f"{_project(repo)}/pipelines", int(options.get("limit", 20)), **search)
     return json.dumps([_pick(pipeline, _RUN, names, repo) for pipeline in found])
 
 
 def _closing_mrs(options: dict) -> str:
     """Answer the question which open pull requests close an issue."""
-    values = dict(option.split("=", 1) for option in options["-f"] + options.get("-F", []))
+    values = dict(option.split("=", 1) for option in options["f"] + options.get("F", []))
     if "closedByPullRequestsReferences" not in values["query"]:
         raise GitLabError("the trial for GitLab doesn't know this GraphQL query")
     path = f"{_project(values['owner'] + '/' + values['name'])}/issues/{values['number']}"
@@ -478,17 +478,17 @@ _COMMENTS_JQ = ".[] | {login: .user.login, body: .body}"
 
 
 def _api(options: dict, path: str) -> str:
-    jq = options.get("--jq")
+    jq = options.get("jq")
     if path == "graphql":
         return _closing_mrs(options)
     if path == "user" and jq == ".login":
         return ask("user")["username"]
-    if match := re.fullmatch(r"repos/(.+)/issues/(\d+)", path):
+    match = re.fullmatch(r"repos/(.+)/issues/(\d+)", path)
+    if match and jq in (None, ".state"):
         issue = _rest_issue(ask(f"{_project(match[1])}/issues/{match[2]}"))
-        if jq in (None, ".state"):
-            return issue["state"] if jq else json.dumps(issue)
+        return issue["state"] if jq else json.dumps(issue)
     match = re.fullmatch(r"repos/(.+)/issues/(\d+)/comments\?per_page=100", path)
-    if match and jq == _COMMENTS_JQ and "--paginate" in options:
+    if match and jq == _COMMENTS_JQ and "paginate" in options:
         # Issues and pull requests share this path on GitHub. autoloop only asks for the latter.
         notes = _comments(f"{_project(match[1])}/merge_requests/{match[2]}")
         lines = ({"login": note["author"]["username"], "body": note["body"]} for note in notes)
@@ -504,38 +504,38 @@ def _api(options: dict, path: str) -> str:
 
 # --- The command line ---
 
-_LABELS = ("--add-label", "--remove-label")
-# For each command: the function, how many arguments it has, and the options.
+_LABELS = ("add-label", "remove-label")
+# For each command: the function, how many arguments it has, and the options without dashes.
 _COMMANDS: dict[tuple[str, str], tuple[Callable[..., str], int, tuple[str, ...]]] = {
     ("issue", "list"): (
         lambda options: _list("issues", options),
         0,
-        ("--label", "--state", "--limit", "--json"),
+        ("label", "state", "limit", "json"),
     ),
-    ("issue", "view"): (_view_issue, 1, ("--json",)),
+    ("issue", "view"): (_view_issue, 1, ("json",)),
     ("issue", "edit"): (lambda *args: _edit("issues", *args), 1, _LABELS),
-    ("issue", "comment"): (lambda *args: _comment("issues", *args), 1, ("--body",)),
+    ("issue", "comment"): (lambda *args: _comment("issues", *args), 1, ("body",)),
     ("pr", "list"): (
         lambda options: _list("merge_requests", options),
         0,
-        ("--head", "--state", "--limit", "--json"),
+        ("head", "state", "limit", "json"),
     ),
-    ("pr", "view"): (_view_mr, 1, ("--json",)),
+    ("pr", "view"): (_view_mr, 1, ("json",)),
     ("pr", "edit"): (lambda *args: _edit("merge_requests", *args), 1, _LABELS),
-    ("pr", "comment"): (lambda *args: _comment("merge_requests", *args), 1, ("--body",)),
-    ("pr", "create"): (_create_mr, 0, ("--title", "--body", "--head", "--base", "--assignee")),
-    ("pr", "diff"): (_diff, 1, ("--name-only",)),
+    ("pr", "comment"): (lambda *args: _comment("merge_requests", *args), 1, ("body",)),
+    ("pr", "create"): (_create_mr, 0, ("title", "body", "head", "base", "assignee")),
+    ("pr", "diff"): (_diff, 1, ("name-only",)),
     ("pr", "checkout"): (_checkout, 1, ()),
-    ("pr", "checks"): (_list_checks, 1, ("--json",)),
+    ("pr", "checks"): (_list_checks, 1, ("json",)),
     ("run", "list"): (
         _list_runs,
         0,
-        ("--branch", "--event", "--status", "--limit", "--json"),
+        ("branch", "event", "status", "limit", "json"),
     ),
-    ("api", ""): (_api, 1, ("--jq", "--paginate", "-f", "-F")),
+    ("api", ""): (_api, 1, ("jq", "paginate", "f", "F")),
 }
-_FLAGS = ("--name-only", "--paginate")
-_REPEATED = (*_LABELS, "-f", "-F")
+_FLAGS = ("name-only", "paginate")
+_REPEATED = (*_LABELS, "f", "F")
 
 
 def answer(args: list[str]) -> str:
@@ -549,24 +549,25 @@ def answer(args: list[str]) -> str:
     others = []
     rest = iter(args[words:])
     for arg in rest:
-        if not arg.startswith("-"):
+        option = arg.lstrip("-")
+        if option == arg:
             others.append(arg)
-        elif arg not in known and (arg != "--repo" or name[0] == "api"):
+        elif option not in known and (option != "repo" or name[0] == "api"):
             raise GitLabError(f"the trial for GitLab doesn't know the option {arg}")
-        elif arg in _FLAGS:
-            options[arg] = True
-        elif arg in _REPEATED:
-            options.setdefault(arg, []).append(next(rest))
+        elif option in _FLAGS:
+            options[option] = True
+        elif option in _REPEATED:
+            options.setdefault(option, []).append(next(rest))
         else:
-            options[arg] = next(rest)
+            options[option] = next(rest)
     needed = {
-        "list": ("--json",),
-        "view": ("--json",),
-        "checks": ("--json",),
-        "comment": ("--body",),
+        "list": ("json",),
+        "view": ("json",),
+        "checks": ("json",),
+        "comment": ("body",),
     }.get(name[1], ())
     if name[0] != "api":
-        needed += ("--repo",)
+        needed += ("repo",)
     if len(others) != count or not all(option in options for option in needed):
         raise GitLabError("the trial for GitLab needs other arguments")
     if name[0] != "api" and not all(other.isdecimal() for other in others):
