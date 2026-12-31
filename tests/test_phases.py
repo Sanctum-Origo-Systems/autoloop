@@ -9,6 +9,7 @@ import pytest
 
 from autoloop import implement_issue, phases
 from autoloop.eval import load_run_history
+from autoloop.mutation import MutationResult
 from tests.test_default_branch_check import CHECK, FAIL, real_builds
 from tests.test_failed_builds import _git, _low_kill_rate, world
 
@@ -144,6 +145,23 @@ def test_pull_request_names_a_flaky_test(real_builds, monkeypatch, capsys, attem
     out = capsys.readouterr().out
     assert "They are probably flaky:\ntests/check.py::test_fox\n" in out
     assert json.loads((real_builds.ctx.data_dir / "run_history.jsonl").read_text())["success"]
+
+
+def test_pull_request_names_a_flaky_test_of_an_attempt_with_a_low_kill_rate(world, monkeypatch):
+    world.cfg.max_retries = 2
+    low = MutationResult(0, 1, 0.0, False, flaky_tests=["tests/check.py::test_fox"])
+    outcomes = iter([implement_issue.MutationGateError(implement_issue.MutationReport(low), 50)])
+
+    def gate(*args):
+        if error := next(outcomes, None):
+            raise error
+
+    monkeypatch.setattr(implement_issue, "mutation_gate", gate)
+
+    assert world.build() is True
+
+    assert world.builds == 2
+    assert "```\ntests/check.py::test_fox\n```" in _pr_body(world)
 
 
 def test_test_that_always_fails_runs_twice(real_builds, monkeypatch):

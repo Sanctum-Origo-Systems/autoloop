@@ -60,6 +60,27 @@ Comments can be public. AutoLoop cleans the test output before it puts it in one
 
 Use about three times what `mutation.test_cmd` (or `verify_cmd`) takes on the machine that runs AutoLoop. If the first run takes more than half of the timeout, a warning gives the measured time and a value to set. A much higher value only makes mutants with an endless loop take longer.
 
+## Running the changed tests first
+
+Without this, every mutant runs against all your tests. The tests that came with the change often catch it already, so AutoLoop can run those first. Say how to run a list of test files, here for pytest:
+
+```toml
+[mutation]
+mode = "changed-lines"
+targeted_cmd = "uv run pytest -q -x {files}"
+```
+
+For each mutant, the test files that the pull request added or changed run first. If they catch it, it is killed, and the next mutant follows. If they don't, or if the mutant makes pytest skip them all, the full command (`mutation.test_cmd` or `verify_cmd`) runs as usual. Only that decides that a mutant survived. The log says how many mutants the changed tests caught, and how many needed the full command.
+
+- **`{files}`** is replaced with the paths, already quoted for the shell. Don't put quotes around it.
+- **With a coverage minimum,** such as `--cov-fail-under` in pytest's `addopts`, add `--no-cov` to `targeted_cmd`. Otherwise the command can fail without a failing test, and the mutant counts as killed.
+- **Which files:** those that match `test_pattern` and that pytest collects by default (`test_*.py` and `*_test.py`). If the pull request changes none, only the full command runs.
+- **A check first:** the changed tests run once on the unmutated code. If they fail, find no tests, time out, go over the memory limit or are too many for one command, only the full command is used, and the log says why. With more than one worker, they also run once in a copy of the repo.
+- **Limits:** `mutation.timeout` and `mutation.memory_limit` apply to each of the two commands. If the changed tests time out, the mutant counts as timed out, and the full command doesn't run for it. The result can then differ from that of the full command alone, in which another test might have failed before the one that hangs. It can also differ the other way: a changed test catches the mutant, but the full command alone would time out in a test that didn't change.
+- **The full command has to run these test files too.** Otherwise a mutant could be killed that the full command alone would let survive.
+
+What it saves depends on how many mutants the changed tests catch. An example, measured on one pull request of AutoLoop itself, with 13 mutants and a full command of 1,417 tests that takes 17 seconds: the changed tests caught 11 mutants, so only 2 needed the full command. The mutation check took 90 seconds instead of 147, and 120 instead of 197 when it was repeated on a busier machine. The killed and surviving mutants were the same. Both commands stopped at the first failure (`-x`).
+
 ## Choosing `mutation.workers`
 
 With the default of `1`, mutants run one after the other. A higher value tests several at once, each worker in its own temporary copy of the repo. The results are meant to be the same, only faster. Start with `2`. Go up to the number of CPU cores divided by the number of cores one test run keeps busy: for tests that use a single core on an 8-core machine, that is at most `8`. If tests already use all cores (e.g. `pytest -n auto`), keep `1`. Before the first mutant, there are two extra rounds of test runs, so a few quick mutants gain little.
