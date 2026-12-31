@@ -200,6 +200,7 @@ jobs:
       issues: write
       pull-requests: read
       checks: read
+      actions: read  # tells a job that failed from one that never ran
     steps:
       # Read autoloop.toml from the default branch, never from the PR under review.
       - name: Check out default branch
