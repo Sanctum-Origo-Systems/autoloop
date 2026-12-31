@@ -64,7 +64,7 @@ With `test_integrity_guard = true`, `implement` checks that a pull request doesn
 | `parametrize` case or fixture `params` value removed or changed | violation |
 | Test skipped, marked `xfail`, or given a decorator the guard doesn't know | violation |
 | The checked function patched, a name used in a check set differently, or code outside a test that changes an object or can stop the file | violation |
-| `--deselect`, `--ignore`, `--ignore-glob`, `-k` or `-m` added to `addopts`, or given another value | violation |
+| `--deselect`, `--ignore`, `--ignore-glob`, `-k` or `-m` added to `addopts`, or given another value; `--collect-only` or `@file` added | violation |
 | Test renamed, with every check kept | change |
 | Parameters, decorators or setup changed, with every check kept. This includes removing a whole `parametrize` mark whose values no check uses | change |
 | Expected dict that gained keys, with every old value kept | change |
@@ -90,4 +90,5 @@ The guard reads `addopts` in `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pyte
 ### Known limits
 
 - **Changed setup:** the guard can't judge whether it still tests the right thing, such as an easier input (`run("fox")` becomes `run("")`) or a removed `parametrize` mark. That's why those edits are listed: read them in the comment. A helper in another file that does less or skips is only listed if the test's call of it is new. An [attack review](pull-requests.md#attack-risky-changes) can find more of them.
-- **Other ways to leave tests out:** settings such as `testpaths` or `python_files`, and options in `verify_cmd`, in a CI workflow or in `PYTEST_ADDOPTS`, are not looked at.
+- **Other ways to leave tests out:** settings such as `testpaths` or `python_files`, and options in `verify_cmd`, in a CI workflow or in `PYTEST_ADDOPTS`, are not looked at. In `addopts`, these get through: `-p no:python`, `-o` with a setting such as `python_functions=…`, test paths, and new content of an `@file` that was there before.
+- **Deleted config files:** pytest may then use another one that was there before. Its options don't count as new.

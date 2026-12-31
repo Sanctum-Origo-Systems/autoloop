@@ -155,6 +155,59 @@ def test_weaker_test_that_a_person_repaired_later_is_still_flagged(rounds):
     assert "`test_jump`" in comment
 
 
+def _update_branch(world, main: dict[str, str], pr: dict[str, str]) -> None:
+    """Push *main* to the default branch, and merge that into the PR, with *pr* on top."""
+    folder = world.repo.parent / "colleague"
+    _git(world.repo.parent, "clone", "-q", str(world.origin), str(folder))
+    for name, text in main.items():
+        (folder / name).write_text(text)
+    _git(folder, "add", "-A")
+    _git(folder, "commit", "-q", "-m", "feat: main moves on")
+    _git(folder, "push", "-q", "origin", "HEAD:main")
+    _git(folder, "checkout", "-q", BRANCH)
+    _git(folder, "merge", "-q", "--no-commit", "--no-ff", "origin/main")
+    for name, text in pr.items():
+        (folder / name).write_text(text)
+    _git(folder, "add", "-A")
+    _git(folder, "commit", "-q", "-m", "chore: merge main")
+    _git(folder, "push", "-q", "origin", BRANCH)
+
+
+@pytest.mark.parametrize("is_dropped", [False, True])
+def test_newer_main_that_was_merged_during_a_fix(rounds, is_dropped):
+    """The edits of main aren't the PR's. A test of main that the merge drops is."""
+    if is_dropped:
+        main, pr = {TESTS: GOOD + "\ndef test_run(fox):\n    assert fox.run()\n"}, {TESTS: GOOD}
+    else:
+        main, pr = {TESTS: NO_JUMP, "autoloop.toml": "x = 1\n"}, {}
+    updates = [(main, pr)]
+    rounds.after_review = lambda: updates and _update_branch(rounds, *updates.pop())
+
+    comments = _build(rounds, {"fox.py": "JUMP = 3\n"})
+
+    if is_dropped:
+        assert "`test_run`" in comments[0]
+        assert (_labels(rounds), _decision(rounds)) == (BOTH, "skipped-integrity")
+    else:
+        assert (comments, _labels(rounds), len(rounds.merges)) == ([], [], 1)
+
+
+def test_failed_fetch_is_a_violation(rounds, monkeypatch):
+    real_run = implement_issue.run_command
+
+    def run(cmd, **kwargs):
+        if cmd[:2] == ["git", "fetch"]:
+            return subprocess.CompletedProcess(cmd, 128, b"", b"")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(implement_issue, "run_command", run)
+    head = lambda *args: (True, _git(rounds.repo, "rev-parse", BRANCH))  # noqa: E731
+    monkeypatch.setattr(implement_issue, "run_auto_fix_loop", head)
+    (comment,) = _build(rounds)
+    assert "git can't fetch the newest commits" in comment
+    assert (_labels(rounds), _decision(rounds)) == (BOTH, "skipped-integrity")
+
+
 def _agent_deletes(world, monkeypatch, text):
     def agent(issue, previous_errors=None, *, repo_dir=None):
         (repo_dir / TESTS).write_text(text)

@@ -2194,13 +2194,25 @@ def check_automatic_fix(
     """Run the test guard on *commit*, the head of a PR after an automatic fix.
 
     What isn't in *known* and *known_protected* yet is reported, and added to them. The commit may
-    be missing in the local repo. If it is None or can't be fetched, that is a violation.
+    be missing in the local repo, and the default branch may be behind the one that was merged into
+    the PR, so both are fetched. If that fails or the commit is None, that is a violation.
     """
-    if commit and _get_commit_sha(commit, repo_dir) is None:
-        fetch = ["git", "fetch", "--quiet", "origin", branch]
-        run_command(fetch, own_session=False, cwd=repo_dir, capture_output=True)
     if commit:
+        base = default_branch_name(cfg)
+        fetch = [
+            "git",
+            "fetch",
+            "--quiet",
+            "origin",
+            f"+refs/heads/{base}:refs/remotes/origin/{base}",
+        ]
+        if _get_commit_sha(commit, repo_dir) is None:
+            fetch.append(f"refs/heads/{branch}")
+        fetched = run_command(fetch, own_session=False, cwd=repo_dir, capture_output=True)
         found = check_test_integrity(commit, repo_dir)
+        if fetched.returncode != 0:
+            reason = "git can't fetch the newest commits, so the comparison may be wrong"
+            found.violations.append(Finding("tests", "", reason))
         protected = find_protected_changes(commit, repo_dir)
     else:
         reason = "the commit after the automatic fix is unknown, so it can't be compared"

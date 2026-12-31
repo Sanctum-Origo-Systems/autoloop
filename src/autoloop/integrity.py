@@ -1349,6 +1349,7 @@ PYTEST_FILES = {
     "setup.cfg",
 }
 _LEAVE_OUT_OPTIONS = {"--deselect", "--ignore", "--ignore-glob"}
+_COLLECT_ONLY_OPTIONS = {"--collect-only", "--collectonly", "--co"}
 # `-k` or `-m`, also behind other short options (`-qm slow`), but not in the value of one, such as
 # `-rk`. `-n` is from pytest-xdist.
 _SHORT_OPTION_RE = re.compile(r"-[^-=cnoprWkm]*([km])(.*)", re.DOTALL)
@@ -1368,6 +1369,8 @@ def _addopts(source: bytes, name: str) -> list[str]:
     else:
         parser = configparser.ConfigParser(interpolation=None)
         parser.optionxform = str
+        # As in pytest, a comment behind the section isn't part of its name, also if it has a `]`.
+        parser.SECTCRE = re.compile(r"\[(?P<header>[^#;]+)\]")
         parser.read_string("\n".join(text.splitlines()))
         section = "tool:pytest" if name == "setup.cfg" else "pytest"
         values = [parser.get(section, "addopts", fallback="")]
@@ -1384,6 +1387,8 @@ def _leave_out_options(args: list[str]) -> Iterator[str]:
         name, has_value, value = arg.partition("=")
         if name in _LEAVE_OUT_OPTIONS:
             yield shlex.join([name, value if has_value else next(rest, "")])
+        elif arg in _COLLECT_ONLY_OPTIONS or arg.startswith("@"):  # @file: more options are there
+            yield shlex.join([arg])
         elif match := _SHORT_OPTION_RE.fullmatch(arg):
             value = match[2].removeprefix("=") if match[2] else next(rest, "")
             yield shlex.join([f"-{match[1]}", value])

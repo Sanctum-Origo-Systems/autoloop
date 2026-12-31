@@ -992,6 +992,9 @@ def test_guard_allows_an_option_that_was_there_before(repo, name, old, new):
         ('"-qm \\"not slow\\""', ["-m 'not slow'"]),
         ('"-xvmslow"', ["-m slow"]),
         ('"-k= --deselect=a"', ["-k ''", "--deselect a"]),
+        ('"-v --collect-only"', ["--collect-only"]),
+        ('["--co", "--collectonly"]', ["--co", "--collectonly"]),
+        ('"-v @options.txt"', ["@options.txt"]),
         (
             '"""\n  -v\n  --deselect tests/a.py\n  -m fast\n"""',
             ["--deselect tests/a.py", "-m fast"],
@@ -1010,6 +1013,15 @@ def test_guard_reads_an_ini_value_over_several_lines(repo):
     assert [v.code for v in report.violations] == ["--deselect tests/a.py", "-k 'not 100%'"]
 
 
+@pytest.mark.parametrize("comment", ["# see [docs]", "; see [docs]", "# fox", ""])
+@pytest.mark.parametrize(
+    ("name", "section"), [("pytest.ini", "pytest"), ("setup.cfg", "tool:pytest")]
+)
+def test_guard_reads_a_section_with_a_comment_behind_it(repo, name, section, comment):
+    new = f"[{section}]  {comment}\naddopts = {SKIP}\n"
+    assert [v.code for v in repo({}, {name: new}).violations] == [SKIP]
+
+
 @pytest.mark.parametrize("option", ["-m", "-k"])
 def test_guard_flags_another_value(repo, option):
     """The guard can't tell which of the two selects more tests."""
@@ -1022,6 +1034,14 @@ def test_guard_allows_an_option_in_another_form_or_file(repo):
     old = _ini("--ignore tests/a.py -k 'not slow'", "tool:pytest")
     new = _toml('["--ignore=tests/a.py", "-knot slow"]')
     assert repo({"setup.cfg": old}, {"setup.cfg": None, "pyproject.toml": new}) == IntegrityReport()
+
+
+@pytest.mark.parametrize("names", [("a/pytest.ini", "tox.ini"), ("tox.ini", "a/pytest.ini")])
+def test_guard_allows_an_option_that_moved_in_either_direction(repo, names):
+    """The old options of every file count, whatever the order of the files is."""
+    old, new = names
+    files = {old: _ini(SKIP), new: _ini("-v")}
+    assert repo(files, {old: _ini("-v"), new: _ini(SKIP)}) == IntegrityReport()
 
 
 def test_guard_flags_an_option_copied_to_another_project(repo):
@@ -1068,3 +1088,26 @@ def test_guard_takes_a_commit(repo, tmp_path):
     head = ["git", "rev-parse", "HEAD"]
     commit = subprocess.run(head, cwd=tmp_path, capture_output=True, text=True).stdout.strip()
     assert [v.code for v in check_test_integrity(commit, tmp_path).violations] == [SKIP]
+
+
+@pytest.mark.parametrize(
+    ("fails", "file"),
+    [
+        (lambda cmd: "--no-renames" in cmd, "tests"),
+        (lambda cmd: cmd[1] == "show" and cmd[2].startswith("feature:"), "pytest.ini"),
+        (lambda cmd: cmd[1] == "show" and not cmd[2].startswith("feature:"), "pytest.ini"),
+    ],
+    ids=["listing", "new version", "old version"],
+)
+def test_guard_flags_when_git_fails_for_a_config_file(repo, monkeypatch, fails, file):
+    real_run = subprocess.run
+
+    def run(cmd, **kwargs):
+        if fails(cmd):
+            empty = "" if kwargs.get("text") else b""
+            return subprocess.CompletedProcess(cmd, 128, empty, empty)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", run)
+    report = repo({"pytest.ini": _ini("-v")}, {"pytest.ini": _ini("-q")})
+    assert [(v.file, "git can't" in v.reason) for v in report.violations] == [(file, True)]
