@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
+from autoloop.config import AutoLoopConfig
 from autoloop.implement_issue import run_auto_fix_loop
 from tests import test_fix_pr_own_files as own_files
 from tests.test_fix_pr import _git
@@ -205,7 +206,7 @@ def test_auto_fix_loop_keeps_newer_commits(world, monkeypatch, when):
         return done
 
     _claude(world, *([push, "fetch origin"] if when == "during" else []))
-    cfg = SimpleNamespace(repo="acme-corp/widget", max_pr_review_rounds=3)
+    cfg = AutoLoopConfig(repo="acme-corp/widget", max_pr_review_rounds=3)
     with patch("subprocess.run", run):
         passed, reviewed = run_auto_fix_loop(42, {"number": 1, "labels": []}, cfg, world.repo)
 

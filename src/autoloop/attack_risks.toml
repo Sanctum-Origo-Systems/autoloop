@@ -1,0 +1,129 @@
+# Which changes `review.depth = "attack"` attacks, and what the reviewer is told about each risk.
+# Read by attack.py. The rule is described in docs/pull-requests.md.
+#
+# A risk applies if `paths` matches the name of a changed file, or `code` matches a changed line,
+# one of the 10 lines around it, or the first line of the function, as git shows it. Both are
+# Python regular expressions, in which spaces don't count. Not looked at: comment lines, imports,
+# documentation, lock files, and files that match `test_pattern`.
+#
+# `brief` says what would hurt, not where to look.
+
+[deletes]
+title = "deleting or overwriting files"
+code = '''(?x)
+    \b(?:rmtree|unlink|unlinkSync|rmdir|rmSync|rmdirSync|removedirs|rimraf|remove_worktree)\s*\(
+  | \b_?(?:delete|prune|purge|wipe)(?:_\w+|[A-Z]\w*)?\s*\(
+  | \bos\.(?:remove|rename|replace|truncate)\s*\( | \bshutil\.(?:move|copy\w*)\s*\(
+  | \.truncate\s*\( | \.(?:rename|replace)\(\s*[^,=()]{1,200}\)
+  | \.write_(?:text|bytes)\s*\( | \bwriteFile(?:Sync)?\s*\(
+  | \bopen\s*\([^)]{0,200}["'][rb]?w[bt+]*["']
+  | \brm["',\s]+-\w | \bgit["',\s]+clean\b | \breset["',\s]+--hard\b
+  | \bbranch["',\s]+(?:-D|-d|--delete)\b | \bworktree["',\s]+remove\b
+  | \bpush\b.{0,200}--(?:force|delete)\b
+  | (?i:\bdelete\s+from\b | \bdrop\s+(?:table|column|database|schema)\b | \btruncate\s+table\b)
+'''
+brief = """
+- Swap every folder level for a link or for another folder between the plan, the check and the \
+deletion, with canary files outside.
+- Kill it at every step. Is anything deleted without its record?
+- Try a locked, a damaged and a read-only database or file.
+- Set the clock ahead and back.
+- Does it still delete what it should?
+"""
+
+[approvals]
+title = "permissions and approvals"
+paths = '''(?xi)
+    (?:^|[/_.-])(?:auth|authn|authz|oauth|login|permissions?|approvals?|acl|rbac|codeowners)
+        (?:[/_.-]|$)
+  | (?:^|/)\.claude/settings[^/]*\.json$ | ^\.github/workflows/
+'''
+code = '''(?x)
+    \bos\.(?:chmod|chown|setuid|setgid)\b | \.chmod\s*\( | \bchmod\s+[-+\w]
+  | (?i:\b\w*(?:approv(?:e|ed|al|als)|permissions?|permitted|authori[sz]\w*|authenticat\w*)
+        \s*(?:\(|\[|=|\.\w) | \bapprove_\w+\s*\()
+  | (?i:\b(?:is|has|can)_(?:admin|approved|permitted|authori[sz]ed|authenticated)\b)
+  | (?i:(?:\.|\bif\s|\band\s|\bor\s|\bnot\s)\s*
+        (?:approved|permitted|authori[sz]ed|authenticated)\b)
+'''
+brief = """
+- Change, copy, reorder and back-date every row and file after an approval.
+- Use a wrong, a missing and a changed key. Put an older approval back.
+- Let a decision arrive during a check.
+- The opposite too: no genuine approval may be lost.
+- Take the time with 5,000 old decisions.
+"""
+
+[processes]
+title = "starting or stopping processes"
+code = '''(?x)
+    \bsubprocess\b | \bPopen\b | \bmultiprocessing\b | \bProcessPoolExecutor\b
+  | \bos\.(?:system|kill|killpg|fork|exec\w+|spawn\w+|posix_spawn\w*|waitpid)\b
+  | \bsignal\.\w | \brun_(?:shell|command)\s*\( | \bcreate_subprocess_\w+
+  | \bchild_process\b | \b(?:execFile|exec|spawn)Sync\s*\( | (?<!\.)\bspawn\s*\( | \bexec\.Command\b
+  | \bp?kill\s+-\w | \bnohup\b | \bsystemctl\b
+'''
+brief = """
+- Use a program that hangs, ignores SIGTERM, prints without end, leaves children behind, or reads \
+stdin.
+- Is a living process taken for a dead one? Is a reused PID taken for the old process?
+- Kill the parent between the start and the registration.
+- Which environment does the process get?
+"""
+
+[private-data]
+title = "secrets and private data"
+paths = '''(?xi)
+    (?:^|[/_.-])(?:secrets?|credentials?|redact\w*|privacy|private|\.?env)(?:[/_.-]|$)
+'''
+code = '''(?xi)
+    passw(?:or)?d | \bsecrets?\b(?!\.GITHUB_TOKEN) | _secrets?\b | \bsecret_
+  | credential | api_?key | private_?key
+  | (?:access|auth|refresh|bearer|session|id)_?token\b | \bredact | anonymi[sz]e
+'''
+brief = """
+- Put made-up secrets and private text into every input. Do they show up in output, errors, logs, \
+comments, commits or temporary files?
+- Try values that are cut, wrapped, quoted or encoded.
+- Is anything readable by other users of the machine, or left behind after a crash?
+- The opposite too: does it mask or refuse something harmless?
+"""
+
+[foreign-input]
+title = "reading foreign input"
+code = '''(?x)
+    \bos\.(?:walk|scandir|listdir|readlink)\b | \.(?:r?glob|iterdir|readlink|is_symlink)\s*\(
+  | \breaddir(?:Sync)?\s*\( | \b(?:tarfile|zipfile)\b | \b(?:pickle|marshal|shelve)\.\w
+  | \byaml\.(?:unsafe_)?load\b | (?<![.\w])(?:eval|exec)\s*\( | \bsys\.stdin\b
+  | \b(?:request|req)\.(?:body|form|files|args|query|params|get_json|json)\b
+'''
+brief = """
+- Use links, fifos, and huge and odd names.
+- Use control characters, and names that aren't UTF-8.
+- Is private text shown in errors?
+- Does it still read what it should?
+"""
+
+[migration]
+title = "data formats and migrations"
+paths = '''(?xi)
+    (?:^|/)(?:migrations?|alembic)/ | (?:^|[/_.-])(?:migrat\w*|schemas?)(?:[/_.-]|$) | \.sql$
+'''
+code = '''(?xi)
+    \balter\s+table\b | \bcreate\s+(?:table|(?:unique\s+)?index)\b | \badd\s+column\b
+  | \buser_version\b | \b(?:schema|format|data)_version\b | \bmigrat(?:e|ion|ions)\w*\s*\(
+'''
+brief = """
+- Use real old content.
+- Kill it in the middle. Run two at once.
+- Run the old program with the new schema or format.
+- Is anything lost or changed that the change doesn't mention?
+"""
+
+# No `paths` or `code`: used for a pull request that changes only tests and has the label.
+[tests-only]
+title = "changing only tests"
+brief = """
+- Plant the fault that each test is there for. Is it still caught?
+- Do the tests also pass in another order, alone, and on a busy machine?
+"""

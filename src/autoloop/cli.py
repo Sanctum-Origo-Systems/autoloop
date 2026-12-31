@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
 from autoloop import __version__
-from autoloop.config import exit_on_config_error
+from autoloop.config import REVIEW_DEPTHS, exit_on_config_error
 
 if TYPE_CHECKING:
     from autoloop.config import RepoContext
@@ -181,6 +181,12 @@ def build_parser():
         "review-pr", help="Review a PR (mutation gate + semantic review, no merge)"
     )
     review_parser.add_argument("pr_number", type=int, help="PR number to review")
+    review_parser.add_argument(
+        "--depth",
+        choices=REVIEW_DEPTHS,
+        default=None,
+        help="Override review.depth: 'attack' also tries to break a risky PR",
+    )
     review_output = review_parser.add_mutually_exclusive_group()
     review_output.add_argument("--json", action="store_true", help="Output JSON result to stdout")
     review_output.add_argument(
@@ -424,6 +430,8 @@ def main():
                 )
                 sys.exit(1)
         _refuse_outside_pr(cfg, args.pr_number)
+        if args.depth is not None:
+            cfg.review_depth = args.depth
         repo_dir = ctx.repo_dir
         if cfg.implement_isolation == "worktree":
             pr_head = subprocess.run(
@@ -886,20 +894,46 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
                 capture_output=True,
             )
 
+        calls = [result]
+        attack = None
+        if success and cfg.review_depth == "attack":
+            from autoloop.attack import LABEL, NOT_NEEDED, attack_pr, describe_attack
+
+            attack_calls = []
+            attack_start = time.time()
+            try:
+                outcome = attack_pr(pr_number, cfg, cwd, ctx, attack_calls)
+            except SystemicError as exc:
+                stop(str(exc), sum(call.cost_usd for call in calls + attack_calls))
+            elapsed = time.time() - start_time
+            calls += attack_calls
+            attack = describe_attack([outcome.result], attack_calls, time.time() - attack_start)
+            success = outcome.is_ok
+            review_findings += [str(finding) for finding in outcome.findings]
+            if outcome.result == NOT_NEEDED:
+                note = f"no risk recognized. To run it anyway, add the label {LABEL}."
+            else:
+                note = f"{outcome.result}. See the comments of the pull request."
+            print(f"Attack review: {note}", file=sys.stderr)
+
+        totals = {
+            name: sum(getattr(call, name) for call in calls)
+            for name in (
+                *("cost_usd", "input_tokens", "output_tokens"),
+                *("cache_read_tokens", "cache_creation_tokens"),
+            )
+        }
         impl.log_run(
             issue_number=0,
             success=success,
             attempts=1,
             duration=elapsed,
-            cost_usd=result.cost_usd,
-            input_tokens=result.input_tokens,
-            output_tokens=result.output_tokens,
-            cache_read_tokens=result.cache_read_tokens,
-            cache_creation_tokens=result.cache_creation_tokens,
+            **totals,
             run_type="review",
             pr_number=pr_number,
             ctx=ctx,
             model=cfg.review_model,
+            attack=attack,
         )
 
         if success:
@@ -919,11 +953,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
 
         return {
             "success": success,
-            "cost_usd": result.cost_usd,
-            "input_tokens": result.input_tokens,
-            "output_tokens": result.output_tokens,
-            "cache_read_tokens": result.cache_read_tokens,
-            "cache_creation_tokens": result.cache_creation_tokens,
+            **totals,
             "findings": review_findings,
         }
     finally:

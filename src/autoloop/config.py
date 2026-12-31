@@ -19,6 +19,7 @@ from autoloop.jev import DEFAULT_BANDS, GATE_HIGH, GATE_LOW, JEV_POINTS, band_fo
 # Label on AutoLoop's pinned Review Queue issue. Triage always skips it.
 REVIEW_QUEUE_LABEL = "review-queue"
 
+REVIEW_DEPTHS = ("basic", "attack")
 # Triage has open questions about the issue. It blocks nothing, and a person takes it off.
 QUESTION_LABEL = "question"
 
@@ -145,6 +146,8 @@ class AutoLoopConfig:
         default_factory=lambda: ["pytest.mark.skip", "pytest.mark.xfail"]
     )
     implement_isolation: str = "worktree"
+    review_depth: str = "basic"
+    review_attack_timeout: int = 1200
     mutation_mode: str = ""
     mutation_test_cmd: str = ""
     mutation_targeted_cmd: str = ""
@@ -415,6 +418,15 @@ def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoL
         if isolation not in ("off", "worktree"):
             raise ValueError(f"implement.isolation must be 'off' or 'worktree', got '{isolation}'")
         config.implement_isolation = isolation
+
+    review = data.get("review", {})
+    if "depth" in review:
+        depth = str(review["depth"])
+        if depth not in REVIEW_DEPTHS:
+            raise ValueError(f"review.depth must be 'basic' or 'attack', got '{depth}'")
+        config.review_depth = depth
+    if "attack_timeout" in review:
+        config.review_attack_timeout = int(review["attack_timeout"])
 
     mutation = data.get("mutation", {})
     if "mode" in mutation:
