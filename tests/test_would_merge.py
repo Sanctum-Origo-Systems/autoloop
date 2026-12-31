@@ -297,6 +297,35 @@ def test_last_attack_of_a_change_counts(fox):
     assert fox.says() == "medium, for the owner: the attack review found faults"
 
 
+@pytest.mark.parametrize("is_low", [False, True])
+def test_reason_names_accepted_faults_and_known_limits(fox, is_low):
+    if not is_low:
+        fox.set_files(MEDIUM)
+    fox.review()
+    fox.pr["labels"] = [{"name": attack.LABEL}]
+    texts = [finding(), finding(reproduction="B"), finding(harm="crash", met="rarely")]
+    fox.world.answers = [said(answer(*texts))]
+    world = fox.world
+    attack.attack_pr(7, world.cfg, world.repo, world.ctx, world.calls)
+    [body] = [cmd[-1] for cmd in world.gh_calls if cmd[1:3] == ["pr", "comment"]]
+    fox.comment(body)
+    fox.pr["labels"] = []
+    ids = [attack.Finding("", text["reproduction"], "").id for text in texts[:2]]
+    level = "low" if is_low else "medium"
+    found = f"{level}, for the owner: the attack review found faults"
+    assert fox.says() == found
+
+    fox.comment(f"autoloop accept {ids[0]}: fine")
+    fox.comment(f"autoloop accept {ids[1]}: fine", "somebody")
+    assert fox.says() == found
+    fox.comment(f"autoloop accept {ids[1]}: fine")
+    where = "only files in `merge.low_paths`, " if is_low else ""
+    assert fox.says() == (
+        f"{level}, would merge: {where}CI and the review passed, and so did the attack review, "
+        "with 2 accepted faults and 1 known limit"
+    )
+
+
 @pytest.mark.parametrize(
     ("files", "reason"),
     [
