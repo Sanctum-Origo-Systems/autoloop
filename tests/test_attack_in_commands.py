@@ -159,7 +159,9 @@ def test_attack_without_an_answer_from_github_stops_the_run(risky, merges, monke
         raise SystemicError("PR #7 couldn't be read from GitHub.")
 
     monkeypatch.setattr(attack, "_read_pr", fail)
-    with pytest.raises(SystemicError, match="PR #7 is open, but its attack review isn't finished"):
+    # `autoloop run` doesn't build the issue again after this kind of error.
+    unfinished = implement_issue.ReviewUnfinishedError
+    with pytest.raises(unfinished, match="PR #7 is open, but its attack review isn't finished"):
         _build(risky)
     assert (merges, _decision(risky)) == ([], "skipped-attack")
 

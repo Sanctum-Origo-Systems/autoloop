@@ -20,6 +20,8 @@ from autoloop.jev import DEFAULT_BANDS, GATE_HIGH, GATE_LOW, JEV_POINTS, band_fo
 REVIEW_QUEUE_LABEL = "review-queue"
 
 REVIEW_DEPTHS = ("basic", "attack")
+# Triage has open questions about the issue. It blocks nothing, and a person takes it off.
+QUESTION_LABEL = "question"
 
 
 def __getattr__(name: str):

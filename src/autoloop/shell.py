@@ -10,6 +10,8 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, NamedTuple
 
 from autoloop.interrupt import exit_on_signals, signals_held
@@ -317,6 +319,27 @@ def _run(
     result = ShellResult(command, proc.returncode, stdout, stderr)
     result.peak_memory_mb = peak_memory_mb
     return result
+
+
+@contextmanager
+def own_sessions() -> Iterator[None]:
+    """Start every process in a session of its own meanwhile, whatever the caller asks for.
+
+    Ctrl-C in the terminal then reaches only this process, and not the `git`, `gh` or
+    `autoloop fix-pr` that is running. This replaces `subprocess.Popen`, because a build starts
+    processes in many places, and one that is forgotten would fail the build.
+    """
+    start = subprocess.Popen
+
+    class PopenInOwnSession(start):
+        def __init__(self, *args: Any, **kwargs: Any):
+            super().__init__(*args, **{**kwargs, "start_new_session": True})
+
+    subprocess.Popen = PopenInOwnSession
+    try:
+        yield
+    finally:
+        subprocess.Popen = start
 
 
 def run_command(
