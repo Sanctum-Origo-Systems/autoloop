@@ -27,10 +27,11 @@ from tests.test_failed_calls import APPROVED, BRANCH, REJECTED, _commit, _git, w
 __all__ = ["world"]
 
 CODES = {signal.SIGINT: 130, signal.SIGTERM: 143, signal.SIGHUP: 129}
+BUILD = (works(_commit("fox.txt")), works(result=APPROVED))
 LONG = 60  # only a broken test waits this long
 
 # Runs until the file `stop` is there. `deaf` ignores the signals. `start:NAME` starts another one
-# in a session of its own.
+# in a session of its own. `polite` notes SIGTERM before it ends.
 HELPER = """\
 import fcntl, signal, subprocess, sys, time
 from pathlib import Path
@@ -38,6 +39,11 @@ here, (name, *flags) = Path(__file__).parent, sys.argv[1:]
 if "deaf" in flags:
     for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(signum, signal.SIG_IGN)
+if "polite" in flags:
+    def end(*args):
+        (here / f"{name}.asked").touch()
+        sys.exit()
+    signal.signal(signal.SIGTERM, end)
 lock = open(here / f"{name}.lock", "w")
 fcntl.flock(lock, fcntl.LOCK_EX)
 for flag in flags:
@@ -246,6 +252,22 @@ def test_signal_while_the_tests_run(world, helpers, build, signum):
     _assert_ready_again(world, helpers, code, output, CODES[signum])
 
 
+CALC = "def add(a, b):\n    return a + b\n"
+ADD_CALC = (
+    f"printf %s {shlex.quote(CALC)} > calc.py && touch test_calc.py"
+    " && git add calc.py test_calc.py && git commit -qm calc"
+)
+
+
+def _set_mutation(world, **settings) -> None:
+    """Let a build of ADD_CALC get to the mutation check."""
+    toml = world.repo / "autoloop.toml"
+    text = toml.read_text().replace('verify_cmd = "true"', 'verify_cmd = "test -e calc.py"')
+    text = text.replace('test_pattern = ""', 'test_pattern = "test_*"')
+    lines = [f"{name} = {json.dumps(value)}\n" for name, value in settings.items()]
+    toml.write_text(f'{text}[mutation]\nmode = "changed-lines"\n{"".join(lines)}')
+
+
 @pytest.mark.parametrize("interrupted_run", ["first", "second"])
 def test_signal_while_the_unmutated_tests_run(world, helpers, build, interrupted_run):
     """An interrupted first run isn't a failure, so it isn't repeated. The second one ends too."""
@@ -253,13 +275,8 @@ def test_signal_while_the_unmutated_tests_run(world, helpers, build, interrupted
     first = helpers.command("first", "start:server") if interrupted_run == "first" else "false"
     second = helpers.command("second", "start:server")
     command = f"if [ -e {seen} ]; then {second}; else touch {seen}; {first}; fi"
-    toml = world.repo / "autoloop.toml"
-    text = toml.read_text().replace('verify_cmd = "true"', 'verify_cmd = "test -e calc.py"')
-    text = text.replace('test_pattern = ""', 'test_pattern = "test_*"')
-    toml.write_text(f'{text}[mutation]\nmode = "changed-lines"\ntest_cmd = {json.dumps(command)}\n')
-    code = "def add(a, b):\n    return a + b\n"
-    work = f"printf %s {shlex.quote(code)} > calc.py && touch test_calc.py"
-    proc = build(works(f"{work} && git add calc.py test_calc.py && git commit -qm calc"))
+    _set_mutation(world, test_cmd=command)
+    proc = build(works(ADD_CALC))
     helpers.wait_ready(interrupted_run, "server")
 
     proc.send_signal(signal.SIGTERM)
@@ -271,6 +288,28 @@ def test_signal_while_the_unmutated_tests_run(world, helpers, build, interrupted
     assert ("Running them once more" in output) == is_second
     [comment] = world.calls("issue", "comment")
     assert "has started working" in comment[-1]
+
+
+@pytest.mark.parametrize("interrupted_run", ["alone", "mutant"])
+def test_signal_while_the_targeted_tests_run(world, helpers, build, interrupted_run):
+    """`mutation.targeted_cmd` first runs on the unmutated code, and then on each mutant."""
+    seen = shlex.quote(str(helpers.folder / "seen"))
+    wait = helpers.command("targeted", "start:server")
+    first = wait if interrupted_run == "alone" else "true"
+    command = f"echo {{files}}; if [ -e {seen} ]; then {wait}; else touch {seen}; {first}; fi"
+    _set_mutation(world, test_cmd="true", targeted_cmd=command)
+    proc = build(works(ADD_CALC))
+    helpers.wait_ready("targeted", "server")
+
+    proc.send_signal(signal.SIGTERM)
+    code, output = _finish(proc)
+
+    _assert_ready_again(world, helpers, code, output, 143)
+    folder = Path(
+        output.split("The unfinished work is on the branch ")[1].split(" in ")[1].split("\n")[0]
+    )
+    assert (folder / "calc.py").read_text() == CALC  # not the mutant
+    assert _git(folder, "status", "--porcelain") == ""
 
 
 def test_time_limit_of_the_agent(world, helpers, build):
@@ -309,6 +348,48 @@ def test_hangup_under_nohup_does_not_end_the_build(world, helpers, build):
     code, output = _finish(proc)
     assert code == 0, output
     assert world.labels() == {"in-review"}
+
+
+@pytest.mark.parametrize("world", ["worktree"], indirect=True)
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_signal_while_git_makes_the_worktree(world, helpers, build, signum):
+    """Regression: git was killed at once. The half-made worktree blocked the next build."""
+    (world.repo / ".gitattributes").write_text("slow.txt filter=slow\n")
+    (world.repo / "slow.txt").write_text("slow\n")
+    _git(world.repo, "add", ".")
+    _git(world.repo, "commit", "-qm", "slow")
+    _git(world.repo, "push", "-q")
+    # git waits for this when it writes the file.
+    _git(world.repo, "config", "filter.slow.smudge", f"cat; {helpers.command('checkout')}")
+    proc = build()
+    helpers.wait_ready("checkout")
+
+    proc.send_signal(signum)
+    code, output = _finish(proc)
+
+    assert code == CODES[signum], output
+    assert helpers.running() == []
+    assert world.labels() == {"ready"}
+    assert len(_git(world.repo, "worktree", "list").splitlines()) == 1
+    helpers.stop()
+    code, output = world.run(*BUILD, args=("--issue", "1"))
+    assert code == 0, output
+    assert world.labels() == {"in-review"}
+
+
+def test_signal_after_a_failed_build_was_labeled(world, helpers, build, monkeypatch):
+    """The issue isn't this run's any more, so the labels stay as they are."""
+    monkeypatch.setenv("AUTOLOOP_MAX_RETRIES", "1")
+    paused = helpers.pause_gh("before", "The code of this build is kept")
+    proc = build(works(_commit("fox.txt")), works(result=REJECTED))
+    helpers.wait_paused(paused)
+    labels, edits = world.labels(), world.calls("issue", "edit")
+    assert labels == {"ready", "needs-human"}
+    proc.send_signal(signal.SIGTERM)
+    code, output = _finish(proc)
+    assert code == 143, output
+    assert world.labels() == labels
+    assert world.calls("issue", "edit") == edits
 
 
 def test_terminal_was_closed(world, helpers, build):
@@ -356,8 +437,6 @@ def test_github_hangs(world, helpers, build):
 
 
 # --- Around the pull request ---
-
-BUILD = (works(_commit("fox.txt")), works(result=APPROVED))
 
 
 def test_signal_during_the_push(world, helpers, build):
@@ -519,6 +598,26 @@ def test_only_descendants_get_a_signal(monkeypatch, sent):
     assert sent == [(pid, signal.SIGTERM) for pid in tree]
 
 
+def test_own_process_and_the_first_two_get_no_signal(monkeypatch, sent):
+    """Whatever `ps` says."""
+    own = os.getpid()
+    tree = {80: _row(own, 80), 0: _row(80, 80), 1: _row(80, 80), own: _row(80, 80)}
+    _show(monkeypatch, tree, {70: _row(2, 70)})
+    shell._end_tree(SimpleNamespace(pid=80, returncode=None), grace=60)
+    assert sent[0] == (80, signal.SIGTERM)
+    assert not {0, 1, own} & {abs(pid) for pid, _ in sent}
+
+
+def test_without_ps_the_own_group_gets_no_signal(monkeypatch, sent):
+    killed = []
+    monkeypatch.setattr(shell, "_list_processes", lambda timeout: {})
+    monkeypatch.setattr(os, "getpgid", lambda pid: os.getpgrp())
+    proc = SimpleNamespace(pid=80, returncode=None, kill=lambda: killed.append(80))
+    shell._end_tree(proc, grace=60)
+    assert sent == []
+    assert killed == [80]
+
+
 def test_reused_pid_gets_no_signal(monkeypatch, sent):
     root = _row(os.getpid(), 80)
     first = {80: root, 81: _row(80, 81), 82: _row(80, 82)}
@@ -548,6 +647,39 @@ def test_without_ps_at_least_the_command_ends(helpers, monkeypatch, own_session)
     monkeypatch.setattr(shell, "_list_processes", lambda timeout: {})
     with pytest.raises(Interrupted):
         shell.run_command(shlex.split(helpers.command("agent")), own_session=own_session)
+    assert helpers.running() == []
+
+
+def test_signal_while_a_process_starts(helpers, monkeypatch):
+    """The process is ended too, although `Popen` hadn't returned yet."""
+    start = subprocess.Popen
+
+    def interrupted_start(*args, **kwargs):
+        monkeypatch.setattr(subprocess, "Popen", start)
+        proc = start(*args, **kwargs)
+        helpers.wait_ready("agent")
+        interrupt._on_signal(signal.SIGTERM, None)
+        return proc
+
+    monkeypatch.setattr(interrupt, "_first_signal_at", None)
+    monkeypatch.setattr(subprocess, "Popen", interrupted_start)
+    with pytest.raises(Interrupted):
+        shell.run_command(shlex.split(helpers.command("agent")))
+    assert helpers.running() == []
+
+
+def test_agent_gets_sigterm_first(helpers, monkeypatch):
+    """So that git, for example, can remove its lock files."""
+
+    def interrupted(proc, timeout, stop):
+        helpers.wait_ready("agent")
+        raise Interrupted(signal.SIGTERM)
+
+    monkeypatch.setattr(shell, "_communicate", interrupted)
+    monkeypatch.setattr(shell, "_GRACE_SECONDS", LONG)
+    with pytest.raises(Interrupted):
+        shell.run_command(shlex.split(helpers.command("agent", "polite")))
+    assert (helpers.folder / "agent.asked").exists()
     assert helpers.running() == []
 
 

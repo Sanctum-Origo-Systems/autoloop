@@ -320,6 +320,7 @@ def run_command(
     timeout: float | None = None,
     capture_output: bool = False,
     own_session: bool = True,
+    check: bool = False,
     **kwargs: Any,
 ) -> subprocess.CompletedProcess:
     """Run `command` like `subprocess.run`, but leave nothing behind that it started.
@@ -331,7 +332,7 @@ def run_command(
     In its `own_session`, a command doesn't get Ctrl-C from the terminal, which would end it
     before its processes can be found. It can't ask for a password there either.
     """
-    return _run(
+    result = _run(
         command,
         timeout=timeout,
         capture_output=capture_output,
@@ -339,6 +340,9 @@ def run_command(
         start_new_session=own_session,
         **kwargs,
     )
+    if check:
+        result.check_returncode()
+    return result
 
 
 def run_shell(

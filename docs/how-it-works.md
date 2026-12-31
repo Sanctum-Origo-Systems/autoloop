@@ -81,7 +81,7 @@ You can stop `autoloop implement` at any time with Ctrl-C, with `kill` or `syste
 2. labels the issue `ready` again, without `needs-human`, so that a later run builds it. If the pull request is already open, the issue gets `in-review` instead
 3. says where the unfinished work is. Commits and edits stay there, and the next build of the issue doesn't delete them
 
-The exit code is 130 after Ctrl-C, 143 after `kill`, and 129 if the terminal was closed. Pressing Ctrl-C again doesn't make it faster. If GitHub can't be reached, the output has the command that changes the label. Started with `nohup`, a build goes on when you close the terminal.
+The exit code is 130 after Ctrl-C, 143 after `kill`, and 129 if the terminal was closed. Pressing Ctrl-C again doesn't make it faster. If GitHub can't be reached, the output has the command that changes the label. Started with `nohup`, a build goes on when you close the terminal. Ctrl-Z pauses only autoloop itself, not the agent or the tests.
 
 A program that the agent put in the background can go on if the shell that started it had already ended. `kill -9` and a power cut leave the issue `in-progress`: label it `ready` yourself.
 

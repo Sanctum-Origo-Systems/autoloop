@@ -170,8 +170,11 @@ def ensure_worktree(ctx: RepoContext, branch: str) -> Path:
     if wt_path.exists():
         return wt_path
     ctx.worktree_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
+    # On a signal, git gets the time to remove a half-made worktree. Killed at once, it would
+    # leave one that is locked, and that blocks the next build.
+    run_command(
         ["git", "worktree", "add", str(wt_path), "-B", branch, default_branch_ref(cfg)],
+        own_session=False,
         cwd=ctx.repo_dir,
         check=True,
     )
