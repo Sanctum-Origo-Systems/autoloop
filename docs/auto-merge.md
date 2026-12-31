@@ -110,7 +110,7 @@ It has no titles, file names or account names. The reasons contain paths and lab
 
 ## Test guard
 
-With `test_integrity_guard = true`, `implement` checks that a pull request doesn't make the tests weaker to get them to pass. It looks at every changed file that matches `test_pattern`, and always at `conftest.py`. Functions in changed Python test files are compared between the merge base and the branch using `ast`; nothing is run.
+With `test_integrity_guard = true`, `implement` checks that a pull request doesn't make the tests weaker to get them to pass. It looks at every changed file that matches `test_pattern`, and always at `conftest.py`. Functions in changed Python test files are compared between the merge base and the branch using `ast`; nothing is run. It also compares the [pytest options](#pytest-options-that-leave-tests-out) in config files, and looks again [after each automatic fix](#after-an-automatic-fix).
 
 **Violations** weaken a test, or may do so. The issue and the PR get `needs-human`, and auto-merge is skipped (`skipped-integrity` in the run log). **Changes** keep every check and block nothing. A PR comment lists up to 40 of each, with the test and the reason; the console log has all of them.
 
@@ -122,6 +122,7 @@ With `test_integrity_guard = true`, `implement` checks that a pull request doesn
 | `parametrize` case or fixture `params` value removed or changed | violation |
 | Test skipped, marked `xfail`, or given a decorator the guard doesn't know | violation |
 | The checked function patched, a name used in a check set differently, or code outside a test that changes an object or can stop the file | violation |
+| `--deselect`, `--ignore`, `--ignore-glob`, `-k` or `-m` added to `addopts`, or given another value; `--collect-only` or `@file` added | violation |
 | Test renamed, with every check kept | change |
 | Parameters, decorators or setup changed, with every check kept. This includes removing a whole `parametrize` mark whose values no check uses | change |
 | Expected dict that gained keys, with every old value kept | change |
@@ -132,4 +133,20 @@ With `test_integrity_guard = true`, `implement` checks that a pull request doesn
 - **From the diff:** text from `test_integrity_patterns` and broad `except` handlers in added lines are always violations. Test files that aren't Python, or don't parse, get a line-based scan of their diff, and one that no longer parses is also a violation.
 - **In doubt, it flags.** Anything the guard can't decide is a violation.
 
-It can't judge whether changed setup still tests the right thing, such as an easier input or a fake built in another file. That's why those edits are listed: read them in the comment.
+### After an automatic fix
+
+After the `--auto-fix` rounds, and after the fix that follows an [attack](pull-requests.md#one-attack-one-fix-one-check), the guard looks at the pull request again, always before auto-merge and also if `auto_merge` is off. It takes the commit that the last review looked at, not your local branch. If that commit can't be compared, that is a violation.
+
+A second comment lists only what is new, with the same label and the same effect on auto-merge as before. If nothing is new, there is no comment. If the fix changed files under `protected_paths`, they get the same comment and label as after the build. `needs-human` stays, also if a fix repairs the test: a person takes it off.
+
+A fix that you start yourself with `autoloop fix-pr` is not checked.
+
+### Pytest options that leave tests out
+
+The guard reads `addopts` in `pytest.toml`, `.pytest.toml`, `pytest.ini`, `.pytest.ini`, `pyproject.toml`, `tox.ini` and `setup.cfg`, in any folder. Options that were there before don't matter, also if they moved to another of these files. Another value for `-k` or `-m` is a violation, because the guard can't tell which of the two selects more tests. So is a file that can't be parsed any more.
+
+### Known limits
+
+- **Changed setup:** the guard can't judge whether it still tests the right thing, such as an easier input (`run("fox")` becomes `run("")`) or a removed `parametrize` mark. That's why those edits are listed: read them in the comment. A helper in another file that does less or skips is only listed if the test's call of it is new. An [attack review](pull-requests.md#attack-risky-changes) can find more of them.
+- **Other ways to leave tests out:** settings such as `testpaths` or `python_files`, and options in `verify_cmd`, in a CI workflow or in `PYTEST_ADDOPTS`, are not looked at. In `addopts`, these get through: `-p no:python`, `-o` with a setting such as `python_functions=…`, test paths, and new content of an `@file` that was there before.
+- **Deleted config files:** pytest may then use another one that was there before. Its options don't count as new.

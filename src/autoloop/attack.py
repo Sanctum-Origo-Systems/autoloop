@@ -789,18 +789,21 @@ def attack_pr(
     repo_dir: Path,
     ctx: RepoContext,
     calls: list[ClaudeResult],
+    commits: list[str] | None = None,
 ) -> Outcome:
     """Attack the pull request if it is risky, and post the result.
 
     If the last attack found faults and the change is different now, this is the check of the fix.
     The same change is not attacked again, unless there was no result.
 
-    The call of Claude is added to *calls*, also if it fails. Raises SystemicError if git or GitHub
-    can't say what the change is.
+    The call of Claude is added to *calls*, also if it fails, and the commit that is attacked to
+    *commits*. Raises SystemicError if git or GitHub can't say what the change is.
     """
     pr = _read_pr(pr_number, cfg)
     issue = _read_issue(pr, cfg)
     change = _fetch_change(pr, repo_dir, cfg)
+    if commits is not None:
+        commits.append(change.commit)
     diffs = _read_diffs(repo_dir, change)
     earlier_change, earlier = _load_findings(ctx, pr_number, repo_dir)
     reason = ""
@@ -867,16 +870,18 @@ def attack_and_fix(
     times: PhaseTimes,
     *,
     can_fix: bool,
+    commits: list[str] | None = None,
 ) -> tuple[list[str], bool]:
     """Attack a pull request that was just built. With *can_fix*, fix what it finds and check that.
 
     Returns the results, and whether autoloop may merge: not after a fix, because then a person
-    decides. *calls* gets the calls of Claude, and *times* the time of the reviews.
+    decides. *calls* gets the calls of Claude, *times* the time of the reviews, and *commits* the
+    commit that each of them looked at.
     """
 
     def attack() -> Outcome:
         with times.measure("review"):
-            return attack_pr(pr_number, cfg, work_dir, ctx, calls)
+            return attack_pr(pr_number, cfg, work_dir, ctx, calls, commits)
 
     first = attack()
     if first.result != FAULTS or not can_fix:

@@ -11,7 +11,7 @@ autoloop implement --auto-fix   # auto-fix PR review findings (up to max_pr_revi
 autoloop implement --auto-fix --max-pr-review-rounds 5  # allow up to 5 fixes
 ```
 
-Each auto-fix round runs `autoloop review-pr --json` and, if the review fails, passes its findings to `autoloop fix-pr --findings-file`. Rounds count fixes: after `max_pr_review_rounds` fixes, a closing review checks the last one, so 3 rounds are at most 3 fixes and 4 reviews. If the closing review fails too, the loop labels `needs-human`. If a fix round adds no commit to the PR, the loop stops early, labels `needs-human`, and comments with the last findings.
+Each auto-fix round runs `autoloop review-pr --json` and, if the review fails, passes its findings to `autoloop fix-pr --findings-file`. Rounds count fixes: after `max_pr_review_rounds` fixes, a closing review checks the last one, so 3 rounds are at most 3 fixes and 4 reviews. If the closing review fails too, the loop labels `needs-human`. If a fix round adds no commit to the PR, the loop stops early, labels `needs-human`, and comments with the last findings. With `test_integrity_guard = true`, the [test guard](auto-merge.md#after-an-automatic-fix) looks at the result of the fixes too.
 
 ## Review one PR
 
