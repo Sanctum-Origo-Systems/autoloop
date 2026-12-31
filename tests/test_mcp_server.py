@@ -568,3 +568,20 @@ def test_no_legacy_run_history_path_in_mcp_server():
     content = src.read_text()
     assert '"autoloop" / "run_history.jsonl"' not in content
     assert "autoloop/run_history.jsonl" not in content
+
+
+@pytest.mark.parametrize("tool", ["autoloop_status", "autoloop_eval"])
+def test_tool_never_asks_github_about_a_repo_on_gitlab(mcp_tools, tmp_path, monkeypatch, tool):
+    """There can be another repo with the same name."""
+    (tmp_path / "autoloop.toml").write_text('repo = "acme/widget"\nforge = "gitlab"\n')
+    asked = []
+    real_run = subprocess.run
+
+    def run(command, *args, **kwargs):
+        asked.append(command[0])
+        return real_run(command, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(ValueError, match="doesn't work with GitLab yet"):
+        mcp_tools[tool](repo_dir=str(tmp_path))
+    assert "gh" not in asked
