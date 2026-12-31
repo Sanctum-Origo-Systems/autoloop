@@ -352,7 +352,7 @@ def main():
     from autoloop.config import RepoContext, load_config
     from autoloop.gitlab import prepare
 
-    prepare(args.command)
+    prepare(args.command, Path.cwd())
 
     if args.command == "run" and args.stop:
         from autoloop.run_loop import request_stop

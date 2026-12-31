@@ -40,13 +40,13 @@ class GitLabError(Exception):
 # --- In autoloop's own process ---
 
 
-def prepare(command: str, folder: Path | None = None) -> None:
+def prepare(command: str, folder: Path) -> None:
     """If the repo in *folder* is on GitLab, make this process ask GitLab from now on.
 
     Raises SystemicError if this autoloop *command* can't do that yet.
     """
     try:
-        settings = tomllib.loads(((folder or Path.cwd()) / "autoloop.toml").read_text("utf-8"))
+        settings = tomllib.loads((folder / "autoloop.toml").read_text("utf-8"))
     except (OSError, ValueError):
         return  # loading the config gives the reason
     if settings.get("forge", "github") != "gitlab":
