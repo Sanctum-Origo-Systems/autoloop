@@ -78,7 +78,7 @@ class Commands:
         self.calls: list[list[str]] = []
         self.failures: dict[str, str] = {}
         self.open_prs: list[dict] = []
-        self.labels: list[str] = ["ready", "external"]
+        self.labels: list[str] = ["ready", "external", "question"]
 
     def __call__(self, cmd, **kwargs):
         self.calls.append(cmd)
@@ -1281,11 +1281,11 @@ LISTED = (
 LISTED_AFTER = LISTED.replace('    "mine",\n', '    "mine",\n    "external",\n')
 CREATE_LINE = '    create the label "external"\n'
 ENTRY_LINE = '    add "external" to triage_labels\n'
-SKIP_LABEL = '[upgrade]\nskip = ["external-label"]\n'
+SKIP_LABEL = '[upgrade]\nskip = ["external-label", "question-label"]\n'
 
 
 def test_label_and_list_entry_are_added(repo, commands, monkeypatch, capsys):
-    commands.labels = ["ready"]
+    commands.labels = ["ready", "question"]
     _publish(repo, UP_TO_DATE, LISTED)
     before = _dirty_checkout(repo)
 
@@ -1309,7 +1309,7 @@ def test_label_and_list_entry_are_added(repo, commands, monkeypatch, capsys):
 
 @pytest.mark.parametrize(("flags", "answer"), [(["--dry-run", "--yes"], None), ([], "n")])
 def test_label_is_not_created_without_a_yes(repo, commands, monkeypatch, capsys, flags, answer):
-    commands.labels = []
+    commands.labels = ["question"]
     _publish(repo, UP_TO_DATE, LISTED)
 
     assert _run_cli(monkeypatch, *flags, answer=answer) == 0
@@ -1320,7 +1320,7 @@ def test_label_is_not_created_without_a_yes(repo, commands, monkeypatch, capsys,
 
 
 def test_only_a_missing_label_opens_no_pull_request(repo, commands, monkeypatch, capsys):
-    commands.labels = []
+    commands.labels = ["question"]
     # An open pull request doesn't matter when there is nothing to put into one.
     commands.open_prs = [{"url": PR_URL, "isCrossRepository": False}]
     _publish(repo, UP_TO_DATE, TOML)
@@ -1336,7 +1336,7 @@ def test_only_a_missing_label_opens_no_pull_request(repo, commands, monkeypatch,
 
 
 def test_yes_creates_the_label_without_asking(repo, commands, monkeypatch):
-    commands.labels = []
+    commands.labels = ["question"]
     _publish(repo, UP_TO_DATE, TOML)
     assert _run_cli(monkeypatch, "--yes") == 0
     assert len(commands.label_writes()) == 1
@@ -1344,7 +1344,7 @@ def test_yes_creates_the_label_without_asking(repo, commands, monkeypatch):
 
 @pytest.mark.parametrize("name", ["external", "External"])
 def test_existing_label_is_found_and_left_alone(repo, commands, monkeypatch, capsys, name):
-    commands.labels = [*(f"label-{n}" for n in range(40)), name]
+    commands.labels = [*(f"label-{n}" for n in range(40)), "question", name]
     _publish(repo, UP_TO_DATE, TOML)
     assert _run_cli(monkeypatch, "--yes") == 0
     assert "Nothing to do." in capsys.readouterr().out
@@ -1370,7 +1370,7 @@ def test_unreadable_label_list_is_an_error(monkeypatch, output):
 
 
 def test_failed_label_creation_opens_no_pull_request(repo, commands, monkeypatch, capsys):
-    commands.labels = []
+    commands.labels = ["question"]
     commands.failures["gh label create"] = "HTTP 403"
     _publish(repo, _settings(), LISTED)
     before = _dirty_checkout(repo)
@@ -1392,7 +1392,7 @@ def test_toml_is_left_alone_when_nothing_is_missing(repo, commands, monkeypatch,
 def test_label_list_in_another_shape_gives_text_to_paste(
     repo, commands, monkeypatch, capsys, value
 ):
-    commands.labels = []
+    commands.labels = ["question"]
     _publish(repo, UP_TO_DATE, f"{TOML}triage_labels = {value}\n")
 
     assert _run_cli(monkeypatch, "--yes") == 0
@@ -1406,11 +1406,23 @@ def test_label_list_in_another_shape_gives_text_to_paste(
 
 
 def test_external_label_can_be_skipped(repo, commands, monkeypatch, capsys):
-    commands.labels = []
+    commands.labels = ["question"]
     _publish(repo, UP_TO_DATE, LISTED + SKIP_LABEL)
     assert _run_cli(monkeypatch, "--yes") == 0
     assert "Nothing to do." in capsys.readouterr().out
     assert not [cmd for cmd in commands.calls if cmd[0] == "gh"]
+
+
+@pytest.mark.parametrize("name", ["question", "Question", None])
+def test_missing_question_label_is_created(repo, commands, monkeypatch, name):
+    commands.labels = ["external", *([name] if name else [])]
+    _publish(repo, UP_TO_DATE, LISTED_AFTER)
+
+    assert _run_cli(monkeypatch, "--yes") == 0
+
+    created = [cmd[3] for cmd in commands.label_writes()]
+    assert created == ([] if name else ["question"])
+    assert not [cmd for cmd in commands.calls if cmd[:2] in (["gh", "pr"], ["git", "push"])]
 
 
 def test_config_from_init_needs_no_label_change(repo, commands, monkeypatch, capsys):
@@ -1422,7 +1434,7 @@ def test_config_from_init_needs_no_label_change(repo, commands, monkeypatch, cap
 
 
 def test_second_run_after_the_merge_finds_nothing(repo, commands, monkeypatch, capsys):
-    commands.labels = []
+    commands.labels = ["question"]
     _publish(repo, _settings(), LISTED)
     assert _run_cli(monkeypatch, "--yes") == 0
     pr = commands.created_pr()

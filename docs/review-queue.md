@@ -48,6 +48,7 @@ These come later, or from you:
 |---|---|
 | `in-progress` | autoloop is building it now |
 | `in-review` | A PR is open |
+| `question` | Triage has open questions about the issue. It blocks nothing. See [Open questions](how-it-works.md#open-questions) |
 | `external` | Someone outside the project is working on it |
 | `design-required` | Needs a written design first. See [Ask for a design first](how-it-works.md#ask-for-a-design-first) |
 | `needs-design` | The design is written and waits for a person |
