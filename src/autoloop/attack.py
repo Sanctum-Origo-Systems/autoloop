@@ -155,7 +155,8 @@ _NO_CODE_RE = re.compile(
     r"|pnpm-lock\.yaml|LICENSE|go\.sum)$",
     re.IGNORECASE,
 )
-_COMMENT_RE = re.compile(r"(?:#|//|/\*|\*\s|--\s|<!--)")
+# Comments, and imports: what is imported shows where it is used.
+_SKIPPED_LINE_RE = re.compile(r"(?:#|//|/\*|\*\s|--\s|<!--|import\s|from\s+[\w.]+\s+import\b)")
 _CONTEXT_LINES = 10
 _HARMS = {"lost work", "private data published", "crash in normal use"}
 _NO_LINE_RE = re.compile(
@@ -248,9 +249,10 @@ def _find_line(risk: Risk, diff: str) -> str:
     for raw in diff.split("\n"):
         if raw.startswith("@@"):
             in_header = False
-        elif not in_header and raw[:1] in ("+", "-", " "):
+            raw = f" {raw.split('@@', 2)[-1]}"  # the name of the function
+        if not in_header and raw[:1] in ("+", "-", " "):
             line = raw[1:].strip()
-            if not _COMMENT_RE.match(line) and risk.code.search(line):
+            if not _SKIPPED_LINE_RE.match(line) and risk.code.search(line):
                 return line
     return ""
 

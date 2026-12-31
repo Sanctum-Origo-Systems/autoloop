@@ -52,20 +52,20 @@ It runs after a passed review: in a build as soon as the pull request is open, a
 
 ### Which changes are attacked
 
-Only risky ones, because an attack takes about 10 minutes and costs more than a review. A change is risky if a changed line, or one of the 10 lines above and below it, or the name of the file fits one of these:
+Only risky ones, because an attack takes about 10 minutes and costs more than a review. A change is risky if one of these is in a changed line, in the 10 lines above or below it, in the name of the function or in the name of the file:
 
 | Risk | For example |
 |---|---|
-| Deleting or overwriting files | `rmtree(`, `unlink(`, `open(path, "w")`, `rm -rf`, `git reset --hard`, `DELETE FROM` |
+| Deleting or overwriting files | `rmtree(`, `unlink(`, `delete_notes(`, `open(path, "w")`, `rm -rf`, `git reset --hard`, `DELETE FROM` |
 | Permissions and approvals | `chmod`, `approved =`, `has_permission(`, `src/auth/`, `.github/workflows/`, `.claude/settings.json` |
 | Starting or stopping processes | `subprocess`, `os.kill`, `child_process`, `systemctl` |
 | Secrets and private data | `password`, `api_key`, `access_token`, `redact` |
 | Reading foreign input | `os.walk`, `glob(`, `tarfile`, `eval(`, `sys.stdin`, `request.body` |
 | Data formats and migrations | `migrations/`, `.sql`, `ALTER TABLE`, `schema_version` |
 
-Comment lines, documentation, lock files and tests (`test_pattern`) don't count. The full rule is in [attack_risks.toml](../src/autoloop/attack_risks.toml), together with what the reviewer is told about each risk.
+Comment lines, imports, documentation, lock files and tests (`test_pattern`) don't count. The full rule is in [attack_risks.toml](../src/autoloop/attack_risks.toml), together with what the reviewer is told about each risk.
 
-It is a search for words, so it is wrong in both directions. A harmless edit next to a deletion is attacked. A risky change isn't recognized if it uses the project's own function for it, such as `clean_up(folder)`, or if the changed check is in another file than the deletion. For those, put the label `attack-review` on the pull request, or on its issue before the build. It does nothing with `depth = "basic"`. Create it once:
+It is a search for words, so it is wrong in both directions. A harmless edit next to a deletion is attacked. A risky change isn't recognized if it uses the project's own words for it, such as `clean_up(folder)`, or if the changed check is in another file than the deletion. For those, put the label `attack-review` on the pull request, or on its issue before the build. It does nothing with `depth = "basic"`. Create it once:
 
 ```bash
 gh label create attack-review --description "AutoLoop tries to break this change"

@@ -215,6 +215,8 @@ def _risks(line: str, path: str = "src/fox.py") -> set[str]:
         ('run("rm -rf build")', "deletes"),
         ('db.execute("DELETE FROM notes")', "deletes"),
         ("fs.unlinkSync(file)", "deletes"),
+        ("def delete_notes(names):", "deletes"),
+        ("pruneFolders(folders);", "deletes"),
         ("await fs.writeFile(file, text)", "deletes"),
         ("approved = True", "approvals"),
         ("if not user.is_admin and fast:", "approvals"),
@@ -266,7 +268,11 @@ def test_risky_file_is_recognized(path, risk):
         'name = name.replace("a", "b")',
         "total_tokens += result.input_tokens",
         'label = "Delete"',
-        "def delete_row(table, row):",
+        "import subprocess",
+        "from fox.auth import check_permissions",
+        "GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}",
+        "report(permission_denials=lines)",
+        "deleted = count(rows)",
         "with open(path) as f:",
         'with open(path, "r") as f:',
         "author = commit.author",
@@ -301,6 +307,11 @@ def test_change_far_from_a_deletion_is_not_attacked(world):
     assert world.attack().result == attack.NOT_NEEDED
 
     assert (world.prompts, world.comments) == ([], [])
+
+
+def test_function_that_deletes_is_recognized_by_its_name():
+    diff = "@@ -40,3 +40,3 @@ def prune_notes(notes):\n-    if old:\n+    if True:\n"
+    assert set(attack.find_risks({"fox.py": diff})) == {"deletes"}
 
 
 def test_every_risk_has_a_brief():
