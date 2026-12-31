@@ -5,13 +5,15 @@ with a local bare remote. Only gh, the agent and its reviewer are fakes. Afterwa
 must still be in a file, or in a commit that a branch, a stash or a worktree's HEAD has.
 """
 
+import copy
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from autoloop import implement_issue, prune
+from autoloop import implement_issue, prune, shell
 from autoloop.unfinished import mark_unfinished
 from autoloop.unsaved import unsaved_work
 from tests.test_failed_builds import BRANCH, DAY, ISSUE, World, _git
@@ -381,7 +383,8 @@ KINDS = [
 
 
 def _build_with_pr(world, state: str) -> Path:
-    assert world.build() is True
+    if not getattr(world, "is_built", False):
+        assert world.build() is True
     world.pr_states[BRANCH] = [state]
     world.issue_state = "CLOSED"
     return world.ctx.worktree_dir / BRANCH
@@ -515,8 +518,8 @@ def make_world(tmp_path, monkeypatch):
     monkeypatch.setattr(implement_issue, "_refresh_review_queue_safely", lambda: None)
     monkeypatch.setattr(implement_issue, "get_top_ready_issue", lambda exclude=(): None)
 
-    def make(isolation: str) -> World:
-        return World(tmp_path, monkeypatch, isolation)
+    def make(isolation: str, folder: Path = tmp_path) -> World:
+        return World(folder, monkeypatch, isolation)
 
     return make
 
@@ -594,13 +597,55 @@ def _is_there(world) -> bool:
     return _is_in_a_file(world.repo.parent) or _is_in_git(world.repo.parent)
 
 
+class Starts:
+    """What the tests below start with. Half of their time went into making it again and again.
+
+    The first test that needs a start makes it, with a real build. Each test gets its own copy, all
+    in the same place, because git and AutoLoop write down the full paths.
+    """
+
+    def __init__(self, folder: Path):
+        self.folder, self.place = folder, folder / "world"
+        self.saved: dict[tuple, tuple[Path, dict]] = {}
+
+    def get(self, make_world, *key) -> World:
+        if key not in self.saved:
+            self.saved[key] = self._make(make_world, *key)
+        saved, state = self.saved[key]
+        shutil.rmtree(self.place, ignore_errors=True)
+        shutil.copytree(saved, self.place, symlinks=True)
+        world = make_world(key[0], self.place)
+        vars(world).update(copy.deepcopy(state))
+        # The index has the inode and the times of each file. `git status` writes the new ones.
+        for folder in [world.repo, *([world.ctx.worktree_dir / BRANCH] if world.is_built else [])]:
+            assert _git(folder, "status", "--porcelain") == ""
+        return world
+
+    def _make(self, make_world, isolation, has_submodule, is_built) -> tuple[Path, dict]:
+        shutil.rmtree(self.place, ignore_errors=True)
+        self.place.mkdir()
+        world = make_world(isolation, self.place)
+        _add_folder(world)
+        if has_submodule:
+            _add_submodule(world)
+        if is_built:
+            assert world.build() is True
+        saved = self.folder / f"start-{len(self.saved)}"
+        shutil.copytree(self.place, saved, symlinks=True)
+        names = ("gh_calls", "pr_states", "pr_heads", "builds", "last_commit")
+        state = {name: value for name, value in vars(world).items() if name in names}
+        return saved, {**state, "is_built": is_built}
+
+
+@pytest.fixture(scope="module")
+def starts(tmp_path_factory):
+    return Starts(tmp_path_factory.mktemp("starts"))
+
+
 @pytest.mark.parametrize("kind", KINDS, ids=lambda f: f.__name__)
 @pytest.mark.parametrize(("path", "isolation"), PATHS, ids=lambda p: getattr(p, "__name__", p))
-def test_work_is_still_there(make_world, path, isolation, kind):
-    world = make_world(isolation)
-    _add_folder(world)
-    if "submodule" in kind.__name__:
-        _add_submodule(world)
+def test_work_is_still_there(make_world, starts, path, isolation, kind):
+    world = starts.get(make_world, isolation, "submodule" in kind.__name__, path in IN_WORKTREE)
     left = []
 
     def leave(folder: Path) -> None:
@@ -756,6 +801,7 @@ def test_locked_worktree_fails_only_its_own_issue(world, monkeypatch, capsys, re
 
 
 def test_branch_that_cannot_be_renamed_fails_only_its_own_issue(world, monkeypatch, capsys):
+    monkeypatch.setattr(shell, "_GIT_LOCK_SECONDS", 0.5)  # nobody deletes the lock file
     folder = _build_with_pr(world, "CLOSED")
     _git(world.repo, "worktree", "remove", str(folder))
     first = world.last_commit

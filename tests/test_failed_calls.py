@@ -34,7 +34,7 @@ sys.exit(step.get("code", 0))
 """
 
 GH = """\
-import json, os, subprocess, sys
+import json, os, sys
 from pathlib import Path
 world, args = Path(__file__).parent.parent, sys.argv[1:]
 state = json.loads((world / "github.json").read_text())
@@ -45,6 +45,7 @@ def option(name):
     return args[args.index(name) + 1]
 
 def git(*command):
+    import subprocess  # slow to import, and most calls don't need it
     return subprocess.run(["git", *command], check=True, capture_output=True, text=True).stdout
 
 def reply():

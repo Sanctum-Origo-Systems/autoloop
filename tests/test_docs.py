@@ -74,7 +74,9 @@ def test_readme_installs_a_released_version():
     assert "@main" not in README
 
 
-_INSTALL_RE = re.compile(r"\b(?:pipx?3? install|uv add|uv pip install|uv tool (?:install|run)|uvx)\b(.*)")
+_INSTALL_RE = re.compile(
+    r"\b(?:pipx?3? install|uv add|uv pip install|uv tool (?:install|run)|uvx)\b(.*)"
+)
 # A plain name, with or without an extra. Not the end of an address, and not `autoloop @ git+...`.
 _NO_SOURCE_RE = re.compile(r"(?<![\w./@-])autoloop(?:\[[\w,-]+\])?(?![\w\[-]|\.\w)(?! *@ *git\+)")
 
@@ -92,7 +94,9 @@ def test_no_hint_installs_autoloop_without_a_source():
     files += [p for folder in folders for p in folder.rglob("*") if p.is_file()]
     texts = {p: p.read_text(encoding="utf-8") for p in files if p.suffix != ".pyc"}
     assert len(texts) > 50
-    found = {str(p): hints for p, text in texts.items() if (hints := _installs_without_source(text))}
+    found = {
+        str(p): hints for p, text in texts.items() if (hints := _installs_without_source(text))
+    }
     assert found == {}
 
 
@@ -105,7 +109,10 @@ def test_no_hint_installs_autoloop_without_a_source():
         ("uvx --from autoloop autoloop-mcp", True),
         ("To repair it, pip install autoloop.", True),
         ("pip install git+https://github.com/acme-corp/autoloop@<tag>", False),
-        ('uv tool install "autoloop[mcp] @ git+https://github.com/acme-corp/autoloop@<tag>"', False),
+        (
+            'uv tool install "autoloop[mcp] @ git+https://github.com/acme-corp/autoloop@<tag>"',
+            False,
+        ),
         ("Run `pip install ruff`, then autoloop finds it.", False),
     ],
 )

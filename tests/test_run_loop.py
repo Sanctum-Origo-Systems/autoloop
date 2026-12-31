@@ -30,7 +30,7 @@ from tests.test_interrupted_build import LONG, PAUSE, _finish, _wait_for, helper
 __all__ = ["helpers"]
 
 GH = """\
-import fcntl, json, re, subprocess, sys
+import fcntl, json, re, sys
 from pathlib import Path
 world, args = Path(__file__).parent.parent, sys.argv[1:]
 what, number = " ".join(args[:2]), args[2] if len(args) > 2 else ""
@@ -44,6 +44,7 @@ def option(name, default=None):
     return args[args.index(name) + 1] if name in args else default
 
 def git(*command):
+    import subprocess  # slow to import, and most calls don't need it
     return subprocess.run(["git", *command], check=True, capture_output=True, text=True).stdout
 
 def edit(item):
