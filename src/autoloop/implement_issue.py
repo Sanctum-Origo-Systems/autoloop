@@ -3329,7 +3329,7 @@ def implement_single_issue(
     # If a signal ends the build: did this run label the issue `in-progress`, and is there a pull
     # request? None means that only GitHub knows.
     branch, is_claimed, has_pr = "", False, False
-    note = None  # for `autoloop status`
+    running_build = None  # for `autoloop status`
     try:
         # Run rows belong to the main checkout's data dir, never one derived from work_dir.
         log_ctx = ctx if ctx is not None else RepoContext(Path.cwd())
@@ -3383,7 +3383,7 @@ def implement_single_issue(
         success = False
 
         print(f"Implementing #{issue['number']}: {issue['title']}")
-        note = RunningBuild(issue["number"], log_ctx)
+        running_build = RunningBuild(issue["number"], log_ctx)
 
         own_work = earlier_files = None  # a worktree of our own has only the build's files
         # With worktree isolation, the agent and every git/gh step after branch creation
@@ -3849,8 +3849,8 @@ def implement_single_issue(
         logging.exception("implement_single_issue failed for #%s", issue.get("number"))
         raise SystemicError(str(exc)) from exc
     finally:
-        if note:
-            note.close()
+        if running_build:
+            running_build.close()
 
 
 def implement_targeted_issue(
