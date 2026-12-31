@@ -1062,6 +1062,14 @@ def test_issue_that_turns_confidential_is_not_pushed(server, repo):
     assert "Issue #4 is confidential" in result.stderr
     assert list(server.state["merge_requests"]) == ["2"]
     assert "secret-of-the-hen" not in _public(server) and SECRET not in _public(server)
+    assert "feat: fox" not in _public(server)  # also not for a moment
+
+
+def test_state_of_a_confidential_issue_is_all_that_is_told(gh, server):
+    _make_confidential(server, "2", state="closed")
+    issue = json.loads(gh("api", f"{ISSUES}/2", repo=False))
+    assert (issue["state"], issue["state_reason"], issue["number"]) == ("closed", "completed", 2)
+    assert (issue["title"], issue["body"], issue["labels"]) == ("", "", [])
 
 
 def test_issue_that_turns_confidential_after_the_push_gets_no_merge_request(gh, server):
