@@ -5,7 +5,7 @@ from __future__ import annotations
 import signal
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
 _SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -16,6 +16,7 @@ _CLEANUP_SECONDS = 10
 _first_signal_at: float | None = None
 _is_held = False
 _held_signal: int | None = None
+_first_ctrl_c: Callable[[], None] | None = None
 
 
 class Interrupted(SystemExit):
@@ -27,7 +28,11 @@ class Interrupted(SystemExit):
 
 
 def _on_signal(signum: int, frame: object) -> None:
-    global _first_signal_at, _held_signal
+    global _first_signal_at, _held_signal, _first_ctrl_c
+    if signum == signal.SIGINT and _first_ctrl_c is not None:
+        callback, _first_ctrl_c = _first_ctrl_c, None
+        callback()
+        return
     now = time.monotonic()
     if _first_signal_at is not None and now - _first_signal_at < _CLEANUP_SECONDS:
         return
@@ -60,6 +65,20 @@ def exit_on_signals() -> Iterator[None]:
     finally:
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+
+
+@contextmanager
+def first_ctrl_c(callback: Callable[[], None]) -> Iterator[None]:
+    """Within `exit_on_signals`, call *callback* on the first Ctrl-C instead of ending.
+
+    It can run at any moment, also in the middle of a `print`, so it must not print.
+    """
+    global _first_ctrl_c
+    _first_ctrl_c = callback
+    try:
+        yield
+    finally:
+        _first_ctrl_c = None
 
 
 @contextmanager

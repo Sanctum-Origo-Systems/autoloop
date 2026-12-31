@@ -30,6 +30,24 @@ def _positive_int(value: str) -> int:
     return number
 
 
+def _add_build_options(parser: argparse.ArgumentParser) -> None:
+    """Add the options that `implement` and `run` share."""
+    parser.add_argument("--require-design", action="store_true", help="Require design review first")
+    parser.add_argument(
+        "--auto-fix",
+        action="store_true",
+        help="Automatically fix PR review findings, with up to max-pr-review-rounds fixes",
+    )
+    parser.add_argument(
+        "--max-pr-review-rounds",
+        type=_positive_int,
+        default=None,
+        metavar="N",
+        help="Max fixes with --auto-fix, each after a failed review; the last fix is reviewed "
+        "too (at least 1; default: 3, from config)",
+    )
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="autoloop",
@@ -122,26 +140,22 @@ def build_parser():
         default=1,
         help="Max issues to attempt, each once per run (default: 1)",
     )
-    impl_parser.add_argument(
-        "--require-design", action="store_true", help="Require design review first"
-    )
-    impl_parser.add_argument(
-        "--auto-fix",
-        action="store_true",
-        help="Automatically fix PR review findings, with up to max-pr-review-rounds fixes",
-    )
-    impl_parser.add_argument(
-        "--max-pr-review-rounds",
-        type=_positive_int,
-        default=None,
-        metavar="N",
-        help="Max fixes with --auto-fix, each after a failed review; the last fix is reviewed "
-        "too (at least 1; default: 3, from config)",
-    )
+    _add_build_options(impl_parser)
     impl_parser.add_argument(
         "--ignore-open-prs",
         action="store_true",
         help="With --issue, build without checking whether an open PR already closes the issue",
+    )
+
+    # run
+    run_parser = subparsers.add_parser(
+        "run", help="Build ready issues until nothing is left, and wait for merges in between"
+    )
+    _add_build_options(run_parser)
+    run_parser.add_argument(
+        "--stop",
+        action="store_true",
+        help="Let the `autoloop run` of this checkout finish its current build, and then end",
     )
 
     # status
@@ -297,6 +311,15 @@ def main():
 
     from autoloop.config import RepoContext, load_config
 
+    if args.command == "run" and args.stop:
+        from autoloop.run_loop import request_stop
+
+        # Also from a folder further down, and with an autoloop.toml that can't be read.
+        here = Path.cwd()
+        folders = [f for f in (here, *here.parents) if (f / "autoloop.toml").exists()]
+        request_stop(RepoContext(folders[0] if folders else here))
+        return
+
     # setup and upgrade don't use it here, and creating a RepoContext can copy history files.
     needs_ctx = args.command not in ("init", "setup", "status", "upgrade")
     # Loaded before the RepoContext, which runs git, so that a config without a valid repo stops
@@ -349,6 +372,13 @@ def main():
             auto_fix=args.auto_fix,
             ignore_open_prs=args.ignore_open_prs,
         )
+
+    elif args.command == "run":
+        from autoloop.run_loop import run
+
+        if args.max_pr_review_rounds is not None:
+            cfg.max_pr_review_rounds = args.max_pr_review_rounds
+        sys.exit(run(ctx, cfg, require_design=args.require_design, auto_fix=args.auto_fix))
 
     elif args.command == "status":
         _show_status()
