@@ -342,7 +342,11 @@ def test_signal_between_the_push_and_the_pull_request(world, helpers, build):
 
 @pytest.mark.parametrize(
     ("when", "call"),
-    [("after", "pr create"), ("before", "--add-label in-review"), ("before", "mergedAt,closedAt,headRefName,files")],
+    [
+        ("after", "pr create"),
+        ("before", "--add-label in-review"),
+        ("before", "mergedAt,closedAt,headRefName,files"),
+    ],
     ids=["before-gh-answers", "before-the-label", "after-the-label"],
 )
 def test_signal_after_the_pull_request_was_created(world, helpers, build, when, call):
