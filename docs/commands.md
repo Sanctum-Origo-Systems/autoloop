@@ -1,27 +1,49 @@
 # Commands
 
-Every command explains itself with `--help`, for example `autoloop implement --help`.
+Every command explains itself with `--help`, for example `autoloop implement --help`. `autoloop --help` lists the commands in the same groups.
+
+## Every day
 
 | Command | Description |
 |---------|-------------|
 | `autoloop setup` | Add autoloop to this repo: detect the test command and the rest, ask, and open a pull request |
-| `autoloop init` | Write autoloop's files into this folder, without opening a pull request |
-| `autoloop doctor` | Check your tools, logins and settings (`--live` adds a paid permission probe) |
-| `autoloop plan` | Create issues from a spec file |
 | `autoloop triage` | Read new issues, label them and split the ones that are too big |
-| `autoloop implement` | Build the top ready issue and open a PR, unless an open PR already closes it (`--issue N --ignore-open-prs` skips that check) |
 | `autoloop run` | [Build until nothing is left](how-it-works.md#build-until-nothing-is-left): one ready issue after another, waiting for merges in between. `--stop` lets the current build finish and then ends it |
-| `autoloop fix-pr` | Fix a PR (rebase, resolve conflicts, fix checks). `--findings-file PATH` also has Claude address review findings, even when checks pass. Refuses [PRs from outside](pull-requests.md#pull-requests-from-outside) |
-| `autoloop review-pr` | Review a PR (mutation gate + semantic review, no merge). Refuses [PRs from outside](pull-requests.md#pull-requests-from-outside) |
 | `autoloop status` | Show last run, ready issues, timers |
-| `autoloop auto-close-parent` | Close a parent issue when all its sub-issues are done. The cleanup workflow runs it |
-| `autoloop review-queue` | Rebuild the Review Queue issue from live PR state. Needs only `gh` access, no Claude session. The cleanup workflow runs it when a PR or its CI changes |
+| `autoloop doctor` | Check your tools, logins and settings (`--live` adds a paid permission probe) |
+
+## By hand
+
+| Command | Description |
+|---------|-------------|
+| `autoloop implement` | Build the top ready issue and open a PR, unless an open PR already closes it (`--issue N --ignore-open-prs` skips that check) |
+| `autoloop review-pr` | Review a PR (mutation gate + semantic review, no merge). Refuses [PRs from outside](pull-requests.md#pull-requests-from-outside) |
+| `autoloop fix-pr` | Fix a PR (rebase, resolve conflicts, fix checks). `--findings-file PATH` also has Claude address review findings, even when checks pass. Refuses [PRs from outside](pull-requests.md#pull-requests-from-outside) |
+| `autoloop plan` | Create issues from a spec file |
 | `autoloop prune` | Remove worktrees and local `autoloop/*` branches whose PRs are merged or closed; keeps worktrees with [unsaved work](how-it-works.md#what-autoloop-never-deletes), open PRs, and unmerged commits (listed for human review, with file names). A merged PR counts only if the branch's last commit is one of the PR's commits: with a later local commit, or if GitHub can't be asked, the branch and its worktree stay. The code of a [failed build](how-it-works.md#if-a-build-fails) is deleted 30 days after its last commit, once its issue is closed. `autoloop implement` runs prune at the start of each run, and autoloop removes a worktree right after it auto-merges that PR. `--dry-run` reports what would be removed without removing anything |
 | `autoloop upgrade` | Preview the changes this repo's files need for the installed autoloop version, then ask whether to open a pull request with them from `chore/autoloop-upgrade`. `--yes` doesn't ask; `--dry-run` only previews. See [Upgrading](upgrading.md) |
+
+## Reports
+
+| Command | Description |
+|---------|-------------|
 | `autoloop eval` | Performance tracking: snapshots, trends, per-module breakdown (zero LLM cost) |
 | `autoloop jev-report` | Print the JEV report from the Jev shadow log: agreement, action zones, calibration, baseline (`--output PATH` writes it to a file; `--publish [--pr]` writes `JEV.md` and commits it or opens a PR) |
-| `autoloop version` | Print installed version |
+
+## Used by workflows
+
+| Command | Description |
+|---------|-------------|
+| `autoloop auto-close-parent` | Close a parent issue when all its sub-issues are done. The cleanup workflow runs it |
+| `autoloop review-queue` | Rebuild the Review Queue issue from live PR state. Needs only `gh` access, no Claude session. The cleanup workflow runs it when a PR or its CI changes |
+
+## Other
+
+| Command | Description |
+|---------|-------------|
+| `autoloop init` | Write autoloop's files into this folder, without opening a pull request |
 | `autoloop preflight` | Run your test and lint commands on the current branch, and list ready issues that are too long to be read in full |
+| `autoloop version` | Print installed version |
 
 ## Track your results
 
