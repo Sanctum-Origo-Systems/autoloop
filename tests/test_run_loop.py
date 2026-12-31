@@ -626,10 +626,10 @@ def test_claude_cannot_be_reached_for_long(world):
     assert world.labels(1) == world.labels(2) == {"ready"}
     assert world.steps_left() == 2
 
-    for _ in range(2):
-        proc = world.start(*[fails()] * 4)
-        world.assert_ended(proc, 1, "hit your session limit")
-    assert world.labels(1) == {"ready", "needs-human"}  # after the third run
+    world.assert_ended(world.start(*[fails()] * 4), 1, "hit your session limit")
+    assert world.labels(1) == {"ready"}
+    world.assert_ended(world.start(*[fails()] * 4), 1, "hit your session limit")
+    assert world.labels(1) == {"ready", "needs-human"}  # as after three runs of `implement`
 
 
 def test_claude_can_be_reached_again(world):
@@ -709,7 +709,8 @@ def test_stop_right_before_a_build(world, helpers):
     helpers.wait_paused(paused)
     world.autoloop("run", "--stop")
     helpers.stop()
-    world.assert_ended(proc, 0, "stopped by you")
+    output = world.assert_ended(proc, 0, "stopped by you")
+    assert "Implementing" not in output
     assert world.labels() == {"ready"}
 
 

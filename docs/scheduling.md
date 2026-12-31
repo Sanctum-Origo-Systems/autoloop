@@ -50,6 +50,35 @@ If Claude or GitHub can't be reached, for example because your usage limit is re
 
 If you stop the service during a build, or it reaches `TimeoutStartSec`, the issue is `ready` again too. systemd then shows the exit code 143. See [If you stop a build](how-it-works.md#if-you-stop-a-build).
 
+### Let a timer start `autoloop run`
+
+[`autoloop run`](how-it-works.md#build-until-nothing-is-left) waits for your merges and goes on by itself, so issues that depend on each other don't have to wait for the next scheduled time. When nothing is left, it ends, and the timer starts it again later. Timers that start `implement` work as before, and can stay: while `run` is active, they skip their run.
+
+```ini
+# ~/.config/systemd/user/myapp-run.service
+[Service]
+Type=oneshot
+WorkingDirectory=/home/user/my-project
+ExecStartPre=/usr/bin/git pull --ff-only
+ExecStart=/home/user/.local/bin/autoloop run --auto-fix
+# For everything it starts together: the agent, the tests and what they start
+MemoryMax=8G
+
+# ~/.config/systemd/user/myapp-run.timer
+[Timer]
+OnCalendar=*-*-* 00/6:00:00 UTC    # every 6 hours, if it isn't running
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+- **Don't set a time limit** such as `TimeoutStartSec` or `RuntimeMaxSec`. It would end `run` in the middle of a build. A `oneshot` service has none by itself.
+- **After `autoloop run --stop`, the timer starts it again** at the next scheduled time. To keep it off, turn off the timer too: `systemctl --user disable --now myapp-run.timer`. To go on, use `enable --now`.
+- **Triage keeps its own timer.** `run` builds what is `ready`, and doesn't triage.
+
+### Turn the timers on
+
 Common frequencies:
 - Daily: `OnCalendar=*-*-* 00:00:00 UTC`
 - Every 6 hours: `OnCalendar=*-*-* 00/6:00:00 UTC`
@@ -58,7 +87,7 @@ Common frequencies:
 ```bash
 systemctl --user daemon-reload
 systemctl --user enable --now myapp-triage.timer
-systemctl --user enable --now myapp-implement.timer
+systemctl --user enable --now myapp-implement.timer   # or myapp-run.timer
 
 # Enable lingering so timers run when you're not logged in
 loginctl enable-linger $USER
