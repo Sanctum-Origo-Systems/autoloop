@@ -1946,6 +1946,43 @@ class TestChangedTestsFirst:
         run_mutants(_fake_mutants(1), repo, cfg, ["a.py"])
         assert "The end of their output:\nno a.py\n" in capsys.readouterr().out
 
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_mutant_that_makes_them_skip_is_not_caught(self, parallel, workers):
+        """Regression: pytest exits with 5 if it ran no tests, and that counted as caught."""
+        changed = (
+            "import mod, pytest\n"
+            "if mod.VALUE != 1:\n"
+            "    pytest.skip('off', allow_module_level=True)\n"
+            "def test_value():\n"
+            "    assert mod.VALUE == 1\n"
+        )
+        _write(parallel.path, "test_new.py", changed)
+        _write(
+            parallel.path, "test_old.py", "import mod\ndef test_old():\n    assert mod.VALUE < 3\n"
+        )
+        parallel.set_up("")
+        pytest_command = f"{_python('-m')} pytest -q -x -p no:cacheprovider "
+
+        result = parallel.run(
+            _value_mutants(2, 3, 0, 4),
+            workers,
+            ["test_new.py"],
+            mutation_test_cmd=f"{pytest_command} test_new.py test_old.py",
+            mutation_targeted_cmd=f"{pytest_command} {{files}}",
+            mutation_timeout=60,
+        )
+
+        assert (result.killed, result.survived) == (2, 2)
+
+    def test_too_many_files_for_one_command(self, repo, capsys):
+        files = [f"tests/test_{'x' * 200}_{n}.py" for n in range(20_000)]
+        cfg = AutoLoopConfig(verify_cmd="true", mutation_targeted_cmd="true {files}")
+        result = run_mutants(_fake_mutants(1), repo, cfg, files)
+        assert result.survived == 1
+        out = capsys.readouterr().out
+        assert "Using only the full test command, because the changed tests alone can't be " in out
+        assert "The changed tests caught" not in out
+
     def test_no_changed_tests(self, repo, capsys):
         cfg = AutoLoopConfig(verify_cmd="all", mutation_targeted_cmd="some {files}")
         with patch("autoloop.mutation.run_shell", side_effect=[PASS, FAIL]) as run:

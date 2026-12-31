@@ -15,6 +15,7 @@ is caught: without that, the full command decides, as it does without the settin
 from __future__ import annotations
 
 import ast
+import errno
 import fnmatch
 import glob
 import math
@@ -397,6 +398,10 @@ def _test_run_failed(*args, **kwargs) -> bool:
     return _run_tests(*args, **kwargs).returncode != 0
 
 
+# pytest exits with this if it ran no tests, for example because a mutant made it skip them all.
+_NO_TESTS_RAN = 5
+
+
 class _Outcome(Enum):
     """What the test run of one mutant showed."""
 
@@ -417,7 +422,7 @@ def _run_mutant(
     """Apply one mutant in `repo_dir`, run the tests, and restore the file.
 
     The command `targeted` runs first, if there is one. The full command runs only if that
-    passes. Returns the outcome, and whether the full command ran.
+    passes or runs no tests. Returns the outcome, and whether the full command ran.
 
     Raises CommandStopped, after restoring the file, if `stop` was set.
     """
@@ -435,7 +440,10 @@ def _run_mutant(
             target.write_text(mutant.source, encoding="utf-8")
         except OSError:
             return _Outcome.ERRORED, ran_all
-        failed = bool(targeted) and _test_run_failed(targeted, *limits)
+        # A run without tests proves nothing, so the full command decides then too.
+        failed = bool(targeted) and (
+            _run_tests(targeted, *limits).returncode not in (0, _NO_TESTS_RAN)
+        )
         if not failed:
             ran_all = True
             failed = _test_run_failed(mutation_test_command(config), *limits)
@@ -547,7 +555,13 @@ def _passes_alone(targeted: str, folder: Path, config: AutoLoopConfig, name: str
     `name` is what the message calls the tests.
     """
     limits = (config.mutation_timeout, config.mutation_memory_limit)
-    run = _check_unmutated_run(targeted, folder, *limits, name=name)
+    try:
+        run = _check_unmutated_run(targeted, folder, *limits, name=name)
+    except OSError as exc:
+        if exc.errno != errno.E2BIG:
+            raise
+        print(f"Using only the full test command, because {name} can't be started: {exc.strerror}")
+        return False
     if not run.reason:
         return True
     print(f"Using only the full test command, because {run.reason}. The end of their output:")
