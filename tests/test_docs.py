@@ -74,6 +74,45 @@ def test_readme_installs_a_released_version():
     assert "@main" not in README
 
 
+_INSTALL_RE = re.compile(r"\b(?:pipx?3? install|uv add|uv pip install|uv tool (?:install|run)|uvx)\b(.*)")
+# A plain name, with or without an extra. Not the end of an address, and not `autoloop @ git+...`.
+_NO_SOURCE_RE = re.compile(r"(?<![\w./@-])autoloop(?:\[[\w,-]+\])?(?![\w\[-]|\.\w)(?! *@ *git\+)")
+
+
+def _installs_without_source(text: str) -> list[str]:
+    """The commands in *text* that install autoloop by its name. On PyPI, that is another project."""
+    commands = _INSTALL_RE.finditer(text.replace("\\\n", " "))
+    # What comes after the command isn't part of it: the rest of a sentence, or the next command.
+    return [m[0] for m in commands if _NO_SOURCE_RE.search(re.split("[`;|&#]", m[1])[0])]
+
+
+def test_no_hint_installs_autoloop_without_a_source():
+    folders = [ROOT / name for name in ("src", "docs", "templates", ".github")]
+    files = [*ROOT.glob("*.md"), *ROOT.glob("*.toml")]
+    files += [p for folder in folders for p in folder.rglob("*") if p.is_file()]
+    texts = {p: p.read_text(encoding="utf-8") for p in files if p.suffix != ".pyc"}
+    assert len(texts) > 50
+    found = {str(p): hints for p, text in texts.items() if (hints := _installs_without_source(text))}
+    assert found == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "is_found"),
+    [
+        ("  uv tool install 'autoloop[mcp]'", True),
+        ("Run `uv tool install --force autoloop` again.", True),
+        ("pip install --upgrade \\\n  autoloop", True),
+        ("uvx --from autoloop autoloop-mcp", True),
+        ("To repair it, pip install autoloop.", True),
+        ("pip install git+https://github.com/acme-corp/autoloop@<tag>", False),
+        ('uv tool install "autoloop[mcp] @ git+https://github.com/acme-corp/autoloop@<tag>"', False),
+        ("Run `pip install ruff`, then autoloop finds it.", False),
+    ],
+)
+def test_hint_without_a_source_is_found(text, is_found):
+    assert bool(_installs_without_source(text)) == is_found
+
+
 def _setting_names() -> list[str]:
     """Every setting as it is written in autoloop.toml, from the config dataclass."""
     names = []

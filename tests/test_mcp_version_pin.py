@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import types
 from io import StringIO
@@ -30,9 +31,13 @@ def test_pyproject_requires_fastmcp_v3():
     assert "<4" in spec, f"fastmcp dep must have upper bound <4, got: {spec}"
 
 
-def test_main_exits_when_fastmcp_missing(monkeypatch):
+@pytest.mark.parametrize(
+    ("version", "tag"), [("1.2.3", "v1.2.3"), ("1.2.4.dev1+g1234567", "<tag>")]
+)
+def test_main_exits_when_fastmcp_missing(monkeypatch, version, tag):
     """main() prints install instructions and exits 1 when fastmcp is missing."""
     monkeypatch.setitem(sys.modules, "fastmcp", None)
+    monkeypatch.setattr("autoloop.__version__", version)
 
     from importlib import reload
 
@@ -46,7 +51,10 @@ def test_main_exits_when_fastmcp_missing(monkeypatch):
 
     output = captured.getvalue()
     assert "fastmcp" in output
-    assert "uv tool install" in output
+    docs = Path(__file__).resolve().parent.parent / "docs" / "mcp.md"
+    [command] = re.findall(r"^uv tool install .*$", docs.read_text(encoding="utf-8"), re.M)
+    assert command.endswith('@<tag>"')
+    assert f"  {command.replace('<tag>', tag)}\n" in output
 
 
 def test_main_succeeds_with_fastmcp(monkeypatch):

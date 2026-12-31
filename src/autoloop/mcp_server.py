@@ -1,7 +1,7 @@
 """MCP server for remote control of the autoloop build pipeline.
 
 Install with the mcp extra:
-    uv tool install 'autoloop[mcp]'
+    uv tool install "autoloop[mcp] @ git+https://github.com/Sanctum-Origo-Systems/autoloop@<tag>"
 
 Configure in .mcp.json:
     {"mcpServers": {"autoloop-mcp": {"command": "uv", "args": ["run", "autoloop-mcp"]}}}
@@ -196,8 +196,14 @@ def main():
     try:
         from fastmcp import FastMCP
     except ImportError:
+        from autoloop import __version__
+        from autoloop.upgrade_workflow import AUTOLOOP_REPO, parse_version
+
+        tag = f"v{__version__}" if parse_version(__version__) else "<tag>"
+        address = f"https://github.com/{AUTOLOOP_REPO}@{tag}"
         print("MCP server requires the 'fastmcp' package. Install with:")
-        print("  uv tool install 'autoloop[mcp]'")
+        # Not just the name: on PyPI, `autoloop` is another project.
+        print(f'  uv tool install --force "autoloop[mcp] @ git+{address}"')
         raise SystemExit(1)
 
     server = FastMCP("autoloop-mcp")
