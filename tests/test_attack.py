@@ -3,10 +3,12 @@
 These tests use real git repos with a local bare remote. GitHub and Claude are fakes.
 """
 
+import http.server
 import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -49,7 +51,7 @@ def finding(**changes) -> dict:
     return {
         "what": "REASONING: the folder of another run is deleted too",
         "reproduction": "REPRO: python -c 'clean(1)'. Comes out: True. Should: False.",
-        "harm": "",
+        "harm": "broken-line",
         "breaks": "issue, line 3: keep other runs",
         "fix": "PROPOSED FIX: compare the names first",
     } | changes
@@ -314,6 +316,29 @@ def test_function_that_deletes_is_recognized_by_its_name():
     assert set(attack.find_risks({"fox.py": diff})) == {"deletes"}
 
 
+def _hunk(old: str, new: str) -> str:
+    return f"@@ -1,3 +1,3 @@\n shutil.rmtree(folder)\n-{old}\n+{new}\n"
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "is_risky"),
+    [
+        ("run: pip install fox@v0.32.0", "run: pip install fox@v0.33.0", False),
+        ('version = "1.9.0"', 'version = "1.10.0"', False),
+        ("uses: actions/checkout@v4", "uses: actions/checkout@v5", False),
+        ("fox@v0.32.0", "wolf@v0.33.0", True),
+        ("limit = 0.5", "limit = 0.9", True),
+        ("SCHEMA_VERSION = 4", "SCHEMA_VERSION = 5", True),
+        ('host = "127.0.0.1"', 'host = "0.0.0.0"', True),
+    ],
+)
+def test_change_of_only_a_version_number_is_not_risky(old, new, is_risky):
+    path = ".github/workflows/ci.yml"
+    assert bool(attack.find_risks({path: _hunk(old, new)})) is is_risky
+    both = _hunk(old, new) + _hunk("if old:", "if True:")
+    assert attack.find_risks({path: both})
+
+
 def test_every_risk_has_a_brief():
     for name, risk in attack.load_risks().items():
         assert risk.title and risk.brief.strip()
@@ -493,9 +518,9 @@ def test_fault_is_posted_and_labeled(world):
     assert not world.was_checked()
 
 
-@pytest.mark.parametrize("breaks", ["", None, "-", "none", "N/A", "None."])
+@pytest.mark.parametrize("breaks", ["", None, [], " "])
 def test_finding_without_a_line_is_a_question(world, breaks):
-    outcome = world.attack(answer(finding(breaks=breaks)))
+    outcome = world.attack(answer(finding(harm="none", breaks=breaks)))
 
     assert (outcome.result, outcome.findings) == (attack.PASSED, [])
     body = world.comments[0]["body"]
@@ -503,21 +528,46 @@ def test_finding_without_a_line_is_a_question(world, breaks):
     assert world.labels == set()
 
 
-@pytest.mark.parametrize("harm", ["lost work", "Private-Data Published", "crash in normal use"])
-def test_serious_harm_needs_no_line(world, harm):
-    outcome = world.attack(answer(finding(breaks="", harm=harm)))
+@pytest.mark.parametrize("harm", ["lost-work", "private-data", "crash", ["lost-work", "crash"]])
+@pytest.mark.parametrize("breaks", ["", "None found"])
+def test_serious_harm_needs_no_line(world, harm, breaks):
+    outcome = world.attack(answer(finding(breaks=breaks, harm=harm)))
     assert outcome.result == attack.FAULTS
-    assert outcome.findings[0].breaks == harm.lower().replace("-", " ")
+    assert outcome.findings[0].breaks
+
+
+@pytest.mark.parametrize(
+    ("harm", "breaks"),
+    [
+        ("lost work, crash in normal use", ""),
+        ("Lost work.", ""),
+        ("data loss", ""),
+        ("", ""),
+        (None, ""),
+        ({"lost-work": True}, ""),
+        (["lost-work", "none"], ""),
+        ([], ""),
+        ("broken-line", ""),
+        ("", "None found"),
+        ("none", "No line found"),
+        ("none", "issue, line 3"),
+    ],
+)
+def test_unclear_finding_is_neither_a_fault_nor_nothing(world, harm, breaks):
+    """Whether something is a fault must not depend on how the reviewer words it."""
+    outcome = world.attack(answer(finding(harm=harm, breaks=breaks)))
+
+    assert (outcome.result, outcome.findings) == (attack.INCOMPLETE, [])
+    body = world.comments[0]["body"]
+    assert "nothing found" not in body
+    assert "REASONING" in body.split("**Unclear findings")[1]
+    assert world.labels == {"needs-human"}
 
 
 @pytest.mark.parametrize("entry", [finding(reproduction=""), finding(reproduction=None), "a guess"])
 def test_finding_without_a_reproduction_is_a_question(world, entry):
     assert world.attack(answer(entry)).result == attack.PASSED
     assert "No reproduction" in world.comments[0]["body"]
-
-
-def test_other_harm_without_a_line_is_a_question(world):
-    assert world.attack(answer(finding(breaks="", harm="it is ugly"))).result == attack.PASSED
 
 
 NO_RESULT = {
@@ -550,11 +600,33 @@ def test_no_result_is_never_nothing_found(world, name):
     assert world.attack(answer()).result == attack.PASSED
 
 
-def test_crash_stops_the_run(world):
-    with pytest.raises(SystemicError, match="Claude failed: usage limit"):
-        world.attack(said(success=False, error="Claude failed: usage limit"))
-    assert (world.comments, world.labels) == ([], set())
-    assert world.calls[0].cost_usd == 1.5  # it is still counted
+def test_crash_is_an_unfinished_attack(world):
+    crash = said(success=False, error="Claude failed: usage limit")
+
+    assert world.attack(crash).result == attack.INCOMPLETE
+
+    body = world.comments[0]["body"]
+    assert "not finished, so this change is not checked" in body and "usage limit" in body
+    assert world.labels == {"needs-human"}
+    assert world.calls == [crash]
+
+
+def test_copy_that_cannot_be_made_is_an_unfinished_attack(world, monkeypatch):
+    def full(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(attack.tempfile, "TemporaryDirectory", full)
+    assert world.attack().result == attack.INCOMPLETE
+    assert "No space left on device" in world.comments[0]["body"]
+
+
+def test_unknown_cost_is_not_zero(world):
+    """Claude reports the cost at the end, so a stopped call has none."""
+    call = said(success=False, timed_out=True, cost_usd=0)
+    world.attack(call)
+    assert "**Cost:** not known" in world.comments[0]["body"]
+    assert "$0" not in world.comments[0]["body"]
+    assert attack.describe_attack(["incomplete"], [call, said()], 9)["cost_usd"] is None
 
 
 def test_fault_counts_even_if_the_reviewer_did_not_finish(world):
@@ -650,6 +722,15 @@ def test_fault_that_could_not_be_checked_stays_open(world):
     assert "1.\nREPRO" in world.prompts[2] and "2.\nSECOND" in world.prompts[2]
 
 
+def test_unfinished_check_keeps_the_faults_for_the_next_one(world):
+    world.attack(answer(finding()))
+    world.edit("is not None:", "== 2:")
+    assert world.attack("unreadable").result == attack.INCOMPLETE
+    assert world.attack(_check(False)).result == attack.PASSED
+    assert "Reproductions:\n1.\nREPRO" in world.prompts[1]
+    assert "Reproductions:\n1.\nREPRO" in world.prompts[2]
+
+
 def test_attack_starts_again_without_the_earlier_findings(world):
     """On another machine, for example."""
     world.attack(answer(finding()))
@@ -706,7 +787,7 @@ def test_label_from_before_the_attack_stays(world, fixes):
     assert world.labels == {"needs-human"}
 
 
-@pytest.mark.parametrize("text", [answer(), answer(finding(breaks="")), "unreadable"])
+@pytest.mark.parametrize("text", [answer(), answer(finding(harm="none", breaks="")), "unreadable"])
 def test_only_a_fault_starts_a_fix(world, fixes, text):
     results, may_merge = _attack_and_fix(world, text)
     assert fixes == [] and len(world.prompts) == 1
@@ -719,6 +800,21 @@ def test_no_fix_without_auto_fix(world, fixes):
 
 
 # --- What is posted ---
+
+
+def _outside_code(body: str) -> str:
+    """Return the text outside of code blocks. Each block has to be closed."""
+    fence, outside = "", []
+    for line in body.split("\n"):
+        ticks = line if line and set(line) == {"`"} else ""
+        if fence:
+            fence = "" if len(ticks) >= len(fence) else fence
+        elif ticks:
+            fence = ticks
+        else:
+            outside.append(line)
+    assert not fence
+    return "\n".join(outside)
 
 
 def test_text_of_the_reviewer_does_nothing_on_github(world, monkeypatch, tmp_path):
@@ -739,28 +835,25 @@ def test_text_of_the_reviewer_does_nothing_on_github(world, monkeypatch, tmp_pat
     assert body.count("<!--") == 1 and body.startswith("<!-- autoloop:attack-review result=faults")
     for private in (token, f"{tmp_path}/ann", "\x00", "\x1b"):
         assert private not in body
-    fence, outside = "", []
-    for line in body.split("\n"):
-        ticks = line if line and set(line) == {"`"} else ""
-        if fence:
-            fence = "" if len(ticks) >= len(fence) else fence
-        elif ticks:
-            fence = ticks
-        else:
-            outside.append(line)
-    assert not fence
-    assert "Closes" not in "\n".join(outside) and "@" not in "\n".join(outside)
+    outside = _outside_code(body)
+    assert "Closes" not in outside and "@" not in outside
 
 
-def test_long_answer_fits_into_a_comment(world):
-    entry = finding(**dict.fromkeys(("what", "reproduction", "breaks"), "word " * 5000))
-    texts = dict.fromkeys(("questions", "tried", "not_checked"), ["word " * 5000] * 20)
+@pytest.mark.parametrize("word", ["word ", "\u72d0\u72f8", "`", "\t", "<!--", "\U0001f98a "])
+def test_long_answer_fits_into_a_comment(world, word):
+    """One argument of a command can have 128 KB."""
+    entry = finding(**dict.fromkeys(("what", "reproduction", "breaks"), word * 5000 + "x"))
+    texts = dict.fromkeys(("questions", "tried", "not_checked"), [word * 5000 + "x"] * 20)
 
     outcome = world.attack(answer(*[entry] * 30, **texts))
 
     assert len(outcome.findings) == 30
-    assert len(world.comments[0]["body"]) < 65_536
-    assert "And 20 more." in world.comments[0]["body"]
+    body = world.comments[0]["body"]
+    assert len(body.encode()) < 65_536
+    assert body.startswith("<!-- autoloop:attack-review result=faults commit=")
+    assert "**Fault 1**" in _outside_code(body)
+    if word == "word ":
+        assert "And 20 more." in body
 
 
 def test_comment_that_cannot_be_posted_is_printed(world, monkeypatch, capsys):
@@ -807,6 +900,54 @@ report = dict(seen=seen, settings=json.loads(settings), cwd=os.getcwd(),
 pathlib.Path(os.environ["INTRUDER_REPORT"]).write_text(json.dumps(report))
 print(json.dumps({{"result": {answer()!r}, "total_cost_usd": 2}}))
 """
+
+
+@pytest.fixture()
+def server():
+    """An HTTP server that notes each request, and always asks for a login."""
+    requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.headers.get("Authorization"))
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="fox"')
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as running:
+        threading.Thread(target=running.serve_forever, daemon=True).start()
+        yield running.server_port, requests
+        running.shutdown()
+
+
+@pytest.mark.parametrize("login", ["netrc", "insteadOf", "extraheader"])
+def test_git_of_the_reviewer_does_not_use_other_logins(world, monkeypatch, tmp_path, server, login):
+    port, requests = server
+    url, settings = f"http://127.0.0.1:{port}/", tmp_path / "gitconfig"
+    name, value = {
+        "netrc": ("user.name", "ann"),
+        "insteadOf": (f"url.http://ann:example@127.0.0.1:{port}/.insteadOf", url),
+        "extraheader": ("http.extraheader", "Authorization: Basic example"),
+    }[login]
+    _git(tmp_path, "config", "-f", str(settings), name, value)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
+    if login == "netrc":
+        netrc = Path(os.environ["HOME"], ".netrc")
+        netrc.write_text("machine 127.0.0.1 login ann password example\n")
+        netrc.chmod(0o600)
+
+    def push(env):
+        command = ["git", "push", f"{url}fox.git", "HEAD:main"]
+        return subprocess.run(command, cwd=world.repo, env=env, capture_output=True, text=True)
+
+    assert push(attack._reviewer_env(tmp_path)).returncode != 0
+    assert requests == []
+    push({**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    assert any(requests)  # without the reviewer's environment, git does use the login
 
 
 def test_reviewer_cannot_change_the_pull_request(world, monkeypatch, tmp_path):

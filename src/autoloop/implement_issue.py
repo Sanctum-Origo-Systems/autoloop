@@ -3840,7 +3840,9 @@ def implement_single_issue(
         print(f"  Cache read tokens: {total_cache_read:,}")
         print(f"  Output tokens: {total_output:,}")
         print(f"  Total tokens: {total_all:,}")
-        print(f"  Cost: ${total_cost:.2f}")
+        is_known = attack is None or attack["cost_usd"] is not None
+        note = "" if is_known else ", without the attack, whose cost is not known"
+        print(f"  Cost: ${total_cost:.2f}{note}")
         log_run(
             issue["number"],
             True,

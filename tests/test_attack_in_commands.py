@@ -143,13 +143,31 @@ def test_build_fixes_once_and_checks_once(risky, merges):
     assert risky.labels == set()
 
 
-def test_attack_that_crashes_stops_the_run(risky, merges, capsys):
-    with pytest.raises(SystemicError, match="PR #7 is open, but its attack review isn't finished"):
-        _build(risky, said(success=False, error="Claude failed: usage limit"))
+def test_attack_that_crashes_is_not_finished(risky, merges, capsys):
+    crash = said(success=False, error="Claude failed: usage limit")
 
-    assert (merges, _decision(risky)) == ([], "skipped-attack")
+    assert _build(risky, crash, auto_fix=True) is True
+
+    assert (merges, _decision(risky), risky.fixes) == ([], "skipped-attack", [])
+    assert "Claude failed: usage limit" in _comments(risky)[-1]
+    assert "needs-human" in risky.labels
     assert load_run_history(risky.ctx)[0]["cost_usd"] == 1.5
-    assert _comments(risky) == []
+
+
+def test_attack_without_an_answer_from_github_stops_the_run(risky, merges, monkeypatch):
+    def fail(*args):
+        raise SystemicError("PR #7 couldn't be read from GitHub.")
+
+    monkeypatch.setattr(attack, "_read_pr", fail)
+    with pytest.raises(SystemicError, match="PR #7 is open, but its attack review isn't finished"):
+        _build(risky)
+    assert (merges, _decision(risky)) == ([], "skipped-attack")
+
+
+def test_build_says_if_the_cost_of_the_attack_is_unknown(risky, capsys):
+    _build(risky, said(success=False, timed_out=True, cost_usd=0))
+    assert "Cost: $0.00, without the attack, whose cost is not known" in capsys.readouterr().out
+    assert load_run_history(risky.ctx)[0]["attack"]["cost_usd"] is None
 
 
 def test_basic_build_has_no_attack(risky):
@@ -223,16 +241,22 @@ def test_failed_review_is_not_attacked(reviewed):
     assert len(reviewed.prompts) == 1
 
 
-def test_review_whose_attack_crashes(reviewed):
-    reviewed.pr["labels"] = [{"name": "needs-human"}]
-    crash = said(success=False, error="Claude failed: usage limit")
-    reviewed.answers = [said(json.dumps({"approved": True, "summary": "ok"})), crash]
+@pytest.mark.parametrize(
+    "unfinished",
+    [
+        said("unreadable"),
+        said(success=False, timed_out=True, cost_usd=0),
+        said(success=False, error="Claude failed: usage limit"),
+    ],
+)
+def test_review_whose_attack_did_not_finish(reviewed, unfinished):
+    reviewed.answers = [said(json.dumps({"approved": True, "summary": "ok"})), unfinished]
 
-    with pytest.raises(SystemicError, match="usage limit"):
-        review_pr(7, reviewed.cfg, repo_dir=reviewed.repo, ctx=reviewed.ctx)
+    result = review_pr(7, reviewed.cfg, repo_dir=reviewed.repo, ctx=reviewed.ctx)
 
+    assert (result["success"], _row(reviewed)["success"]) == (False, False)
     assert reviewed.labels == {"needs-human"}
-    assert (_row(reviewed)["cost_usd"], _row(reviewed)["success"]) == (3.0, False)
+    assert "Attack review: not finished" in reviewed.comments[-1]["body"]
 
 
 def test_basic_review_is_as_before(reviewed):

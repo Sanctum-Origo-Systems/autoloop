@@ -63,7 +63,7 @@ Only risky ones, because an attack takes about 10 minutes and costs more than a 
 | Reading foreign input | `os.walk`, `glob(`, `tarfile`, `eval(`, `sys.stdin`, `request.body` |
 | Data formats and migrations | `migrations/`, `.sql`, `ALTER TABLE`, `schema_version` |
 
-Comment lines, imports, documentation, lock files and tests (`test_pattern`) don't count. The full rule is in [attack_risks.toml](../src/autoloop/attack_risks.toml), together with what the reviewer is told about each risk.
+Comment lines, imports, documentation, lock files and tests (`test_pattern`) don't count, and neither do edits that only change a version number, such as `@v1.2.0` to `@v1.3.0`. The full rule is in [attack_risks.toml](../src/autoloop/attack_risks.toml), together with what the reviewer is told about each risk.
 
 It is a search for words, so it is wrong in both directions. A harmless edit next to a deletion is attacked. A risky change isn't recognized if it uses the project's own words for it, such as `clean_up(folder)`, or if the changed check is in another file than the deletion. For those, put the label `attack-review` on the pull request, or on its issue before the build. It does nothing with `depth = "basic"`. Create it once:
 
@@ -77,7 +77,9 @@ A comment on the pull request says what was found, what was tried, what couldn't
 
 - **A fault** has a way to reproduce it, and names the line of the issue, the spec or the docs that it breaks. Lost work, published private data and a crash in normal use need no such line. A fault fails the review, and the pull request gets `needs-human`.
 - **A question** is everything else. It never fails the review and never starts a fix.
-- **Not finished** means that the reviewer took too long, couldn't run the tests, or gave an answer that can't be read. Then the change is not checked, and the pull request gets `needs-human`. Run `review-pr` again to repeat the attack. If Claude or GitHub can't be reached, the run stops, as for any review.
+- **Not finished** means that the reviewer took too long, crashed, couldn't run the tests, or gave an answer that can't be read. The same goes if it isn't clear whether something is a fault; then the comment shows it. The change is not checked in these cases, and the pull request gets `needs-human`. Run `review-pr` again to repeat the attack.
+
+If git or GitHub can't say what the pull request changes, the run stops with the reason, and there is no comment about an attack.
 
 ### One attack, one fix, one check
 
@@ -87,7 +89,7 @@ Without `--auto-fix`, and with `review-pr`, nothing is fixed. After you have fix
 
 The same change isn't attacked twice. The comment starts with a hidden marker with the result, the commit and an ID of the change (`git patch-id --verbatim`). Any edit to the change gives another ID, also one of whitespace. Merging the default branch doesn't, unless it changed lines next to the changed ones. If identical lines are moved to another place with identical lines around them, the ID stays the same too. A marker counts only at the start of a comment by the account that runs autoloop, or by `github-actions[bot]`.
 
-Cost and time are part of the build's numbers, in the phase "review", and `run_history.jsonl` has them separately under `attack`. The numbers in the pull request's description are from before the attack.
+Cost and time are part of the build's numbers, in the phase "review", and `run_history.jsonl` has them separately under `attack`. If an attack is stopped, Claude doesn't report what it cost. The comment and the build's output then say "not known", `cost_usd` under `attack` is `null`, and the totals leave it out. The numbers in the pull request's description are from before the attack.
 
 It needs git 2.39 or newer.
 
@@ -96,10 +98,18 @@ It needs git 2.39 or newer.
 What stops it from pushing, merging, commenting or changing the pull request's branch:
 
 - It works in a temporary copy that is a repo of its own, without a remote. It shares no branches with yours.
-- git and `gh` find no login there: the variables for GitHub tokens are removed, `gh` has an empty settings folder, and git's saved logins and SSH are turned off. So packages from a private git repo can't be installed.
+- git can't use the network there, neither https nor SSH (`GIT_ALLOW_PROTOCOL=file`), whatever login is in `~/.netrc`, `~/.ssh` or git's settings. So packages that are loaded from a git repo can't be installed, unless the package manager still has them.
+- `gh` finds no login: the variables for GitHub tokens are removed, and it has an empty settings folder. git's saved logins are turned off too.
 - It has the same permission rules as the agent that builds, from `.claude/settings.json` on the default branch. The ones that `autoloop setup` writes deny `git push` and `gh`.
 
-What does **not** stop it: it is no sandbox. The tests that it writes run as your user, like those of the agent that builds. A program that looks for a login on purpose, for example in `~/.ssh`, `~/.netrc`, `~/.config/gh` or the keychain, can read and use it, and can change files outside the copy. That's one more reason why pull requests [from outside](#pull-requests-from-outside) are refused.
+What does **not** stop it: it is no sandbox. The tests that it writes run as your user, like those of the agent that builds. So these still work for a program, or a command, that does it on purpose:
+
+- reading a login, for example from `~/.ssh`, `~/.netrc`, `~/.config/gh` or the keychain, and using it
+- setting git's or `gh`'s variables back, and then pushing with your login
+- changing files and branches outside the copy, also in your own clone
+- sending data over the network without git
+
+That's one more reason why pull requests [from outside](#pull-requests-from-outside) are refused.
 
 ## Fix one PR
 

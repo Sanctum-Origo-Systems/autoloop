@@ -60,6 +60,12 @@ such line. First make sure that your own test isn't what is wrong. Everything el
 for the maintainer. If a fix would add a refusal, a limit or a message that no line asks for, it \
 is a question too. Report at most 8 findings, the worst first.
 
+"harm" is exactly one of these words. Any other text there makes your answer unclear:
+- "broken-line": it breaks the line in "breaks"
+- "lost-work", "private-data" or "crash": work is lost, private data is published, or it crashes \
+in normal use
+- "none": none of these. Then "breaks" is empty
+
 Answer with one JSON object, and nothing after it:
 {{
   "finished": true if you could run the tests and your own tests, otherwise false,
@@ -69,7 +75,7 @@ Answer with one JSON object, and nothing after it:
       "what": "what happens, and why it matters",
       "reproduction": "the complete test or commands, what comes out, and what should come out. \
 Someone else gets only this text, so leave out explanations and your fix",
-      "harm": "lost work" or "private data published" or "crash in normal use" or "",
+      "harm": "broken-line" or "lost-work" or "private-data" or "crash" or "none",
       "breaks": "where the line is, and the line itself, or empty",
       "fix": "a fix that you tried, or empty"
     }}
@@ -158,13 +164,16 @@ _NO_CODE_RE = re.compile(
 # Comments, and imports: what is imported shows where it is used.
 _SKIPPED_LINE_RE = re.compile(r"(?:#|//|/\*|\*\s|--\s|<!--|import\s|from\s+[\w.]+\s+import\b)")
 _CONTEXT_LINES = 10
-_HARMS = {"lost work", "private data published", "crash in normal use"}
-_NO_LINE_RE = re.compile(
-    r"\W*(?:none|null|n/?a|not applicable|unknown|unclear|empty|no line|no)?\W*", re.IGNORECASE
+BROKEN_LINE, NO_HARM = "broken-line", "none"
+# What a finding breaks if it names no line.
+_HARMS = {"lost-work": "lost work", "private-data": "private data", "crash": "normal use"}
+_ONLY_VERSION_RE = re.compile(
+    r"@?\bv\d+(?:\.\d+)+\b|@v\d+\b|(?<![\d.])\d+\.\d+\.\d+(?![\d.])", re.ASCII
 )
 
-# GitHub takes at most 65,536 characters in a comment.
 _MAX_SHOWN_FINDINGS = 10
+# GitHub takes 65,536 characters in a comment, and Linux 128 KB in one argument of a command.
+_MAX_COMMENT_BYTES = 60_000
 
 
 @dataclass(frozen=True)
@@ -206,7 +215,8 @@ class Report:
     questions: list[str] = field(default_factory=list)
     tried: list[str] = field(default_factory=list)
     not_checked: list[str] = field(default_factory=list)
-    unclear: list[Finding] = field(default_factory=list)  # earlier ones, not checked again
+    unclear: list[str] = field(default_factory=list)  # maybe a fault, maybe not
+    unchecked: list[Finding] = field(default_factory=list)  # earlier ones, not checked again
     problem: str = ""
     excerpt: str = ""  # the end of an answer that can't be read
 
@@ -257,13 +267,30 @@ def _find_line(risk: Risk, diff: str) -> str:
     return ""
 
 
+def _drop_version_changes(diff: str) -> str:
+    """Return *diff* without the hunks that only change version numbers. "" if none is left."""
+    header, *hunks = re.split(r"^(?=@@ )", diff, flags=re.M)
+    kept = []
+    for hunk in hunks:
+        lines = hunk.split("\n")[1:]
+        old, new = (
+            [_ONLY_VERSION_RE.sub("", line[1:]) for line in lines if line.startswith(sign)]
+            for sign in "-+"
+        )
+        if old != new:
+            kept.append(hunk)
+    return "".join([header, *kept]) if kept or not hunks else ""
+
+
 def find_risks(diffs: dict[str, str], test_pattern: str = "") -> dict[str, str]:
     """Return {name of the risk: where it was seen} for {changed file: its diff}."""
     found = {}
     files = {
         path: diff
-        for path, diff in diffs.items()
-        if not _NO_CODE_RE.search(path) and not fnmatch.fnmatch(path, test_pattern)
+        for path, full_diff in diffs.items()
+        if (diff := _drop_version_changes(full_diff))
+        and not _NO_CODE_RE.search(path)
+        and not fnmatch.fnmatch(path, test_pattern)
     }
     for name, risk in load_risks().items():
         for path, diff in files.items():
@@ -425,7 +452,8 @@ def _reviewer_env(no_login: Path) -> dict[str, str]:
     return env | {
         "GH_CONFIG_DIR": str(no_login),
         "GIT_TERMINAL_PROMPT": "0",
-        "GIT_SSH_COMMAND": "false",
+        # No https and no SSH, whatever login is in ~/.netrc, in git's settings or in ~/.ssh.
+        "GIT_ALLOW_PROTOCOL": "file",
         # An empty helper removes all helpers that the user's settings have.
         "GIT_CONFIG_COUNT": str(number + 1),
         f"GIT_CONFIG_KEY_{number}": "credential.helper",
@@ -475,6 +503,19 @@ def _find_answer(text: str) -> dict | None:
     return None if '"findings"' in text[end:] else answer
 
 
+def _place_harm(harm: object, breaks: str) -> str:
+    """Return what a finding breaks, NO_HARM if it is a question, or "" if that isn't clear.
+
+    Only the fixed words count, so that nothing depends on how the reviewer words it.
+    """
+    words = harm if isinstance(harm, list) else [harm]
+    if words and all(isinstance(word, str) and word in _HARMS for word in words):
+        return breaks or ", ".join(_HARMS[word] for word in words)
+    if words == [BROKEN_LINE]:
+        return breaks
+    return NO_HARM if words == [NO_HARM] and not breaks else ""
+
+
 def _read_report(text: str, earlier: list[Finding], copy: Path) -> Report:
     """Sort the reviewer's answer. *earlier* are the findings whose fix was checked."""
 
@@ -511,7 +552,7 @@ def _read_report(text: str, earlier: list[Finding], copy: Path) -> Report:
             shown = "is gone"
         else:
             shown = "couldn't be checked"
-            report.unclear.append(finding)
+            report.unchecked.append(finding)
             report.problem = "The reviewer couldn't check every earlier fault again."
         result = " ".join(clean(r.get("result")) for r in said)
         report.tried.append(f"Reproduction {number} {shown}. {result}".strip())
@@ -521,14 +562,19 @@ def _read_report(text: str, earlier: list[Finding], copy: Path) -> Report:
         what, reproduction, breaks = (
             clean(item.get(k)) for k in ("what", "reproduction", "breaks")
         )
-        if _NO_LINE_RE.fullmatch(breaks):
-            breaks = clean(item.get("harm")).lower().replace("-", " ").replace("_", " ")
-            breaks = breaks if breaks in _HARMS else ""
-        if what and reproduction and breaks:
-            report.findings.append(Finding(what, reproduction, breaks, clean(item.get("fix"))))
-        elif what or reproduction:
-            missing = "It names no line that it breaks" if reproduction else "No reproduction"
-            report.questions.append(f"{what}\n({missing}.)\n{reproduction}".strip())
+        kind = _place_harm(item.get("harm"), breaks)
+        if not what and not reproduction:
+            continue
+        if not reproduction:
+            report.questions.append(f"{what}\n(No reproduction.)")
+        elif kind == NO_HARM:
+            report.questions.append(f"{what}\n(It names no line that it breaks.)\n{reproduction}")
+        elif not kind:
+            harm = clean(item.get("harm"))
+            report.unclear.append(f"{what}\nHarm: {harm}\nBreaks: {breaks}\n{reproduction}")
+            report.problem = "The reviewer didn't say clearly whether a finding is a fault."
+        else:
+            report.findings.append(Finding(what, reproduction, kind, clean(item.get("fix"))))
     return report
 
 
@@ -629,17 +675,19 @@ def _save_findings(
 
 
 def _show(text: str, limit: int, *, wrap: bool = True) -> str:
-    """Return *text* so that nothing in it does anything on GitHub.
+    """Return at most *limit* bytes of *text* so that nothing in it does anything on GitHub.
 
     In a code block, there are no links, mentions, issue references or hidden comments. The start
     of a hidden comment is broken up too, for programs that search comments for one.
     """
-    if len(text) > limit:
-        text = f"{text[:limit]}\n[...]"
+    text = text.replace("<!--", "<!\u200b--")
     if wrap:  # GitHub doesn't wrap the lines of a code block
         lines = (textwrap.wrap(line, 100, break_long_words=False) for line in text.split("\n"))
         text = "\n".join("\n".join(line) for line in lines)
-    return code_block(text.replace("<!--", "<!\u200b--"))
+    data = text.encode()
+    if len(data) > limit:
+        text = data[:limit].decode(errors="ignore") + "\n[...]"
+    return code_block(text)
 
 
 def _build_comment(
@@ -680,6 +728,7 @@ def _build_comment(
         ]
     if len(report.findings) > _MAX_SHOWN_FINDINGS:
         parts.append(f"And {len(report.findings) - _MAX_SHOWN_FINDINGS} more.")
+    parts += section("Unclear findings, for a person to look at", report.unclear, 4000)
     parts += section(
         "Questions for the maintainer (they don't fail the review)", report.questions, 4000
     )
@@ -689,11 +738,15 @@ def _build_comment(
     parts += section(
         "Why it ran", [f"{known[n].title}: {where}" for n, where in risks.items()], 2000
     )
-    parts.append(
-        f"**Cost:** ${call.cost_usd:.2f}, {seconds / 60:.0f} min, "
-        f"tokens: {call.input_tokens:,} input / {call.output_tokens:,} output"
-    )
-    return "\n\n".join(parts)
+    tokens = f"tokens: {call.input_tokens:,} input / {call.output_tokens:,} output"
+    cost = f"${call.cost_usd:.2f}, {tokens}" if call.cost_usd else "not known"
+    parts.append(f"**Cost:** {cost}. **Time:** {seconds / 60:.0f} min.")
+    # Whole parts, so that every code block is closed. The first two say what the result is.
+    is_cut = False
+    while len(parts) > 2 and len("\n\n".join(parts).encode()) > _MAX_COMMENT_BYTES:
+        parts.pop()
+        is_cut = True
+    return "\n\n".join(parts + ["The rest is too long for a comment."] * is_cut)
 
 
 def _change_label(pr_number: int, cfg: AutoLoopConfig, option: str) -> None:
@@ -736,8 +789,8 @@ def attack_pr(
     If the last attack found faults and the change is different now, this is the check of the fix.
     The same change is not attacked again, unless there was no result.
 
-    The call of Claude is added to *calls*, also if it fails. Raises SystemicError if there is no
-    result because Claude, git or GitHub failed.
+    The call of Claude is added to *calls*, also if it fails. Raises SystemicError if git or GitHub
+    can't say what the change is.
     """
     pr = _read_pr(pr_number, cfg)
     issue = _read_issue(pr, cfg)
@@ -771,19 +824,19 @@ def attack_pr(
                     cfg=cfg,
                     env=_reviewer_env(copy.parent / "no-login"),
                 )
-    except OSError as exc:  # such as a full disk
-        raise SystemicError(f"The attack review couldn't run: {clean_output(str(exc))}") from exc
+    except (OSError, SystemicError) as exc:  # such as a full disk
+        call = ClaudeResult("", 0, 0, 0, 0, 0, success=False, error=clean_output(str(exc)))
     calls.append(call)
-    if call.error:  # says nothing about the pull request
-        raise SystemicError(call.error)
-    if call.success:
+    if call.error:
+        report = Report(problem="The reviewer couldn't run.", excerpt=call.error)
+    elif call.success:
         report = _read_report(call.text, earlier, copy)
     else:
         limit = cfg.review_attack_timeout
         report = Report(problem=f"The reviewer was stopped after {limit} seconds.")
 
     if report.result != INCOMPLETE:  # otherwise the next try is a check of the fix again
-        _save_findings(ctx, pr_number, change, report.findings + report.unclear)
+        _save_findings(ctx, pr_number, change, report.findings + report.unchecked)
     comment = _build_comment(report, change, risks, bool(earlier), call, timer.so_far()["review"])
     posted = subprocess.run(
         ["gh", "pr", "comment", str(pr_number), "--repo", cfg.repo]
@@ -836,6 +889,10 @@ def describe_for_fix(findings: list[Finding]) -> str:
 
 
 def describe_attack(results: list[str], calls: list[ClaudeResult], seconds: float) -> dict:
-    """Return what the run history keeps about the attack: what it found, and what it cost."""
-    cost = round(sum(call.cost_usd for call in calls), 2)
+    """Return what the run history keeps about the attack: what it found, and what it cost.
+
+    The cost is None if it isn't known: Claude reports it at the end, so a stopped call has none.
+    """
+    is_known = all(call.cost_usd for call in calls)
+    cost = round(sum(call.cost_usd for call in calls), 2) if is_known else None
     return {"results": results, "cost_usd": cost, "seconds": round(seconds)}
