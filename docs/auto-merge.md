@@ -17,7 +17,7 @@ autoloop has to earn it. Three numbers from its past PRs must be good enough:
 Qualifying metrics are not enough on their own. Each PR must also meet these conditions:
 
 - **Its last review passed.** With `--auto-fix`, a PR that fails review and passes after a fix can still merge. One that never passes is not merged (decision `skipped-review` in the run log).
-- **Its attack found nothing,** if `review.depth` is `"attack"` and the change is risky. If the attack found a fault or didn't finish, a person decides, also after a fix that worked (`skipped-attack` in the run log). See [Attack risky changes](pull-requests.md#attack-risky-changes).
+- **Its attack found no fault,** if `review.depth` is `"attack"` and the change is risky. [Known limits](pull-requests.md#what-it-reports) don't stop the merge. If the attack found a fault or didn't finish, a person decides, also after a fix that worked (`skipped-attack` in the run log). See [Attack risky changes](pull-requests.md#attack-risky-changes).
 - **CI passed in full.** A failed or cancelled job stops the merge (`skipped-ci-failed`), a skipped one doesn't. Only a cancelled `review-queue` job is ignored, because it doesn't test the PR.
 - **No blocking label** is on the issue or the PR. `needs-human` always blocks, and `auto_merge_block_labels` adds more. Labels are read after CI finishes, just before merging, so one added while CI runs still counts. If they can't be read, the PR is not merged. Both cases are logged as `skipped-label`.
 - **Its head is still the reviewed commit.** A commit pushed after the review stops the merge.
@@ -87,6 +87,7 @@ Everything else is `for the owner`, with the first reason. Paths are compared as
 - **In doubt, it is `high`:** if autoloop didn't build the PR, it comes from a fork, it goes into another branch than the default one, it doesn't say `Closes #N` for its issue, it changes more than 100 files (GitHub lists only these), or GitHub's answer can't be read.
 - **An attack review runs only if `review.depth` is `"attack"` and the change looks risky.** To get one for another change, put the label `attack-review` on the PR and run `autoloop review-pr`.
 - **A new commit needs a new review.** Merging the default branch into the PR is a new commit too, but the attack review still counts if the change stayed the same.
+- **Accepted faults and known limits don't hold a PR back.** An attack that found nothing else has passed, and the reason names them: "and so did the attack review, with 1 accepted fault and 2 known limits". See [Accept a fault](pull-requests.md#accept-a-fault).
 - **The settings are read from the default branch** as your clone knows it, together with `protected_paths` and `auto_merge_block_labels`. A PR can't change them for itself.
 
 With these settings, the comment about a passed review starts with a hidden marker that names the commit and the change. A build posts this comment without `--auto-fix` too. Reviews from before you added the settings have no marker, so they don't count: run `autoloop review-pr` again. A marker counts only at the start of a comment by `merge.account`, or by `github-actions[bot]`.

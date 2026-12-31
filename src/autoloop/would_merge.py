@@ -59,12 +59,13 @@ def mark_review(pr_number: int, commit: str | None, repo_dir: Path, cfg: AutoLoo
 
 
 def _read_reviews(
-    pr_number: int, accounts: set[str], cfg: AutoLoopConfig
-) -> tuple[str, str, dict[str, str]]:
-    """Return the commit and the change of the last review, and {change: last attack's result}.
+    pr_number: int, account: str, cfg: AutoLoopConfig
+) -> tuple[str, attack.LastResult]:
+    """Return the commit of the last review, and what is known from attacks on that change.
 
-    The first two are "" if the last review didn't pass. As for the attack, only comments of
-    *accounts* count, and only their first line. Raises RuntimeError if they can't be read.
+    The commit is "" if the last review didn't pass. As for the attack, only comments of
+    *account* and GitHub's workflows count, and only their first line. Raises RuntimeError if they
+    can't be read.
     """
     result = run_gh(
         *("api", "--paginate", f"repos/{cfg.repo}/issues/{pr_number}/comments?per_page=100"),
@@ -73,8 +74,9 @@ def _read_reviews(
     if result.returncode != 0:
         raise RuntimeError(gh_error(result))
     commit = change = ""
-    attacks = {}
-    for comment in map(json.loads, filter(None, result.stdout.split("\n"))):
+    accounts = {account, attack.GITHUB_BOT} - {""}
+    comments = list(map(json.loads, filter(None, result.stdout.split("\n"))))
+    for comment in comments:
         line = (comment["body"] or "").split("\n", 1)[0].rstrip()
         if (comment["login"] or "").casefold() not in accounts:
             continue
@@ -82,9 +84,8 @@ def _read_reviews(
             commit = change = ""
         elif marker := _REVIEW_MARKER_RE.fullmatch(line):
             commit, change = marker.groups()
-        elif marker := attack._MARKER_RE.fullmatch(line):
-            attacks[marker[2]] = marker[1]
-    return commit, change, attacks
+    attacks, _ = attack.read_results(comments, account)
+    return commit, attacks.get(change, attack.LastResult())
 
 
 # --- The statement ---
@@ -146,20 +147,20 @@ class Judge:
         *row* is the pull request's row in the Review Queue, and *issues* are the ones that it
         closes. *has_ci_run* is False if no CI job ran and passed: skipped ones test nothing.
         """
+        rest = ""
         try:
             hold, level, reason = self._find_level(pr, row, issues)
             if not hold and level != HIGH:
-                reason = self._find_obstacle(pr, row, level, has_ci_run)
+                reason, rest = self._find_obstacle(pr, row, level, has_ci_run)
             reason = hold or reason
         except (KeyError, TypeError, AttributeError, ValueError):
             level, reason = HIGH, "GitHub's answer couldn't be read"
         if reason:
             return {"level": level, "verdict": FOR_THE_OWNER, "reason": reason}
         passed = "CI and the review passed"
-        if level == LOW:
-            reason = f"only files in `merge.low_paths`, {passed}"
-        else:
-            reason = f"{passed}, and so did the attack review"
+        if level != LOW or rest:
+            passed += ", and so did the attack review" + (f", with {rest}" if rest else "")
+        reason = f"only files in `merge.low_paths`, {passed}" if level == LOW else passed
         return {"level": level, "verdict": WOULD_MERGE, "reason": reason}
 
     def _find_level(self, pr: dict, row: dict, issues: dict[int, dict]) -> tuple[str, str, str]:
@@ -212,34 +213,36 @@ class Judge:
         is_low = all(touches_protected_path([path], rules.merge_low_paths) for path in paths)
         return LOW if is_low else MEDIUM, ""
 
-    def _find_obstacle(self, pr: dict, row: dict, level: str, has_ci_run: bool) -> str:
-        """Return the first reason why a low or medium one can't be merged now, or ""."""
+    def _find_obstacle(self, pr: dict, row: dict, level: str, has_ci_run: bool) -> tuple[str, str]:
+        """Return the first reason why a low or medium one can't be merged now, or "".
+
+        The second text is what the attack review found that doesn't hold it back, or "".
+        """
         if row["state"] == "draft":
-            return "it is a draft"
+            return "it is a draft", ""
         if row["state"] != "ready" or "merge status pending" in row["notes"]:
-            return row["notes"][0]
+            return row["notes"][0], ""
         if row["ci"] != "pass":
-            return row["ci"] if row["ci"] == "no checks" else f"CI {row['ci']}"
+            return row["ci"] if row["ci"] == "no checks" else f"CI {row['ci']}", ""
         if not has_ci_run:
-            return "no CI job ran"
-        number, accounts = pr["number"], {self.account, attack.GITHUB_BOT} - {""}
+            return "no CI job ran", ""
+        number = pr["number"]
         try:
-            commit, change, attacks = _read_reviews(number, accounts, self.cfg)
+            commit, last = _read_reviews(number, self.account, self.cfg)
         except RuntimeError as exc:
             row["unknown"].append(f"comments of PR #{number}: {exc}")
-            return "its comments couldn't be read"
+            return "its comments couldn't be read", ""
         if not commit or commit != pr["headRefOid"]:
             if not self.account:
-                return "it isn't known which account runs autoloop (`merge.account`)"
-            return "no passed review of the newest commit"
-        result = attacks.get(change, "")
-        if result == attack.FAULTS:
-            return "the attack review found faults"
-        if result == attack.INCOMPLETE:
-            return "the attack review didn't finish"
-        if level == MEDIUM and result != attack.PASSED:
-            return "no attack review of this change"
-        return ""
+                return "it isn't known which account runs autoloop (`merge.account`)", ""
+            return "no passed review of the newest commit", ""
+        if last.result == attack.FAULTS:
+            return "the attack review found faults", ""
+        if last.result == attack.INCOMPLETE:
+            return "the attack review didn't finish", ""
+        if level == MEDIUM and last.result != attack.PASSED:
+            return "no attack review of this change", ""
+        return "", last.describe_rest()
 
 
 # --- The log ---

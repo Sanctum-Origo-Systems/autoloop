@@ -11,7 +11,7 @@ from autoloop import attack, claude_runner, implement_issue
 from autoloop.cli import main, review_pr
 from autoloop.config import SystemicError
 from autoloop.eval import load_run_history
-from tests.test_attack import _check, answer, finding, said
+from tests.test_attack import ME, _check, answer, finding, said
 from tests.test_attack import world as attacked
 from tests.test_failed_builds import BRANCH, _git
 from tests.test_failed_builds import world as builds
@@ -124,6 +124,13 @@ def _decision(world) -> str:
 def test_only_an_attack_that_found_nothing_can_be_merged(risky, merges):
     _build(risky, answer())
     assert (len(merges), _decision(risky)) == (1, "merged-in-test")
+
+
+def test_known_limit_is_not_fixed_and_does_not_stop_the_merge(risky, merges):
+    _build(risky, answer(finding(harm="crash", met="rarely")), auto_fix=True)
+    assert (len(merges), _decision(risky)) == (1, "merged-in-test")
+    assert (risky.fixes, risky.labels) == ([], set())
+    assert "**1 known limit**" in _comments(risky)[-1]
 
 
 @pytest.mark.parametrize(
@@ -275,6 +282,19 @@ def test_review_with_a_fault(reviewed):
     assert "REPRO" in result["findings"][-1]
     assert reviewed.labels == {"needs-human"}
     assert _row(reviewed)["success"] is False
+
+
+def test_review_after_the_fault_was_accepted(reviewed):
+    """The review itself is repeated, but not the attack."""
+    reviewed.review(answer(finding()))
+    fault_id = attack.Finding("", finding()["reproduction"], "", harm="broken-line").id
+    reviewed.comments.append({"login": ME, "body": f"autoloop accept {fault_id}: fine"})
+
+    result = reviewed.review()
+
+    assert (result["success"], len(reviewed.prompts)) == (True, 3)
+    assert reviewed.labels == set()
+    assert _row(reviewed)["attack"]["results"] == ["passed"]
 
 
 def test_failed_review_is_not_attacked(reviewed):

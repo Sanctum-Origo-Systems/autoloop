@@ -75,15 +75,34 @@ gh label create attack-review --description "AutoLoop tries to break this change
 
 A comment on the pull request says what was found, what was tried, what couldn't be checked, and what it cost.
 
-- **A fault** has a way to reproduce it, and names the line of the issue, the spec or the docs that it breaks. Lost work, published private data and a crash in normal use need no such line. A fault fails the review, and the pull request gets `needs-human`.
+- **A fault** has a way to reproduce it, and names the line of the issue, the spec or the docs that it breaks. Lost work, published private data, a bypassed approval or permission, and a crash need no such line. A fault fails the review, and the pull request gets `needs-human`. You can [accept it](#accept-a-fault).
+- **A known limit** is a fault that hardly anyone meets, for example a crash with folders 126 levels deep. It doesn't fail the review and starts no fix. The comment's first lines say how many there are, and each is shown with its reproduction. Whether a normal user meets a fault is the reviewer's judgment, so read them. Lost work, published private data and a bypassed approval or permission are never a known limit.
 - **A question** is everything else. It never fails the review and never starts a fix.
-- **Not finished** means that the reviewer took too long, crashed, couldn't run the tests, or gave an answer that isn't exactly one readable report. The same goes if it isn't clear whether something is a fault; then the comment shows it. The change is not checked in these cases, and the pull request gets `needs-human`. Run `review-pr` again to repeat the attack.
+- **Not finished** means that the reviewer took too long, crashed, couldn't run the tests, or gave an answer that isn't exactly one readable report. The same goes if it isn't clear whether something is a fault, or whether a normal user meets it; then the comment shows it. The change is not checked in these cases, and the pull request gets `needs-human`. Run `review-pr` again to repeat the attack.
 
 If git or GitHub can't say what the pull request changes, the run stops with the reason, and there is no comment about an attack.
 
+### Accept a fault
+
+If a fault can stay as it is, comment on the pull request, on GitHub's website or with `gh`:
+
+```bash
+gh pr comment 42 --body "autoloop accept 3f9c0a71be24: nobody has that many folders"
+```
+
+The ID is next to the fault in the attack's comment. The reason is required. Then remove the label `needs-human`, or run `review-pr` again: that repeats the normal review, but not the attack.
+
+- **Who can do it:** only the account that runs autoloop. Comments by others, and by `github-actions[bot]`, do nothing. Neither does this text in the pull request's description, or anywhere but at the start of a comment. If autoloop runs with an account of its own, comment with `gh` on that machine.
+- **What is accepted:** the fault with exactly this harm and this reproduction, on this pull request. The ID is calculated from both, so the fault keeps it if its number changes. If the same reproduction does other harm later, for example loses work instead of only crashing, that is a new fault. The comment then says that a similar one was accepted before.
+- **After a change of the pull request,** the fault isn't checked again, and the attack's comment lists it as accepted with your reason. The reviewer gets its reproduction, and is told not to report it again. If it still does, with another reproduction, that is a new fault, and you decide again.
+- **What it doesn't do:** other faults still fail the review. If the attack didn't finish, or something in it was unclear, `review-pr` attacks again.
+- **To take it back,** delete your comment.
+
+This also works on another machine, because all of it is in the comments. The exception is a reproduction of more than 3,000 bytes: the comment has only its start, so the fault can be accepted only on the machine that found it. [`would merge`](auto-merge.md#which-pull-requests-could-be-merged-without-you) looks only at the comments, so it leaves such a pull request to you. Faults that v0.34.0 reported have no ID. They get one in the next comment, after a change of the pull request.
+
 ### One attack, one fix, one check
 
-With `autoloop implement --auto-fix`, a fault starts one fix. Then a new reviewer checks it. It gets the issue, the new change and how to reproduce each fault, but not what the first reviewer thought or proposed. It repeats each reproduction, and looks for new faults around the fix. After that, a person decides: autoloop doesn't fix a second time, and [doesn't merge](auto-merge.md#when-autoloop-may-merge) the pull request.
+With `autoloop implement --auto-fix`, a fault starts one fix. Then a new reviewer checks it. It gets the issue, the new change and how to reproduce each fault, but not what the first reviewer thought or proposed. It repeats each reproduction, and looks for new faults around the fix. Known limits aren't repeated, only listed again. After that, a person decides: autoloop doesn't fix a second time, and [doesn't merge](auto-merge.md#when-autoloop-may-merge) the pull request.
 
 Without `--auto-fix`, and with `review-pr`, nothing is fixed. After you have fixed the faults, run `review-pr` again: that is the check. For this, the faults are kept in `~/.autoloop/<id>/attack/`. On another machine, the attack starts from the beginning.
 
@@ -100,7 +119,7 @@ What stops it from pushing, merging, commenting or changing the pull request's b
 - It works in a temporary copy that is a repo of its own, without a remote. It shares no branches with yours.
 - git can't use the network there, neither https nor SSH (`GIT_ALLOW_PROTOCOL=file`), whatever login is in `~/.netrc`, `~/.ssh` or git's settings. So packages that are loaded from a git repo can't be installed, unless the package manager still has them.
 - `gh` finds no login: the variables for GitHub tokens are removed, and it has an empty settings folder. git's saved logins are turned off too.
-- It has the same permission rules as the agent that builds, from `.claude/settings.json` on the default branch. The ones that `autoloop setup` writes deny `git push` and `gh`.
+- It has the same permission rules as the agent that builds, from `.claude/settings.json` on the default branch. The ones that `autoloop setup` writes deny `git push` and `gh`. The prompt names the commands that these rules allow and deny, up to 40 of each.
 
 What does **not** stop it: it is no sandbox. The tests that it writes run as your user, like those of the agent that builds. So these still work for a program, or a command, that does it on purpose:
 
