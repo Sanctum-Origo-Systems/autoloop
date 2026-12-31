@@ -70,6 +70,7 @@ Create the label "external" on GitHub now, and open a pull request with the rest
 | `merged-pr-jobs` | Runs the `cleanup` and `auto-close-parent` jobs on `pull_request` again if v0.31.0 or v0.32.0 put them on `pull_request_target`, which GitHub blocks in public repos by default, and removes that trigger. The jobs are skipped [after a merge from a fork](pull-requests.md#after-a-merge-from-a-fork). A workflow from before v0.31.0 needs no change. If you edited one of these jobs, or have one of your own that could run on that event, it changes nothing and prints what to do |
 | `workflow-pins` | Raises older `vX.Y.Z` pins of autoloop in the cleanup workflow to the installed version, once that is released. Pins on `main`, a branch or a commit stay. If an old version is used in another form, it prints the install target to use |
 | `review-queue-job` | Prints the job to add by hand if the cleanup workflow has none |
+| `question-label` | Creates the `question` label, which triage puts on an issue with [open questions](how-it-works.md#open-questions) |
 
 To turn a step off for a repo, name it in `autoloop.toml` on the default branch. An unknown name is an error that lists the valid ones:
 

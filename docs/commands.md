@@ -9,7 +9,7 @@ Every command explains itself with `--help`, for example `autoloop implement --h
 | `autoloop setup` | Add autoloop to this repo: detect the test command and the rest, ask, and open a pull request |
 | `autoloop triage` | Read new issues, label them and split the ones that are too big |
 | `autoloop run` | [Build until nothing is left](how-it-works.md#build-until-nothing-is-left): one ready issue after another, waiting for merges in between. `--stop` lets the current build finish and then ends it |
-| `autoloop status` | Show last run, ready issues, timers |
+| `autoloop status` | Show [what needs you](review-queue.md#what-needs-you), what is running and what comes next. `--json` prints the same for scripts |
 | `autoloop doctor` | Check your tools, logins and settings (`--live` adds a paid permission probe) |
 
 ## By hand

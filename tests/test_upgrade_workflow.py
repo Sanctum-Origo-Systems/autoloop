@@ -445,7 +445,7 @@ def test_unknown_step_error_names_the_workflow_steps(
     assert _run_cli(monkeypatch, "--dry-run") == 1
     error = capsys.readouterr().err
     assert "Valid steps: git-rm-rule, deny-rules, external-label, fork-condition, " in error
-    assert "workflow-pins, review-queue-job\n" in error
+    assert "workflow-pins, review-queue-job, question-label\n" in error
 
 
 def test_token_without_workflow_scope(repo, commands, monkeypatch, capsys):
@@ -488,7 +488,7 @@ def test_repo_from_v0_21_0_end_to_end(repo, commands, monkeypatch, capsys):
     assert out.endswith(f"Pull request: {PR_URL}\n")
     body = commands.created_pr()["--body"]
     assert body.startswith("## Permission changes\n")
-    assert len(commands.label_writes()) == 1
+    assert [cmd[3] for cmd in commands.label_writes()] == ["external", "question"]
     _assert_checkout_unchanged(repo, before)
 
     _git(repo.parent / "origin.git", "update-ref", "refs/heads/main", BRANCH)

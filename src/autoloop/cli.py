@@ -183,7 +183,10 @@ def build_parser():
     )
 
     # status
-    subparsers.add_parser("status", help="Show last run, ready issues, next scheduled timers")
+    status_parser = subparsers.add_parser(
+        "status", help="Show what needs you, what is running and what comes next"
+    )
+    status_parser.add_argument("--json", action="store_true", help="Print the same as JSON")
 
     # fix-pr
     fix_parser = subparsers.add_parser(
@@ -405,7 +408,7 @@ def main():
         sys.exit(run(ctx, cfg, require_design=args.require_design, auto_fix=args.auto_fix))
 
     elif args.command == "status":
-        _show_status()
+        sys.exit(_show_status(args.json))
 
     elif args.command == "fix-pr":
         from autoloop.implement_issue import detect_active_claude_session
@@ -955,69 +958,11 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         )
 
 
-def _show_status():
-    """Show last run, ready issues, and next scheduled timers."""
-    from autoloop.config import RepoContext, load_config
-    from autoloop.mcp_server import _read_last_runs
+def _show_status(as_json: bool = False) -> int:
+    """Show what needs a person, what is running and what comes next. Return the exit code."""
+    from autoloop.status import show_status
 
-    cfg = load_config()
-
-    last_impl, last_review = _read_last_runs(RepoContext(Path.cwd()))
-    if last_impl:
-        print(
-            f"Last implement: issue #{last_impl['issue']} — "
-            f"{'success' if last_impl['success'] else 'failed'} — "
-            f"${last_impl.get('cost_usd', 0):.2f} — {last_impl['timestamp']}"
-        )
-    if last_review:
-        print(
-            f"Last review: PR #{last_review['pr_number']} — "
-            f"{'success' if last_review['success'] else 'failed'} — "
-            f"${last_review.get('cost_usd', 0):.2f} — {last_review['timestamp']}"
-        )
-    if not last_impl and not last_review:
-        print("No run history yet.")
-
-    import subprocess
-
-    result = subprocess.run(
-        [
-            "gh",
-            "issue",
-            "list",
-            "--repo",
-            cfg.repo,
-            "--label",
-            "ready",
-            "--state",
-            "open",
-            "--json",
-            "number",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if result.returncode == 0:
-        issues = json.loads(result.stdout)
-        print(f"Ready issues: {len(issues)}")
-    else:
-        print("Ready issues: (could not query)")
-
-    prefix = cfg.timer_prefix
-    try:
-        timer_result = subprocess.run(
-            ["systemctl", "--user", "list-timers"],
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError:
-        timer_result = None
-    if timer_result and timer_result.returncode == 0 and prefix in timer_result.stdout:
-        for line in timer_result.stdout.splitlines():
-            if prefix in line:
-                print(f"Timer: {line.strip()}")
-    else:
-        print("Scheduled timers: none found")
+    return show_status(Path.cwd(), as_json)
 
 
 if __name__ == "__main__":
