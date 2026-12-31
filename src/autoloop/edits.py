@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import os
-import subprocess
 import tempfile
 from collections.abc import Iterator, Set
 from pathlib import Path
 
+from autoloop.shell import run_command
 from autoloop.unfinished import mark_unfinished
 from autoloop.unsaved import (
     GitUnclearError,
@@ -46,8 +46,10 @@ def _run(args: list[str], cwd: Path, *, ok: tuple[int, ...] = (0,), **kwargs) ->
     """Run git without the repo's hooks. File names that aren't valid UTF-8 survive the trip."""
     cmd = ["git", "-c", "core.hooksPath=/dev/null", *args]
     try:
-        result = subprocess.run(
+        # On a signal, git gets the time to remove its lock file, which would block the next build.
+        result = run_command(
             cmd,
+            own_session=False,
             cwd=cwd,
             capture_output=True,
             encoding="utf-8",

@@ -73,6 +73,18 @@ This says nothing about the issue: maybe your usage limit is reached, a login ha
 - **After the pull request was opened,** with `--auto-fix`: the pull request stays as it is, and the issue keeps `in-review`. Run `autoloop review-pr` on it later.
 - **When the ready issues, or the state of an issue they depend on, can't be read,** nothing more is built.
 
+### If you stop a build
+
+You can stop `autoloop implement` at any time with Ctrl-C, with `kill` or `systemctl stop`, or by closing the terminal. Within about 10 seconds, autoloop then:
+
+1. ends the agent, running tests, and everything they started
+2. labels the issue `ready` again, without `needs-human`, so that a later run builds it. If the pull request is already open, the issue gets `in-review` instead
+3. says where the unfinished work is. Commits and edits stay there, and the next build of the issue doesn't delete them
+
+The exit code is 130 after Ctrl-C, 143 after `kill`, and 129 if the terminal was closed. Pressing Ctrl-C again doesn't make it faster. If GitHub can't be reached, the output has the command that changes the label. Started with `nohup`, a build goes on when you close the terminal. Ctrl-Z pauses only autoloop itself, not the agent or the tests.
+
+A program that the agent put in the background can go on if the shell that started it had already ended. `kill -9` and a power cut leave the issue `in-progress`: label it `ready` yourself.
+
 ### If someone else is already on it
 
 Just before building an issue, implement asks GitHub whether an open PR already closes it, for example with `Fixes #42` in the PR description. Autoloop's own PR, from an `autoloop/42-…` branch in the same repo, doesn't count. Any other PR does, whether it comes from a fork or from a branch in the repo. If there is one, or if GitHub can't be asked:

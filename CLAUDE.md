@@ -8,6 +8,8 @@ Config-driven AI pipeline for triaging and implementing GitHub issues.
   - `cli.py` — CLI entry point with subcommand dispatch
   - `config.py` — `AutoLoopConfig` dataclass + TOML loader
   - `claude_runner.py` — shared helper to invoke `claude -p` and parse JSON output
+  - `shell.py` — run commands so that a timeout or a signal ends everything they started
+  - `interrupt.py` — turn Ctrl-C, SIGTERM and SIGHUP into an exception, so that a command can clean up
   - `implement_issue.py` — implementation pipeline (branch, implement, verify, review, PR)
   - `integrity.py` — test guard: compares two versions of a test file and reports weakened checks
   - `triage_issues.py` — triage pipeline (evaluate, decompose, approve/reject)
