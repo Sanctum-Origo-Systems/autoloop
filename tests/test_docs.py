@@ -86,6 +86,7 @@ def _setting_names() -> list[str]:
         elif name in (
             *("implement_isolation", "upgrade_skip"),
             *("review_depth", "review_attack_timeout"),
+            *("merge_low_paths", "merge_high_paths", "merge_high_labels", "merge_account"),
         ):
             name = name.replace("_", ".", 1)
         elif name in ("fixup_window_days", "fixup_ignore", "module_prefixes"):

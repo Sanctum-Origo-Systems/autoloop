@@ -18,6 +18,8 @@ Rows are ordered by state (in the order above), then by `p0`–`p2` label (the P
 - `merge status pending`: GitHub hadn't computed mergeability yet. The PR is listed as `ready`, and the next refresh settles it.
 - `overlaps #N`: the two PRs change at least one of the same files, so merging one may force a rebase or lock-file refresh on the other.
 
+With a `[merge]` section in `autoloop.toml`, there is one more column. It says whether the PR could be merged without you, and why. See [Which pull requests could be merged without you](auto-merge.md#which-pull-requests-could-be-merged-without-you).
+
 The CI column has one of these:
 
 | CI | Meaning |

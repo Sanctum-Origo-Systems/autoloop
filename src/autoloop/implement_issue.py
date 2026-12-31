@@ -3955,7 +3955,9 @@ def implement_single_issue(
         has_guard = bool(cfg.test_integrity_guard and cfg.test_pattern)
 
         mutation_section = build_mutation_review_section(mutation_report)
-        review_passed_comment = auto_fix and pr_number is not None and approved
+        review_passed_comment = (
+            (auto_fix or cfg.has_merge_rules) and pr_number is not None and approved
+        )
         if mutation_section and pr_number is not None and not review_passed_comment:
             subprocess.run(
                 [
@@ -3980,7 +3982,9 @@ def implement_single_issue(
                 # Without an approved commit nothing is merged, but a person sees what was found.
                 check_fix(reviewed_sha if approved else _get_pr_head_sha(pr_number, cfg.repo))
         elif review_passed_comment:
-            comment = (
+            from autoloop.would_merge import mark_review
+
+            comment = mark_review(pr_number, reviewed_sha, work_dir or log_ctx.repo_dir, cfg) + (
                 "**Review passed:** mutation gate and semantic review both passed."
                 f"\n\n**Cost:** ${total_cost:.2f} total "
                 f"(${impl_cost:.2f} implementation + ${review_cost:.2f} review), "
