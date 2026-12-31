@@ -137,15 +137,15 @@ def run_claude(
     )
 
 
-def extract_json_object(text: str, *keys: str) -> dict | None:
+def extract_json_object(text: str, *keys: str, before: int | None = None) -> dict | None:
     """Return the first JSON object in *text* that has any of *keys*, or None.
 
     Accepts bare JSON, a fenced block and surrounding prose by decoding from every `{`,
     and never edits the text. Requiring a key skips stray objects in prose and the inner
-    objects of a truncated reply.
+    objects of a truncated reply. Only an object that starts before the index *before* counts.
     """
     decoder = json.JSONDecoder()
-    idx = text.find("{")
+    idx = text.find("{", 0, before)
     while idx != -1:
         try:
             obj, end = decoder.raw_decode(text, idx)
@@ -154,5 +154,5 @@ def extract_json_object(text: str, *keys: str) -> dict | None:
         else:
             if any(key in obj for key in keys):
                 return obj
-        idx = text.find("{", end)
+        idx = text.find("{", end, before)
     return None
