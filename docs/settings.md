@@ -28,13 +28,13 @@ mode = "changed-lines"
 | Setting | Default | What it does |
 |---|---|---|
 | `repo` | (required) | GitHub repo as `owner/name`. If it is missing, empty or in another form, commands stop with a message, unless `AUTOLOOP_REPO` sets it |
-| `forge` | `"github"` | Where the repo is. `"gitlab"` is an early version for projects on gitlab.com: only `implement`, `review-pr`, `prune`, `status` and `doctor` work, without `--auto-fix`, `pr_reviewer`, `auto_merge`, the `[merge]` section and the attack review. It needs GitLab's own tool, [`glab`](https://gitlab.com/gitlab-org/cli), and [a login with some permissions](setup.md#doctor-for-a-project-on-gitlab). `repo` can then have groups within groups, such as `group/subgroup/name` |
+| `forge` | `"github"` | Where the repo is. `"gitlab"` is an early version for projects on gitlab.com: only `implement`, `run`, `review-pr`, `fix-pr`, `prune`, `status` and `doctor` work, without `auto_merge` and the `[merge]` section. [What is different there](how-it-works.md#on-gitlab). It needs GitLab's own tool, [`glab`](https://gitlab.com/gitlab-org/cli), and [a login with some permissions](setup.md#doctor-for-a-project-on-gitlab). `repo` can then have groups within groups, such as `group/subgroup/name` |
 | `default_branch` | `""` (auto-detect) | Branch that PRs target and worktrees branch from (e.g. `"trunk"`). Empty (default) auto-detects it from `origin/HEAD` (`git symbolic-ref refs/remotes/origin/HEAD`), and falls back to `main` when that is unset or git fails. Run `git remote set-head origin --auto` if detection picks the wrong branch |
 | `verify_cmd` | `uv run pytest` | Command to validate implementation |
 | `lint_command` | `""` (none) | Lint check command, e.g. `ruff check && ruff format --check`. Empty skips linting. `autoloop setup` fills it in if it finds one |
 | `test_pattern` | `"tests/*.py"` | Glob that matches your test files. `*` also matches `/`, so `"*/tests/*"` matches tests in any top-level folder. Empty turns off the check that a change adds tests, and the mutation tests. `autoloop setup` fills it in |
 | `protected_paths` | `["autoloop/"]` | Paths the bot must never modify. `autoloop setup` and `init` write `["autoloop.toml"]` |
-| `pr_reviewer` | (none) | GitHub username assigned to PRs. Without it, PRs have no assignee |
+| `pr_reviewer` | (none) | GitHub username assigned to PRs. Without it, PRs have no assignee. On GitLab, the username of a member of the project, who becomes the reviewer. If that isn't possible, the merge request is created without one, and the output says why |
 | `timer_prefix` | `autoloop` | Systemd timer prefix for status detection (use your app name, e.g. `myapp`) |
 
 ## Models and time limits

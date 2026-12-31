@@ -1433,7 +1433,7 @@ def test_doctor_says_that_a_merge_does_not_close_issues(server, ready_repo):
     off = {"autoclose_referenced_issues": False}
     server.change(lambda state: state["others"][PROJECT].update(off))
     code, checks = _doctor(ready_repo)
-    assert (code, checks["closing issues"][0]) == (0, "⚠")
+    assert (code, checks["closing issues"][0]) == (0, "!")
 
 
 def test_doctor_says_what_it_could_not_check(server, ready_repo):
@@ -1489,10 +1489,10 @@ def test_doctor_shows_no_part_of_a_token(server, ready_repo):
 
 def test_doctor_names_settings_that_every_build_refuses(server, ready_repo):
     toml = (ready_repo / "autoloop.toml").read_text(encoding="utf-8")
-    _write_toml(ready_repo, f'pr_reviewer = "fox"\n{toml}')
+    _write_toml(ready_repo, f'auto_merge = true\n{toml}')
     code, checks = _doctor(ready_repo)
     assert code == 1
-    assert "`pr_reviewer`" in checks["settings for GitLab"]
+    assert "`auto_merge`" in checks["settings for GitLab"]
 
 
 # --- The script for a real round ---

@@ -123,6 +123,7 @@ With [`forge = "gitlab"`](settings.md#repo-and-commands), doctor checks these th
 - the login works, and the project can be reached
 - the login has the permissions below. To find out, doctor asks for issues and merge requests with the number 0, which never exist, so nothing is changed
 - `git fetch` and `git push` work. Both are dry runs: no branch is created
+- a merge closes the issue. A project [can turn that off](how-it-works.md#on-gitlab)
 - the labels that builds use are there
 - `autoloop.toml` has no setting that doesn't work with GitLab yet
 
@@ -133,13 +134,13 @@ Log in with `glab auth login --hostname gitlab.com`, or put a token in the varia
 | Project | Read |
 | Work Item | Read, Create, Update |
 | Merge Request | Read, Create, Update |
-| Branch, Label, Pipeline | Read |
+| Branch, Job, Label, Pipeline | Read. Builds work without Job and Pipeline, but `status` and `fix-pr` need them |
 | Code | Download, Push. Only if git uses HTTPS and not SSH |
 
 Another personal token needs the scope `api`, and `write_repository` for git over HTTPS.
 
 Doctor says what it can't find out: when the login expires, whether rules of the project refuse a push to a branch named `autoloop/…`, and in a public project, whether the token may read what others can't see. No part of a token is shown.
 
-`implement` checks the login, the permissions and the push once itself, before each run, and `review-pr` checks the login. If something is wrong, the run stops with the reason and exit code 1. No agent is started, and no label is changed.
+`implement` checks the login, the permissions and the push once itself, before each run. `fix-pr` checks the login and the push, and `review-pr` the login. If something is wrong, the run stops with the reason and exit code 1. No agent is started, and no label is changed. `autoloop run` checks the same as `implement` before it starts a build, and [tries again later](how-it-works.md#build-until-nothing-is-left) if something is wrong.
 
 Next: [write your first issue](writing-issues.md).
