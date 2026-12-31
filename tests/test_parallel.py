@@ -378,7 +378,7 @@ def test_a_build_is_killed(two, helpers):
     helpers.stop()
     code, output = _finish(proc)
     assert code == 0, output
-    assert "The build of #1 was ended from outside (exit code -9)." in output
+    assert "The build of #1 ended without a result (exit code -9)." in output
     assert "Implemented 1 issue(s), 1 failed this run." in output
     assert two.labels(2) == {"in-review"}
     assert "one.txt" in two.files(_branch(1))
@@ -465,6 +465,15 @@ def test_signal_ends_both_builds(two, helpers, signum, target):
     (os.killpg if target == "group" else os.kill)(proc.pid, signum)
     _assert_both_ready(two, helpers, *_finish(proc), 128 + signum)
     assert two.calls("pr", "create") == []
+
+
+def test_a_build_that_does_not_end_after_a_signal(helpers, monkeypatch):
+    monkeypatch.setattr(parallel, "_STOP_SECONDS", 0.2)
+    procs = [subprocess.Popen(shlex.split(helpers.command("fox", "deaf", "start:server")))]
+    helpers.wait_ready("fox", "server")
+    parallel._stop([parallel._Build({"number": 1}, proc, None, []) for proc in procs])
+    assert helpers.running() == []
+    procs[0].wait()
 
 
 @contextmanager

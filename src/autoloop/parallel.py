@@ -347,9 +347,8 @@ def _read_answer(build: _Build, ctx: RepoContext) -> _Answer:
             return pickle.load(file)
         except (EOFError, pickle.UnpicklingError):
             pass
-    print(
-        f"The build of #{build.number} was ended from outside (exit code {build.proc.returncode})."
-    )
+    code = build.proc.returncode  # negative: the number of a signal, such as -9 after `kill -9`
+    print(f"The build of #{build.number} ended without a result (exit code {code}).")
     if (lock := take_lock(_lock_file(build.number, ctx))) is not None:
         os.close(lock)
     impl.settle_killed_build(build.issue, ctx)
