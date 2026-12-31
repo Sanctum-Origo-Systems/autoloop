@@ -305,10 +305,14 @@ def extract_linked_issue_number(title: str, body: str) -> int | None:
     """Extract linked issue number from PR title or body.
 
     Looks for 'Closes #N', 'Fixes #N', 'Resolves #N' in body,
-    or '(#N)' in title.
+    or '(#N)' in title. GitLab knows more words.
     """
+    words = r"(?:closes|fixes|resolves)\s+"
+    if cfg and cfg.forge == "gitlab":
+        words = r"\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)"
+        words += r"|implement(?:s|ed|ing)?):?\s+"
     for pattern in (
-        r"(?:closes|fixes|resolves)\s+#(\d+)",
+        rf"{words}#(\d+)",
         r"\(#(\d+)\)",
     ):
         match = re.search(pattern, f"{body}\n{title}", re.IGNORECASE)
@@ -905,8 +909,20 @@ def dependencies_met(issue: dict, timeout: float | None = None) -> bool:
         state = (data.get("state") or "").lower()
         reason = (data.get("state_reason") or "").lower()
         if state != "closed" or reason != "completed":
+            if state == "closed" and cfg.forge == "gitlab":
+                _warn_closed_by_hand(dep_num)
             return False
     return True
+
+
+@functools.cache  # once in a run
+def _warn_closed_by_hand(number: int) -> None:
+    """GitLab's website doesn't say whether an issue was done, so say what is missing."""
+    logging.warning(
+        "Dependency #%s is closed, but not by a merge, so it doesn't count as done. If it is, take "
+        "it out of the `Depends on:` line",
+        number,
+    )
 
 
 # GitHub decides which PRs close the issue. Raw GraphQL because older gh releases have no
@@ -2957,6 +2973,8 @@ def create_pr(
             ) from exc
         if not url:
             stop_if_failed(result, "The pull request couldn't be created")
+    elif cfg.forge == "gitlab" and result.stderr:  # why it has no reviewer
+        print(f"  {clean_output(result.stderr).strip()}")
     match = re.search(r"/(?:pull|merge_requests)/(\d+)", url)
     return int(match.group(1)) if match else None
 

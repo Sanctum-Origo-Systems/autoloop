@@ -369,10 +369,11 @@ def main():
     # Loaded before the RepoContext, which runs git, so that a config without a valid repo stops
     # the command before anything else happens. doctor reports that as a failed check instead.
     cfg = load_config() if needs_ctx and args.command != "doctor" else None
-    if asks_gitlab and args.command in ("implement", "review-pr"):
-        refuse_other_settings(cfg, args)
-        with exit_on_signals():
-            check_before_run(args.command, cfg.repo, Path.cwd())
+    if asks_gitlab and args.command in ("implement", "run", "review-pr", "fix-pr"):
+        refuse_other_settings(cfg)
+        if args.command != "run":  # that one checks it before each build
+            with exit_on_signals():
+                check_before_run(args.command, cfg.repo, Path.cwd())
     ctx = RepoContext(repo_dir=Path.cwd()) if needs_ctx else None
 
     if args.command == "init":

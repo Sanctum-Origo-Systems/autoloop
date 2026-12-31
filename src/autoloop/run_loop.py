@@ -24,6 +24,7 @@ from pathlib import Path
 
 import autoloop.implement_issue as impl
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_branch_name
+from autoloop.gitlab import check_before_run
 from autoloop.interrupt import Interrupted, exit_on_signals, first_ctrl_c, signals_held
 from autoloop.redact import clean_output
 from autoloop.review_queue import parse_dependency_numbers
@@ -213,7 +214,8 @@ def _read_dependency(number: int, cfg: AutoLoopConfig) -> tuple[str, str]:
         return "open", f"#{number}{_person_note(_names(issue))}"
     if (issue.get("state_reason") or "").lower() == "completed":  # as in `dependencies_met`
         return "met", ""
-    return "dead", f"#{number}, which is closed, but not as completed"
+    how = "not by a merge" if cfg.forge == "gitlab" else "not as completed"
+    return "dead", f"#{number}, which is closed, but {how}"
 
 
 def look_for_work(
@@ -379,6 +381,8 @@ class _Run:
 
         With several, it waits for all of them, so that nothing is tidied up during a build.
         """
+        if self.cfg.forge == "gitlab":
+            check_before_run("run", self.cfg.repo, self.ctx.repo_dir)
         fetch = ["git", "fetch", "origin", default_branch_name(self.cfg)]
         fetched = run_command(fetch, cwd=self.ctx.repo_dir, capture_output=True, text=True)
         impl.stop_if_failed(fetched, "The default branch couldn't be fetched")
