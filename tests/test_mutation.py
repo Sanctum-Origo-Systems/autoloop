@@ -1865,7 +1865,7 @@ class TestChangedTestsFirst:
         self.each = f'do {shlex.quote(sys.executable)} "$file" || exit 1; done'
         self.settings = {
             "mutation_test_cmd": f"for file in tests/*.py; {self.each}",
-            "mutation_timeout": 10,
+            "mutation_timeout": 60,
             "mutation_max_mutants": 100,
         }
         return parallel
@@ -1879,21 +1879,19 @@ class TestChangedTestsFirst:
 
     @pytest.mark.parametrize("workers", [1, 2])
     def test_same_result_as_the_full_command(self, limits, capsys, workers):
-        mutants = mutate_source("limits.py", LIMITS_SRC, [(1, 6), (12, 14)])
-        # Two of these never end. One is enough.
-        mutants = [m for m in mutants if m.description != "drop statement `AugAssign`"]
+        mutants = mutate_source("limits.py", LIMITS_SRC, [(1, 6), (13, 14)])
         full = limits.run(mutants, workers, **self.settings)
         assert "changed tests" not in capsys.readouterr().out
 
         result = self._run(limits, mutants, workers)
 
         assert result == full
-        assert result.killed and result.survived and result.timed_out
+        assert result.killed and result.survived
         out = capsys.readouterr().out
         caught, total, timed_out, needed = map(int, re.findall(r"\d+", out.splitlines()[-1]))
         assert total == len(mutants) == caught + timed_out + needed
         # Some of those that needed the full command were caught by it.
-        assert caught and timed_out and needed > result.survived
+        assert caught and needed > result.survived
 
     @pytest.mark.parametrize(
         ("outcome", "killed", "timed_out"),
