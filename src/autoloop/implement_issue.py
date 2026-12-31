@@ -55,7 +55,7 @@ from autoloop.edits import (
 )
 from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
 from autoloop.fix_pr import _describe_commits
-from autoloop.gitlab import as_typed
+from autoloop.gitlab import as_typed, show_notes
 from autoloop.init import install_commands
 from autoloop.integrity import (
     PYTEST_FILES,
@@ -846,6 +846,8 @@ def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dic
     )
     what = "The ready issues couldn't be read from GitHub"
     stop_if_failed(result, what)
+    if cfg.forge == "gitlab":
+        show_notes(result)
     candidates = [
         issue
         for issue in read_answer(result, what, list)
@@ -3826,6 +3828,9 @@ def implement_single_issue(
         if success:
             integrity = check_test_integrity(branch, work_dir)
             try:
+                if cfg.forge == "gitlab":
+                    # The branch and its commits have the title. Stops if it is confidential now.
+                    get_issue_by_number(issue["number"])
                 push = ["git", "push", "-u", "origin", branch]
                 with phases.measure("push"):
                     pushed = wait_for_git_lock(

@@ -30,6 +30,7 @@ from urllib.parse import quote, urlencode
 
 from autoloop.config import AutoLoopConfig, SystemicError
 from autoloop.redact import clean_output
+from autoloop.review_queue import parse_closes_number
 from autoloop.shell import _end_tree
 
 COMMANDS = ("implement", "review-pr", "prune", "status")
@@ -108,10 +109,8 @@ def _agent_env(env: Mapping[str, str]) -> dict[str, str]:
     }
 
 
-def _needs_login(command: list[str]) -> bool:
-    """True for another process of autoloop, and for a git command that talks to the server."""
-    if command[0] in ("autoloop", sys.executable):
-        return True
+def _asks_server(command: list[str]) -> bool:
+    """True for a git command that talks to the server."""
     words = iter(command[1:])
     for word in words if command[0] == "git" else ():
         if word in ("-C", "-c"):
@@ -121,11 +120,16 @@ def _needs_login(command: list[str]) -> bool:
     return False
 
 
+def _without_hooks(command: list[str]) -> list[str]:
+    """Return the git *command* so that it runs no hook, from the repo's files or from `.git`."""
+    return ["git", "-c", f"core.hooksPath={os.devnull}", *command[1:]]
+
+
 def _translate(command: object, env: Mapping[str, str]) -> tuple[object, Mapping[str, str]]:
     """Return what to start instead of *command*, and its environment.
 
     What autoloop starts gets no login if it needs none: the agent, and the tests and hooks, which
-    run the agent's code.
+    run the agent's code. Git would pass the login on to hooks, so there are none where it has it.
     """
     if not isinstance(command, (list, tuple)) or not command:  # for a shell
         return command, without_logins(env)
@@ -138,7 +142,10 @@ def _translate(command: object, env: Mapping[str, str]) -> tuple[object, Mapping
         rules = ["--disallowedTools", "Bash(glab *)"]
         has_options = list(command[1:3]) == ["-p", "--model"]
         return [*command[:2], *rules, *command[2:]] if has_options else command, _agent_env(env)
-    return command, env if _needs_login(list(command)) else without_logins(env)
+    if _asks_server(command):
+        return _without_hooks(command), env
+    is_own = command[0] in ("autoloop", sys.executable)
+    return command, env if is_own else without_logins(env)
 
 
 def replace_gh() -> None:
@@ -169,6 +176,17 @@ def replace_gh() -> None:
 
     start_translated.for_gitlab = True
     popen.__init__, popen.kill = start_translated, kill_with_glab
+
+
+def show_notes(result: subprocess.CompletedProcess) -> None:
+    """Print what a command that worked says on stderr, each line once."""
+    for line in (result.stderr or "").splitlines():
+        if line not in _shown:
+            _shown.add(line)
+            print(line)
+
+
+_shown: set[str] = set()
 
 
 def as_typed(command: list[str], forge: str) -> str:
@@ -278,10 +296,19 @@ def _is_from_outside(mr: dict) -> bool:
     return mr["source_project_id"] != mr["target_project_id"]
 
 
+def _is_public(item: dict, *names: str) -> bool:
+    """True if GitLab says that an issue or a note is not confidential. In doubt, it is."""
+    return all(item.get(name) is False for name in names)
+
+
 def _comments(path: str) -> list[dict]:
-    """Return what people and programs wrote: no notes of GitLab itself, and none on the code."""
+    """Return what people and programs wrote: no notes of GitLab itself, and none on the code.
+
+    Internal notes, which only members of the project can read, are left out.
+    """
     notes = ask_all(f"{path}/notes", sort="asc", order_by="created_at")
-    return [note for note in notes if not note["system"] and note["type"] != "DiffNote"]
+    notes = [note for note in notes if not note["system"] and note["type"] != "DiffNote"]
+    return [note for note in notes if _is_public(note, "internal", "confidential")]
 
 
 def _as_gh_comments(path: str) -> list[dict]:
@@ -394,13 +421,31 @@ def _list(kind: str, options: dict) -> str:
     if branch := options.get("head"):
         search["source_branch"] = branch
     found = ask_all(f"{_project(repo)}/{kind}", int(options.get("limit", 30)), **search)
+    if kind == "issues":
+        for issue in found:
+            if not _is_public(issue, "confidential"):
+                print(_leave_alone(issue["iid"]), file=sys.stderr)
+        found = [issue for issue in found if _is_public(issue, "confidential")]
     with ThreadPoolExecutor(PARALLEL_CALLS) as pool:  # some fields take a question each
         return json.dumps(list(pool.map(lambda item: _pick(item, fields, names, repo), found)))
 
 
+def _leave_alone(number: int | str) -> str:
+    """Say that an issue is confidential. What is in it, also its title, must not get out."""
+    return f"Issue #{number} is confidential on GitLab, so AutoLoop leaves it alone."
+
+
+def _read_issue(repo: str, number: str) -> dict:
+    """Return an issue. For AutoLoop, a confidential one isn't there, as for other people."""
+    issue = ask(f"{_project(repo)}/issues/{number}")
+    if not _is_public(issue, "confidential"):
+        raise GitLabError(f"{_leave_alone(issue['iid'])} (HTTP 404)")
+    return issue
+
+
 def _view_issue(options: dict, number: str) -> str:
     repo, names = options["repo"], options["json"]
-    return json.dumps(_pick(ask(f"{_project(repo)}/issues/{number}"), _ISSUE, names, repo))
+    return json.dumps(_pick(_read_issue(repo, number), _ISSUE, names, repo))
 
 
 def _view_mr(options: dict, number: str) -> str:
@@ -436,11 +481,13 @@ def for_gitlab(text: str) -> str:
 
 def _comment(kind: str, options: dict, number: str) -> str:
     path = f"{_project(options['repo'])}/{kind}/{number}/notes"
-    note = ask(path, "POST", {"body": for_gitlab(options["body"])})
-    return f"{note['id']}"  # it is there only if GitLab took the comment
+    ask(path, "POST", {"body": for_gitlab(options["body"])})["id"]  # there if it was taken
+    return ""
 
 
 def _create_mr(options: dict) -> str:
+    if number := parse_closes_number(options["body"]):  # the issue that was built
+        _read_issue(options["repo"], str(number))  # it can be confidential by now
     data = {
         "source_branch": options["head"],
         "target_branch": options["base"],
@@ -471,9 +518,7 @@ def _checkout(options: dict, number: str) -> str:
     ref = f"refs/remotes/origin/{branch}"
 
     def git(*args: str) -> subprocess.CompletedProcess:
-        # The hooks of a checkout can come from the merge request.
-        env = dict(os.environ) if args[0] == "fetch" else without_logins(os.environ)
-        command = ["git", *args]
+        command, env = _translate(["git", *args], os.environ)
         return subprocess.run(command, env=env, capture_output=True, text=True, errors="replace")
 
     steps = [["fetch", "origin", f"+refs/heads/{branch}:{ref}"]]
@@ -555,15 +600,17 @@ def _closing_mrs(options: dict, path: str) -> str:
 
 
 def _rest_issue(issue: dict) -> dict:
+    """Return an issue that another one depends on. Of a confidential one, only the state."""
+    is_public = _is_public(issue, "confidential")
     # GitLab doesn't ask why an issue is closed, so nothing says "not planned".
     is_replaced = issue["moved_to_id"] or issue["_links"].get("closed_as_duplicate_of")
     reason = "not_planned" if is_replaced else "completed"
     is_closed = issue["state"] == "closed"
     return {
         "number": issue["iid"],
-        "title": issue["title"],
-        "body": issue["description"],
-        "labels": [{"name": name} for name in issue["labels"]],
+        "title": issue["title"] if is_public else "",
+        "body": issue["description"] if is_public else "",
+        "labels": [{"name": name} for name in issue["labels"] if is_public],
         "state": "closed" if is_closed else "open",
         "state_reason": reason if is_closed else None,
     }
@@ -738,6 +785,7 @@ def _parse_api(args: list[str]) -> tuple[Callable[..., str] | None, dict, list[s
             return run, options, list(match.groups()), unknown
     # A message has to name it in the same way for all repos and numbers.
     path = re.sub(r"^repos/[^?]+?(?=/(issues|pulls|actions|compare)/|/\w+(\?|$))", "REPO", path)
+    path = re.sub(r"(?<=/compare/).+", "N...N", path)
     path = re.sub(r"\d+", "N", path).split("?")[0]
     path += f" --jq {options['jq']}" if "jq" in options else ""
     return None, options, others, [*unknown, f"api {path}"]

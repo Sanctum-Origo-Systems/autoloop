@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import patch
 
@@ -15,6 +16,7 @@ import pytest
 from autoloop import claude_runner, edits, implement_issue
 from autoloop.config import RepoContext
 from autoloop.shell import run_command
+from tests import gh_net
 
 REAL_RUN = subprocess.run
 # Captured at import, before any test redirects HOME.
@@ -113,6 +115,7 @@ def pytest_configure(config: pytest.Config) -> None:
     REPO_TREE_GUARD = WriteGuard(REPO_TREE, ignored_names=REPO_TREE_IGNORED_NAMES)
     ACTIVE_GUARDS.extend((REAL_HOME_GUARD, REPO_TREE_GUARD))
     sys.addaudithook(_dispatch_audit)
+    gh_net.start()
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -126,6 +129,14 @@ def isolated_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch) -> Path
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
     return home
+
+
+@pytest.fixture(autouse=True)
+def every_gh_command_is_known_for_gitlab() -> Iterator[None]:
+    """A new `gh` command needs an answer in gitlab.py, or a line in its NOT_ON_GITLAB."""
+    yield
+    new, gh_net.unknown = gh_net.unknown, set()
+    assert new == set(), "GitLab has no answer for this. See test_gitlab_calls.py"
 
 
 @pytest.fixture(autouse=True)
