@@ -7,6 +7,7 @@ via load_config().
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -19,7 +20,7 @@ import stat
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator, Set
+from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -119,6 +120,10 @@ STOPPED_RUN_TYPE = "stopped"  # in the run history; eval counts only "implement"
 
 class UnclearPRError(SystemicError):
     """GitHub may have opened the pull request, and can't be asked."""
+
+
+class ReviewUnfinishedError(SystemicError):
+    """A call failed after the pull request was opened, or after it may have been."""
 
 
 class OpenPRLookupError(Exception):
@@ -474,9 +479,25 @@ def collect_verification_errors(
 # --- Lockfile ---
 
 
+@contextmanager
+def _one_at_a_time(folder: Path) -> Iterator[None]:
+    """Let only one process at a time do this step in *folder*."""
+    handle = os.open(folder, os.O_RDONLY)
+    try:
+        with contextlib.suppress(OSError):  # not every network file system can do it
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(handle)
+
+
 def acquire_lock(repo_dir: Path) -> bool:
     """Acquire lockfile. Returns False if another run is active."""
-    lockfile = repo_dir / ".autoloop.lock"
+    with _one_at_a_time(repo_dir):  # of two that start together, one gets it
+        return _acquire_lock(repo_dir / ".autoloop.lock")
+
+
+def _acquire_lock(lockfile: Path) -> bool:
     if lockfile.exists():
         try:
             pid = int(lockfile.read_text().strip())
@@ -518,12 +539,14 @@ def log_run(
     impl_cost_usd: float | None = None,
     review_cost_usd: float | None = None,
     phases: dict[str, float] | None = None,
+    is_retry: bool = False,
 ):
     """Append a JSON entry to ctx.data_dir/run_history.jsonl, the file eval reads.
 
     cost_usd is the run total; impl_cost_usd and review_cost_usd record its split when given.
     model is the resolved model id that did the work, after autoloop.toml and env overrides.
     phases has the seconds of each phase, which add up to duration. Older lines don't have it.
+    is_retry marks a build that `autoloop run` tried again soon after a failed call.
     """
     entry = {
         "timestamp": datetime.now(UTC).isoformat(),
@@ -545,6 +568,8 @@ def log_run(
         entry["review_cost_usd"] = round(review_cost_usd, 2)
     if phases is not None:
         entry["phases"] = {name: round(seconds) for name, seconds in phases.items()}
+    if is_retry:
+        entry["retry"] = True
     if pr_number is not None:
         entry["pr_number"] = pr_number
     if auto_merge is not None:
@@ -2723,13 +2748,18 @@ def create_pr(
 
 
 def count_stopped_builds(number: int, ctx: RepoContext) -> int:
-    """Count the latest builds of the issue that a failed call stopped, up to any other build."""
+    """Count the latest builds of the issue that a failed call stopped, up to any other build.
+
+    The retries of `autoloop run` don't count: they are about the same failure.
+    """
     from autoloop.jev_log import load_run_history
 
     types = [
         run.get("type")
         for run in reversed(load_run_history(ctx))
-        if run.get("issue") == number and run.get("type") in ("implement", STOPPED_RUN_TYPE)
+        if run.get("issue") == number
+        and run.get("type") in ("implement", STOPPED_RUN_TYPE)
+        and not (run.get("retry") and run["type"] == STOPPED_RUN_TYPE)
     ]
     return (types + ["implement"]).index("implement")
 
@@ -2757,12 +2787,17 @@ def change_labels(number: int, *options: str, **how) -> bool:
     return is_changed
 
 
-def label_unbuilt_issue(number: int, stopped: str, attempt: int, ctx: RepoContext) -> None:
+def label_unbuilt_issue(
+    number: int, stopped: str, attempt: int, ctx: RepoContext, is_retry: bool = False
+) -> None:
     """Label an issue that got no PR `ready` again, and `needs-human`.
 
     If a failed call *stopped* the build, a person is only needed after several of those in a row.
     """
     labels = list(BACK_TO_READY)
+    if stopped and is_retry:
+        change_labels(number, *labels)
+        return
     stops = count_stopped_builds(number, ctx) + 1 if stopped else 0
     # Not at each one after the third: once a person took the label off, it gets three more tries.
     if stops % MAX_STOPPED_BUILDS == 0:
@@ -3305,11 +3340,13 @@ def implement_single_issue(
     auto_fix: bool = False,
     ctx: RepoContext | None = None,
     created_prs: list[dict] | None = None,
-) -> bool:
+    is_retry: bool = False,
+) -> bool | None:
     """Implement one issue end-to-end. Returns True if PR created successfully.
 
-    Returns False if this issue couldn't be built, and the next one can be tried. Raises
-    SystemicError if the run has to stop.
+    Returns False if this issue couldn't be built, and None if it wasn't built yet, because a
+    person has to approve its design. The next one can be tried then. Raises SystemicError if the
+    run has to stop. *is_retry*: a failed call stopped the last build, only minutes ago.
     """
     repo_dir = ctx.repo_dir if ctx else None
     # If a signal ends the build: did this run label the issue `in-progress`, and is there a pull
@@ -3350,14 +3387,15 @@ def implement_single_issue(
 
         try:
             if not design_gate(issue, require_design, repo_dir=repo_dir):
-                return False
+                return None
         except SystemicError as exc:
-            label_unbuilt_issue(issue["number"], str(exc), 1, log_ctx)
+            label_unbuilt_issue(issue["number"], str(exc), 1, log_ctx, is_retry)
             log_run(
                 *(issue["number"], False, 0, 0, 0),
                 ctx=log_ctx,
                 model=cfg.impl_model,
                 run_type=STOPPED_RUN_TYPE,
+                is_retry=is_retry,
             )
             raise
 
@@ -3593,7 +3631,7 @@ def implement_single_issue(
                 post_attempt_failure(issue["number"], final_attempt, OWN_WORK_DIAGNOSTIC)
             else:
                 print("  All retries exhausted. Labeling needs-human.")
-            label_unbuilt_issue(issue["number"], stopped, final_attempt, log_ctx)
+            label_unbuilt_issue(issue["number"], stopped, final_attempt, log_ctx, is_retry)
             is_claimed = False
             if use_worktree:
                 kept = cleanup_worktree_branch(ctx, work_dir, branch)
@@ -3617,6 +3655,7 @@ def implement_single_issue(
                 impl_cost_usd=impl_cost,
                 review_cost_usd=review_cost,
                 phases=phase_times,
+                is_retry=is_retry,
             )
             print(f"  Duration: {elapsed:.0f}s ({describe_phases(phase_times)})")
             if stopped:
@@ -3819,7 +3858,7 @@ def implement_single_issue(
             print(f"  The build left {describe_unsaved(left)}. Prune keeps the worktree for it.")
 
         if stopped:
-            raise SystemicError(stopped)
+            raise ReviewUnfinishedError(stopped)
         return True
     except Interrupted as exc:
         with contextlib.suppress(OSError):  # the output may be a terminal that was closed
@@ -3840,7 +3879,7 @@ def implement_targeted_issue(
     auto_fix: bool = False,
     ctx: RepoContext | None = None,
     ignore_open_prs: bool = False,
-) -> bool:
+) -> bool | None:
     """Implement a specific issue by number, bypassing label and point checks.
 
     Stops if an open PR already closes the issue, unless *ignore_open_prs* is set.
@@ -3871,6 +3910,80 @@ def _refresh_review_queue_safely() -> None:
         refresh_review_queue(cfg)
     except Exception:
         logging.exception("Failed to refresh review queue")
+
+
+@dataclass
+class BatchResult:
+    """What a batch run did."""
+
+    # The issues it tried: True with a pull request, False if the build failed, and None if there
+    # was no build, because a person has to act first.
+    outcomes: dict[int, bool | None] = field(default_factory=dict)
+    stopped: SystemicError | None = None  # the failed call that ended the batch
+
+
+def prepare_builds(ctx: RepoContext, issue: int | None = None) -> None:
+    """Check the default branch if something will be built, and tidy up labels and branches."""
+    # Before the first agent is paid for. It only warns, whatever it finds.
+    if needs_default_branch_check() and has_issue_to_build(issue):
+        check_default_branch(ctx)
+
+    cleanup_merged_labels()
+    unblock_ready_issues()
+    run_prune(ctx)
+
+
+def run_batch(
+    ctx: RepoContext,
+    max_issues: int,
+    require_design: bool = False,
+    auto_fix: bool = False,
+    exclude: Set[int] = frozenset(),
+    before_build: Callable[[int], bool] | None = None,
+    **options,
+) -> BatchResult:
+    """Build up to *max_issues* ready issues. The caller holds the lock.
+
+    *before_build* gets the number of each issue right before its build. The batch ends if it
+    returns False. The *options* are for `implement_single_issue`.
+    """
+    prepare_builds(ctx)
+    # Each issue gets one attempt per run: a failed issue keeps its ready label, so
+    # without this it would be picked again on every pass (#597).
+    result = BatchResult()
+    tried = result.outcomes
+    # Issues left to an open PR; they count neither toward max_issues nor as failures.
+    skipped = set(exclude)
+    while len(tried) < max_issues:
+        top_issue = get_top_ready_issue(exclude=tried.keys() | skipped)
+        if not top_issue:
+            print("No more ready issues.")
+            break
+
+        number = top_issue["number"]
+        block_reason = open_pr_block_reason(number)
+        if block_reason is not None:
+            print(f"#{number}: {block_reason}, skipping.")
+            skipped.add(number)
+            continue
+        if before_build and not before_build(number):
+            break
+        tried[number] = False
+
+        try:
+            is_built = implement_single_issue(
+                top_issue, require_design=require_design, auto_fix=auto_fix, ctx=ctx, **options
+            )
+            tried[number] = None if _is_protected(top_issue) else is_built
+        except SystemicError as exc:
+            result.stopped = exc
+            break
+
+    _refresh_review_queue_safely()
+
+    implemented = sum(map(bool, tried.values()))
+    print(f"\nImplemented {implemented} issue(s), {len(tried) - implemented} failed this run.")
+    return result
 
 
 @exit_on_signals()
@@ -3915,15 +4028,8 @@ def main(
         if issue is not None and not ignore_open_prs and targeted_issue_blocked(issue):
             return
 
-        # Before the first agent is paid for. It only warns, whatever it finds.
-        if needs_default_branch_check() and has_issue_to_build(issue):
-            check_default_branch(ctx)
-
-        cleanup_merged_labels()
-        unblock_ready_issues()
-        run_prune(ctx)
-
         if issue is not None:
+            prepare_builds(ctx, issue)
             implement_targeted_issue(
                 issue,
                 require_design=require_design,
@@ -3933,45 +4039,9 @@ def main(
             )
             return
 
-        # Each issue gets one attempt per run: a failed issue keeps its ready label, so
-        # without this it would be picked again on every pass (#597).
-        tried: set[int] = set()
-        # Issues left to an open PR; they count neither toward max_issues nor as failures.
-        skipped: set[int] = set()
-        implemented = 0
-        stopped = None
-        while len(tried) < max_issues:
-            top_issue = get_top_ready_issue(exclude=tried | skipped)
-            if not top_issue:
-                print("No more ready issues.")
-                break
-
-            block_reason = open_pr_block_reason(top_issue["number"])
-            if block_reason is not None:
-                print(f"#{top_issue['number']}: {block_reason}, skipping.")
-                skipped.add(top_issue["number"])
-                continue
-            tried.add(top_issue["number"])
-
-            try:
-                success = implement_single_issue(
-                    top_issue,
-                    require_design=require_design,
-                    auto_fix=auto_fix,
-                    ctx=ctx,
-                )
-            except SystemicError as exc:
-                stopped = exc
-                break
-
-            if success:
-                implemented += 1
-
-        _refresh_review_queue_safely()
-
-        print(f"\nImplemented {implemented} issue(s), {len(tried) - implemented} failed this run.")
-        if stopped:
-            raise stopped
+        result = run_batch(ctx, max_issues, require_design=require_design, auto_fix=auto_fix)
+        if result.stopped:
+            raise result.stopped
     finally:
         release_lock(ctx.repo_dir)
 

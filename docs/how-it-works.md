@@ -42,6 +42,8 @@ For each issue, autoloop:
 6. Opens a PR with run stats (duration, [time of each phase](#where-the-time-goes), cost, tokens)
 7. Rebuilds the [Review Queue issue](review-queue.md), whether or not a PR was opened
 
+To build more than that, and to wait for merges in between, use [`autoloop run`](#build-until-nothing-is-left).
+
 ### Where the time goes
 
 At the end of a build, also of a failed one, the log shows how long each phase took. All attempts are added up:
@@ -95,6 +97,58 @@ Just before building an issue, implement asks GitHub whether an open PR already 
 ### Ask for a design first
 
 Put the label `design-required` on an issue, or run `autoloop implement --require-design`. autoloop then writes a design as a comment on the issue, adds `needs-design` and stops. Read the design, remove `needs-design` if you agree, and the next run builds it.
+
+## Build until nothing is left
+
+```bash
+autoloop run --auto-fix   # builds one issue after another, until nothing is left
+autoloop run --stop       # from another terminal: finish the current build, then end
+```
+
+If issues [depend on each other](writing-issues.md#put-issues-in-order), `autoloop implement` stops after the first ones, because the rest waits until you merge their pull requests. `autoloop run` waits for the merge and goes on by itself. It takes the options `--auto-fix`, `--max-pr-review-rounds` and `--require-design` of `implement`, and builds each issue in the same way, from the newest default branch on GitHub. After each build it decides:
+
+| What it finds | What it does |
+|---|---|
+| An issue can be built | Builds it |
+| Nothing can be built, but a pull request of autoloop is open, or an issue waits for another one that is open or for someone's pull request | Waits, and looks again every 5 minutes. It says once what it waits for. No agent runs meanwhile |
+| Nothing is left | Ends with exit code 0 |
+| Two builds in a row without a pull request | Ends with exit code 1 |
+| Claude or GitHub can't be reached | Tries again after 5, 15 and 60 minutes, then ends with exit code 1. For the [three stops](#if-claude-or-github-cant-be-reached) after which an issue gets `needs-human`, these tries count as one |
+
+- **It waits as long as it takes,** also for a pull request or an issue that needs you. The line then names it, with `needs-human`.
+- **It doesn't wait for what can't happen:** an issue that depends on one that was closed as not planned or doesn't exist, or issues that depend on each other in a circle. It names them when it waits for something else or ends. Change their `Depends on:` line.
+- **It doesn't merge or triage.** Run [triage on a timer](scheduling.md), or by hand while `run` is waiting.
+- **One at a time.** While it runs, also while it waits, a second `run` in the same checkout ends with exit code 1, and an `implement` that a timer starts skips its run. Both name the process ID of the first one.
+- **It reads `autoloop.toml` once, at the start.** Start it again after you change it.
+- **It can't ask you for a password.** `git push` has to work without one, for example with `gh auth setup-git` or an SSH agent.
+- [Without worktree isolation](#builds-in-your-own-checkout), don't work in the checkout while it runs: each build switches branches there. While Claude Code is open in that folder, it waits.
+
+### Stop it
+
+- **After the current build:** `autoloop run --stop`, or Ctrl-C once in its own terminal. The build ends normally, with its review, its fixes and its pull request, and no other issue is started. If no build is running, it ends within a minute. The exit code is 0.
+- **At once:** press Ctrl-C a second time, or `kill` the process ID that `--stop` shows. It then does the same as [a build that you stop](#if-you-stop-a-build), with the same exit codes.
+
+There is no pause: stop it, and start it again later. If a timer starts it, [turn off the timer too](scheduling.md#let-a-timer-start-autoloop-run).
+
+The last line of the output says why it ended, for example `stopped by you at 14:05` or `nothing left`. The same is in `~/.autoloop/<id>/run_end.json`, as `reason`, `time` (UTC) and `exit_code`. The file is missing while a run is going on, and after `kill -9` or a power cut.
+
+### Keep it running after you close the terminal
+
+On Linux with systemd, in the repo's folder:
+
+```bash
+systemd-run --user -d -E PATH -p MemoryMax=8G autoloop run --auto-fix
+```
+
+`-d` keeps the current folder, and `-E PATH` lets it find `claude`, `gh` and your test tools. `MemoryMax` limits the memory of everything it starts together: the agent, the tests and what they start. If they need more, systemd ends the run, as `kill` does. The command prints the name of the unit. See its output with `journalctl --user -f -u <name>`. On a server, run `loginctl enable-linger $USER` once, or it ends when you log out.
+
+Elsewhere, for example on a Mac, use `tmux`, or `nohup`:
+
+```bash
+nohup autoloop run --auto-fix > ~/autoloop-run.log 2>&1 &
+```
+
+In all three cases, `autoloop run --stop` in the repo ends it.
 
 ## On your machine, or on a server
 
@@ -197,6 +251,6 @@ It also doesn't clean what an agent commits. Review that in the pull request, an
 
 ## Where autoloop keeps its data
 
-Operational data (`run_history.jsonl`, `jev_decisions.jsonl`) is stored outside the repo tree in `~/.autoloop/<id>/`, keyed by git remote URL. This keeps operational data out of your working tree and supports multiple repos on the same machine.
+Operational data (`run_history.jsonl`, `jev_decisions.jsonl`, `run_end.json`) is stored outside the repo tree in `~/.autoloop/<id>/`, keyed by git remote URL. This keeps operational data out of your working tree and supports multiple repos on the same machine.
 
 Published reports are explained under [Track your results](commands.md#track-your-results).

@@ -134,3 +134,12 @@ def test_every_command_and_flag_is_documented(monkeypatch, capsys):
             if not re.search(rf"{flag}(?![\w-])", everything):
                 missing.append(f"{command} {flag}")
     assert sorted(missing) == []
+
+
+def test_example_timer_for_run_has_no_time_limit():
+    page = (ROOT / "docs" / "scheduling.md").read_text(encoding="utf-8")
+    [service] = [b for b in re.findall(r"```ini\n(.*?)```", page, re.S) if "autoloop run" in b]
+    settings = dict(re.findall(r"^(\w+)=(.*)$", service, re.M))
+    assert settings["Type"] == "oneshot"  # it has no time limit by itself
+    assert not {"TimeoutStartSec", "TimeoutSec", "RuntimeMaxSec"} & settings.keys()
+    assert "disable --now myapp-run.timer" in page

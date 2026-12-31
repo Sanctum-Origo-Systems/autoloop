@@ -86,6 +86,7 @@ In this repo, a build costs $1.70 on average, including its review, and 81% pass
 |---|---|
 | `autoloop triage --drain` | Read new issues, mark the ones that are ready and split big ones |
 | `autoloop implement --auto-fix` | Build the next ready issue |
+| `autoloop run --auto-fix` | Build one issue after another until nothing is left, and wait for your merges in between |
 | `autoloop fix-pr 42` | Fix conflicts or failing checks on a PR |
 | `autoloop status` | Show the last run and how many issues are ready |
 
