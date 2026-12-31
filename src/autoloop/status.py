@@ -45,23 +45,24 @@ def _labels(issue: dict) -> set[str]:
 # --- Questions to GitHub ---
 
 
-def _read_list(what: str, *args: str) -> list[dict]:
+def _read_list(*args: str) -> list[dict]:
     """Return the list that this `gh` command prints. Raises RuntimeError if there is none."""
     result = run_gh(*args)
     if result.returncode != 0:
         raise RuntimeError(gh_error(result))
     answer = json.loads(result.stdout or "[]")
     if not isinstance(answer, list):
-        raise RuntimeError(f"unreadable answer about {what}")
+        raise TypeError("not a list")
     return answer
 
 
 def _list_open_issues(cfg: AutoLoopConfig) -> list[dict]:
-    return _read_list(
-        "the issues",
+    issues = _read_list(
         *("issue", "list", "--repo", cfg.repo, "--state", "open", "--limit", str(_ISSUE_LIMIT)),
         *("--json", "number,title,body,labels,url"),
     )
+    # All fields are read here, so that a strange answer is noticed at once.
+    return [{key: i[key] for key in ("number", "title", "body", "labels", "url")} for i in issues]
 
 
 def _find_failed_ci(cfg: AutoLoopConfig) -> list[dict]:
@@ -71,7 +72,6 @@ def _find_failed_ci(cfg: AutoLoopConfig) -> list[dict]:
     """
     branch = default_branch_name(cfg)
     runs = _read_list(
-        "CI",
         *("run", "list", "--repo", cfg.repo, "--branch", branch, "--event", "push"),
         *("--status", "completed", "--limit", "50"),
         *("--json", "databaseId,workflowDatabaseId,workflowName,conclusion,url"),
@@ -133,7 +133,7 @@ def _issue_entry(issue: dict, reason: str, command: str | None = None) -> dict:
         "number": issue["number"],
         "title": _plain(issue["title"]),
         "reason": reason,
-        "url": issue.get("url", ""),
+        "url": issue["url"],
         "command": command,
     }
 
@@ -201,13 +201,12 @@ def build_report(cfg: AutoLoopConfig, ctx: RepoContext) -> dict:
         """Return the answer, or None if there is none. The reason goes into `unknown`."""
         try:
             return question()
-        except (
-            *(RuntimeError, SystemicError, OSError, subprocess.TimeoutExpired),
-            *(ValueError, KeyError, TypeError, AttributeError),  # not the answer we expect
-        ) as exc:
-            reason = _plain(exc) if str(exc) else type(exc).__name__
-            report["unknown"].append({"part": part, "reason": reason})
-            return None
+        except (RuntimeError, SystemicError, OSError, subprocess.TimeoutExpired) as exc:
+            reason = _plain(exc)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            reason = "unexpected answer"
+        report["unknown"].append({"part": part, "reason": reason})
+        return None
 
     # Looked up before and after, so that a build that starts or ends meanwhile isn't missed.
     builds = list_running_builds(ctx)
@@ -218,6 +217,9 @@ def build_report(cfg: AutoLoopConfig, ctx: RepoContext) -> dict:
         timers = pool.submit(ask, "timers", lambda: _list_timers(cfg.timer_prefix))
     prs, issues = prs.result(), issues.result()
     report["next"]["timers"] = timers.result() or []
+    if len(issues or []) >= _ISSUE_LIMIT:
+        reason = f"only the newest {_ISSUE_LIMIT} were read"
+        report["unknown"].append({"part": "issues", "reason": reason})
     now_running = list_running_builds(ctx)
     other_run = find_run_without_issue(ctx.repo_dir, builds + now_running)
     numbers = {build["issue"] for build in builds + now_running}
@@ -267,8 +269,7 @@ def _sort_ready(issues: list[dict], prs: list[dict]) -> dict:
     with ThreadPoolExecutor() as pool:
         waits = list(pool.map(lambda issue: _waits_for_issue(issue, open_numbers), chosen))
     entries = [
-        {"number": i["number"], "title": _plain(i["title"]), "url": i.get("url", "")}
-        for i in chosen
+        {"number": i["number"], "title": _plain(i["title"]), "url": i["url"]} for i in chosen
     ]
     return {
         "ready": [entry for entry, wait in zip(entries, waits, strict=True) if not wait],
@@ -337,20 +338,20 @@ def _print_next(report: dict) -> None:
         print("  Scheduled timers: none found")
 
 
-def show_status(as_json: bool = False) -> int:
-    """Print the status of the repo in the current folder. Return the exit code.
+def show_status(repo_dir: Path, as_json: bool = False) -> int:
+    """Print the status of the repo in the folder. Return the exit code.
 
     It is 1 if something couldn't be read.
     """
     try:
-        cfg = config.load_config()
+        cfg = config.load_config(repo_dir / "autoloop.toml")
     except (config.ConfigNotFoundError, ValueError) as exc:  # ValueError: a setting is wrong
         if not as_json:
             raise
         report = _empty_report()
         report["unknown"].append({"part": "autoloop.toml", "reason": _plain(exc)})
     else:
-        report = build_report(cfg, RepoContext(Path.cwd()))
+        report = build_report(cfg, RepoContext(repo_dir))
     if as_json:
         print(json.dumps(report, indent=2))
     else:

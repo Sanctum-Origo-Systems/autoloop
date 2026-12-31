@@ -908,7 +908,7 @@ def _show_status(as_json: bool = False) -> int:
     """Show what needs a person, what is running and what comes next. Return the exit code."""
     from autoloop.status import show_status
 
-    return show_status(as_json)
+    return show_status(Path.cwd(), as_json)
 
 
 if __name__ == "__main__":
