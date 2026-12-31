@@ -165,7 +165,7 @@ Four things change without any setting:
 - **The tests run once on the unmutated code before any mutant.** If that run fails, times out or goes over the memory limit, nothing is scored. A warning says when it takes more than half of `mutation.timeout`.
 - **With `test_integrity_guard = true`, the guard compares tests instead of diff lines,** and a PR comment says what it found and why. A renamed test that keeps every check no longer needs a person. Some edits that went unnoticed now do, such as patching the checked function or skipping a whole file. See [Test guard](auto-merge.md#test-guard).
 
-Known limits: `mutation.workers` can't detect tests that clash only now and then, and the test guard doesn't look at commits made by `--auto-fix` rounds or at pytest options in config files.
+Known limits: `mutation.workers` can't detect tests that clash only now and then, and in this version the test guard doesn't look at commits made by `--auto-fix` rounds or at pytest options in config files. Later versions do, see [Test guard](auto-merge.md#test-guard).
 
 ### v0.27.0
 

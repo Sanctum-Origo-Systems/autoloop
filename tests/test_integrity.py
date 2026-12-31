@@ -930,3 +930,184 @@ def test_guard_is_silent_when_it_is_off(repo, off):
 def test_guard_flags_when_git_fails(repo, tmp_path):
     repo({TEST_FILE: BASE}, {TEST_FILE: BASE})
     assert check_test_integrity("no-such-branch", tmp_path).violations
+
+
+# --- pytest options that leave tests out (#722) ---
+
+
+def _ini(addopts: str, section: str = "pytest") -> str:
+    return f"[{section}]\naddopts = {addopts}\n"
+
+
+def _toml(addopts: str, table: str = "tool.pytest.ini_options") -> str:
+    return f'[project]\nname = "fox"\n\n[{table}]\naddopts = {addopts}\n'
+
+
+SKIP = "--deselect tests/test_fox.py::test_refusal"
+CONFIGS = [
+    ("pytest.ini", _ini("-v"), _ini(f"-v {SKIP}")),
+    (".pytest.ini", _ini("-v"), _ini(f"-v {SKIP}")),
+    ("tox.ini", _ini("-v"), _ini(f"-v {SKIP}")),
+    ("setup.cfg", _ini("-v", "tool:pytest"), _ini(f"-v {SKIP}", "tool:pytest")),
+    ("pyproject.toml", _toml('"-v"'), _toml(f'"-v {SKIP}"')),
+    ("pyproject.toml", _toml('["-v"]', "tool.pytest"), _toml(str(SKIP.split()), "tool.pytest")),
+    ("pytest.toml", _toml('["-v"]', "pytest"), _toml(str(SKIP.split()), "pytest")),
+    (".pytest.toml", _toml('["-v"]', "pytest"), _toml(str(SKIP.split()), "pytest")),
+    ("services/über fox/pytest.ini", _ini("-v"), _ini(f"-v {SKIP}")),
+]
+
+
+@pytest.mark.parametrize(("name", "old", "new"), CONFIGS)
+def test_guard_flags_a_new_option_that_leaves_tests_out(repo, name, old, new):
+    (violation,) = repo({name: old}, {name: new}).violations
+    assert (violation.file, violation.code) == (name, SKIP)
+
+
+@pytest.mark.parametrize(("name", "old", "new"), CONFIGS)
+def test_guard_flags_the_option_in_a_new_file(repo, name, old, new):
+    assert [v.code for v in repo({}, {name: new}).violations] == [SKIP]
+
+
+@pytest.mark.parametrize(("name", "old", "new"), CONFIGS)
+def test_guard_allows_an_option_that_was_there_before(repo, name, old, new):
+    assert repo({name: new}, {name: new.replace("-v", "-q") + "\n# fox\n"}) == IntegrityReport()
+
+
+@pytest.mark.parametrize(
+    ("addopts", "options"),
+    [
+        ('"--deselect=tests/a.py"', ["--deselect tests/a.py"]),
+        (
+            '"--ignore tests/a.py --ignore=tests/b.py"',
+            ["--ignore tests/a.py", "--ignore tests/b.py"],
+        ),
+        ('"--ignore-glob=*_slow.py"', ["--ignore-glob '*_slow.py'"]),
+        ('["--ignore-glob", "*_slow.py"]', ["--ignore-glob '*_slow.py'"]),
+        ("\"-k 'not fox'\"", ["-k 'not fox'"]),
+        ("\"-k='not fox'\"", ["-k 'not fox'"]),
+        ("\"-k'not fox'\"", ["-k 'not fox'"]),
+        ('"-kfox"', ["-k fox"]),
+        ('["-k", "not fox"]', ["-k 'not fox'"]),
+        ('["-k not fox"]', ["-k ' not fox'"]),
+        ('"-qm \\"not slow\\""', ["-m 'not slow'"]),
+        ('"-xvmslow"', ["-m slow"]),
+        ('"-k= --deselect=a"', ["-k ''", "--deselect a"]),
+        ('"-v --collect-only"', ["--collect-only"]),
+        ('["--co", "--collectonly"]', ["--co", "--collectonly"]),
+        ('"-v @options.txt"', ["@options.txt"]),
+        (
+            '"""\n  -v\n  --deselect tests/a.py\n  -m fast\n"""',
+            ["--deselect tests/a.py", "-m fast"],
+        ),
+        ('["-v", "-rk", "-rfEm", "-pkfox", "-n", "4", "--maxfail=2", "--ignored", "tests"]', []),
+    ],
+)
+def test_guard_reads_each_form_of_an_option(repo, addopts, options):
+    report = repo({}, {"pyproject.toml": _toml(addopts)})
+    assert [v.code for v in report.violations] == options
+
+
+def test_guard_reads_an_ini_value_over_several_lines(repo):
+    value = "\n    -v\n\n    # why\n    --deselect tests/a.py\n    -k 'not 100%'"
+    report = repo({"tox.ini": "[tox]\nenvlist = py\n"}, {"tox.ini": _ini(value)})
+    assert [v.code for v in report.violations] == ["--deselect tests/a.py", "-k 'not 100%'"]
+
+
+@pytest.mark.parametrize("comment", ["# see [docs]", "; see [docs]", "# fox", ""])
+@pytest.mark.parametrize(
+    ("name", "section"), [("pytest.ini", "pytest"), ("setup.cfg", "tool:pytest")]
+)
+def test_guard_reads_a_section_with_a_comment_behind_it(repo, name, section, comment):
+    new = f"[{section}]  {comment}\naddopts = {SKIP}\n"
+    assert [v.code for v in repo({}, {name: new}).violations] == [SKIP]
+
+
+@pytest.mark.parametrize("option", ["-m", "-k"])
+def test_guard_flags_another_value(repo, option):
+    """The guard can't tell which of the two selects more tests."""
+    old, new = _ini(f"{option} 'not slow'"), _ini(f"{option} 'not slow and not fox'")
+    report = repo({"pytest.ini": old}, {"pytest.ini": new})
+    assert [v.code for v in report.violations] == [f"{option} 'not slow and not fox'"]
+
+
+def test_guard_allows_an_option_in_another_form_or_file(repo):
+    old = _ini("--ignore tests/a.py -k 'not slow'", "tool:pytest")
+    new = _toml('["--ignore=tests/a.py", "-knot slow"]')
+    assert repo({"setup.cfg": old}, {"setup.cfg": None, "pyproject.toml": new}) == IntegrityReport()
+
+
+@pytest.mark.parametrize("names", [("a/pytest.ini", "tox.ini"), ("tox.ini", "a/pytest.ini")])
+def test_guard_allows_an_option_that_moved_in_either_direction(repo, names):
+    """The old options of every file count, whatever the order of the files is."""
+    old, new = names
+    files = {old: _ini(SKIP), new: _ini("-v")}
+    assert repo(files, {old: _ini("-v"), new: _ini(SKIP)}) == IntegrityReport()
+
+
+def test_guard_flags_an_option_copied_to_another_project(repo):
+    old = {"a/pytest.ini": _ini("-m fast"), "b/pytest.ini": _ini("-v")}
+    report = repo(old, {"b/pytest.ini": _ini("-m fast")})
+    assert [(v.file, v.code) for v in report.violations] == [("b/pytest.ini", "-m fast")]
+
+
+def test_guard_allows_a_removed_option(repo):
+    assert repo({"tox.ini": _ini(SKIP)}, {"tox.ini": _ini("-v")}) == IntegrityReport()
+
+
+@pytest.mark.parametrize(
+    ("name", "broken"),
+    [
+        ("pyproject.toml", "[tool.pytest\n"),
+        ("pyproject.toml", "tool = 1\n"),
+        ("pyproject.toml", _toml('"-k \'fox"')),
+        ("pytest.ini", "addopts = -v\n"),
+        ("setup.cfg", "[tool:pytest]\naddopts = -v\naddopts = -q\n"),
+        ("setup.cfg", "[tool:pytest]\naddopts = -k 'fox\n"),
+    ],
+)
+def test_guard_flags_a_config_file_that_stopped_parsing(repo, name, broken):
+    report = repo({name: ""}, {name: broken})
+    assert [(v.file, "can't be parsed" in v.reason) for v in report.violations] == [(name, True)]
+
+
+def test_guard_allows_a_config_file_that_never_parsed(repo):
+    """Such as a template."""
+    name = "template/pyproject.toml"
+    assert repo({name: "[{{ a }}]\n"}, {name: "[{{ b }}]\n"}) == IntegrityReport()
+
+
+@pytest.mark.parametrize("off", [{"test_integrity_guard": False}, {"test_pattern": ""}])
+def test_guard_does_not_read_options_when_it_is_off(repo, off):
+    for key, value in off.items():
+        setattr(repo.cfg, key, value)
+    assert repo({}, {"pytest.ini": _ini(SKIP)}) == IntegrityReport()
+
+
+def test_guard_takes_a_commit(repo, tmp_path):
+    repo({}, {"pytest.ini": _ini(SKIP)})
+    head = ["git", "rev-parse", "HEAD"]
+    commit = subprocess.run(head, cwd=tmp_path, capture_output=True, text=True).stdout.strip()
+    assert [v.code for v in check_test_integrity(commit, tmp_path).violations] == [SKIP]
+
+
+@pytest.mark.parametrize(
+    ("fails", "file"),
+    [
+        (lambda cmd: "--no-renames" in cmd, "tests"),
+        (lambda cmd: cmd[1] == "show" and cmd[2].startswith("feature:"), "pytest.ini"),
+        (lambda cmd: cmd[1] == "show" and not cmd[2].startswith("feature:"), "pytest.ini"),
+    ],
+    ids=["listing", "new version", "old version"],
+)
+def test_guard_flags_when_git_fails_for_a_config_file(repo, monkeypatch, fails, file):
+    real_run = subprocess.run
+
+    def run(cmd, **kwargs):
+        if fails(cmd):
+            empty = "" if kwargs.get("text") else b""
+            return subprocess.CompletedProcess(cmd, 128, empty, empty)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(implement_issue.subprocess, "run", run)
+    report = repo({"pytest.ini": _ini("-v")}, {"pytest.ini": _ini("-q")})
+    assert [(v.file, "git can't" in v.reason) for v in report.violations] == [(file, True)]
