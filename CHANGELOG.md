@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.35.1
+
+A fix for the attack review. In a test on a change with a proven fault, it found the fault and its exact cause, but let the change pass, because the fault is rare. It damages stored data, though, and that must never pass. Thanks to another team's testing.
+
+### Review
+- fix: a fault that damages stored data always fails the attack review, however rare it is; so does a secret or private data that stays although its deletion was asked for (#818, PR #821) (written by hand)
+- fix: `autoloop review-pr N --depth attack` always attacks; before, it could end with exit code 0 without an attack, if it recognized no risk (#818, PR #821)
+
+### CI
+- chore: AutoLoop's own cleanup workflow uses v0.35.0 (PR #816) (made by `autoloop upgrade`)
+
+### Docs
+- docs: install examples and the `templates/autoloop-cleanup.yml` pin point at v0.35.1.
+
+Total: 2 PRs, $0.00 (1 written by hand, 1 made by `autoloop upgrade`)
+
 ## v0.35.0
 
 The attack review learned from its first real run. A fault that hardly anyone meets no longer fails the review: it is listed as a known limit, with the test that shows it. Lost work, published private data and a bypassed approval always fail it. You can now accept a fault, and it doesn't come back. Thanks to another team's testing.

@@ -85,6 +85,12 @@ The command exits 0 whether or not there is anything to do. It exits non-zero if
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
 
+### v0.35.1
+
+Install it, then run `autoloop upgrade` in each repo. It raises the version pins. There is no setting to change.
+
+**If you used the attack review of v0.35.0,** look at its comments once more: a rare fault that damages stored data is listed there under "Known limits", and the review passed. From this version on, such a fault always fails it.
+
 ### v0.35.0
 
 Install it, then run `autoloop upgrade` in each repo. It raises the version pins. There is no setting to change.
