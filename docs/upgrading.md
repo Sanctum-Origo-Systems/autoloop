@@ -85,6 +85,19 @@ The command exits 0 whether or not there is anything to do. It exits non-zero if
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
 
+### v0.34.0
+
+Install it, then run `autoloop upgrade` in each repo. It raises the version pins and creates the label `question`.
+
+- **Check your timers if you copied them from the docs.** Until this version, the `.timer` examples had comments at the end of a line, and systemd refuses such a file. `systemd-analyze --user verify <file>` tells you.
+- **`autoloop status` exits with 1 if it couldn't read something,** and says what. A script that only looks at the exit code may have to allow for that.
+- **Give the `review-queue` job one more permission,** `actions: read`, so that it can tell a CI job that failed from one that never ran. `autoloop upgrade` doesn't add it. Without it, everything works as before.
+- **Auto-merge waits for a person if a CI job was cancelled.** Before, a cancelled job counted as passed.
+- **If you have more than 100 `ready` issues,** `implement` now sees all of them, up to 1000, so an older one with a high priority may be built first.
+- **New and optional:** [`autoloop run`](how-it-works.md#build-until-nothing-is-left), and a [review that attacks risky changes](pull-requests.md#attack-risky-changes). The attack review hasn't run on a real pull request yet, so try it on one first: `autoloop review-pr 42 --depth attack`.
+- **Off unless you turn them on:** [two builds at the same time](how-it-works.md#build-several-issues-at-the-same-time) with `--max-parallel 2`, for a machine with room for two test runs, and [which pull requests could be merged without you](auto-merge.md#which-pull-requests-could-be-merged-without-you) with a `[merge]` section. The second one only says it and merges nothing.
+- **With `test_integrity_guard = true`, more pull requests may need you.** The guard now also looks at automatic fix rounds, and at new pytest options that skip tests. See [Test guard](auto-merge.md#test-guard).
+
 ### v0.33.0
 
 Install it, then run `autoloop upgrade` in each repo. It raises the version pins, and repairs `autoloop-cleanup.yml` if v0.31.0 or v0.32.0 wrote it.

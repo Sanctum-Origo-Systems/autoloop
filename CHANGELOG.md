@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.34.0
+
+AutoLoop can work through a list by itself. The new `autoloop run` builds one ready issue after another, waits for your merges in between, and ends when nothing is left. `autoloop status` now starts with what waits for you. Triage asks about gaps in an issue before it is built, and a new, optional review tries to break risky changes instead of only reading them. The review, two builds at a time and the merge levels are off by default.
+
+### Implement
+- feat: `autoloop run` builds until nothing is left and waits for merges in between; `autoloop run --stop` or one Ctrl-C lets the current build finish (#769, PR #795, PR #797) (written by hand)
+- feat: `--max-parallel 2` builds two independent issues at a time (#567, PR #801) (written by hand)
+- fix: `implement` reads up to 1000 `ready` and 1000 `blocked` issues, instead of the newest 100 and 50 (#769, PR #797)
+
+### Review and merge
+- feat: `review.depth = "attack"` or `autoloop review-pr N --depth attack`: a second reviewer writes tests and tries to break a risky change; off by default (#760, PR #796) (written by hand)
+- feat: the Review Queue and `status` say which pull requests could be merged without you, and why; it merges nothing (#773, PR #802) (written by hand)
+- fix: auto-merge no longer merges when a CI job was cancelled (#770, PR #798)
+- fix: the test guard also checks automatic fix rounds, and flags new pytest options that skip tests (#722, PR #800) (written by hand)
+
+### Triage and status
+- feat: `autoloop status` shows first what needs a person, then what is running and what comes next; `--json` prints the same (#770, PR #798) (written by hand)
+- feat: triage posts the open questions of an issue and adds the label `question`; the issue stays `ready` (#771, PR #794) (written by hand)
+
+### CI
+- chore: AutoLoop's own cleanup workflow uses v0.33.0 (PR #792) (made by `autoloop upgrade`)
+
+### Docs
+- docs: `autoloop --help` and `docs/commands.md` show the everyday commands first (#772, PR #799) (written by hand)
+- fix: the systemd timer examples load; systemd refused comments at the end of a line (#769, PR #797)
+- docs: install examples and the `templates/autoloop-cleanup.yml` pin point at v0.34.0.
+
+Total: 10 PRs, $0.00 (9 written by hand, 1 made by `autoloop upgrade`)
+
 ## v0.33.0
 
 Builds cope better with trouble that isn't their fault. If you stop a build, its issue goes back to `ready`, and nothing keeps running. A flaky test no longer throws away a finished build. In public repos, labels and parent issues are cleaned up after a merge again, which v0.31.0 had broken. New: the mutation check can run the changed tests first, which saves time, and each build shows where its time went.
