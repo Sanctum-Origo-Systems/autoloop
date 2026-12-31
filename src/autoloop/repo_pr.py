@@ -11,6 +11,7 @@ import tempfile
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from autoloop.config import AutoLoopConfig, SystemicError, default_branch_name, default_branch_ref
 from autoloop.redact import publishable
@@ -32,12 +33,12 @@ class BranchTakenError(RepoPRError):
     """The branch already exists, without an open pull request."""
 
 
-def _run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess:
+def _run(cmd: list[str], cwd: Path, **options: Any) -> subprocess.CompletedProcess:
     """Run a git or gh command; raise RepoPRError with its stderr if it fails."""
     name = " ".join(cmd[:3] if cmd[0] == "gh" else cmd[:2])
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd)
-    except FileNotFoundError as exc:
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, **options)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
         raise RepoPRError(f"could not run {name}: {exc}") from exc
     if result.returncode != 0:
         # Some failures, such as those of a commit hook, are only explained on stdout.
@@ -51,8 +52,10 @@ def _repo_option(cfg: AutoLoopConfig) -> list[str]:
     return ["--repo", cfg.repo] if cfg.repo else []
 
 
-def _find_open_pr(cfg: AutoLoopConfig, branch: str, repo_dir: Path) -> str | None:
+def _find_open_pr(cfg: AutoLoopConfig, branch: str, repo_dir: Path, **options: Any) -> str | None:
     """Return the URL of the open pull request from *branch*, or None if there is none.
+
+    The *options*, such as a timeout, are for `subprocess.run`.
 
     Raises RepoPRError if GitHub's answer can't be read. Pull requests from a fork's branch of
     the same name don't count.
@@ -61,6 +64,7 @@ def _find_open_pr(cfg: AutoLoopConfig, branch: str, repo_dir: Path) -> str | Non
         ["gh", "pr", "list", *_repo_option(cfg), "--head", branch, "--state", "open"]
         + ["--json", "url,isCrossRepository"],
         repo_dir,
+        **options,
     )
     try:
         return next(

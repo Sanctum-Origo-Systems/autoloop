@@ -10,6 +10,7 @@ from pathlib import Path
 
 from autoloop.config import AutoLoopConfig, default_branch_ref
 from autoloop.redact import clean_output
+from autoloop.shell import run_command
 
 
 @dataclass
@@ -68,6 +69,8 @@ def run_claude(
     branch> (resolved from cfg, else detected in repo_dir) and passes it via
     --settings so allow/deny rules apply in untrusted worktrees.
 
+    On a timeout or a signal, everything that Claude started is ended too.
+
     Returns ClaudeResult(success=False) without raising on a timeout, and with the reason in
     `error` if the call failed: a non-zero exit, or `"is_error": true` in the response, which is
     how Claude reports a usage limit or a failed login. Falls back to success=True with zeroed
@@ -91,7 +94,7 @@ def run_claude(
         cmd.append(prompt)
 
         try:
-            result = subprocess.run(
+            result = run_command(
                 cmd,
                 cwd=repo_dir,
                 capture_output=True,

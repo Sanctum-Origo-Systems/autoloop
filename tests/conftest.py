@@ -12,8 +12,11 @@ from unittest.mock import patch
 
 import pytest
 
+from autoloop import claude_runner, edits, implement_issue
 from autoloop.config import RepoContext
+from autoloop.shell import run_command
 
+REAL_RUN = subprocess.run
 # Captured at import, before any test redirects HOME.
 REAL_HOME = Path.home()
 REAL_AUTOLOOP_DIR = REAL_HOME / ".autoloop"
@@ -123,6 +126,22 @@ def isolated_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch) -> Path
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
     return home
+
+
+@pytest.fixture(autouse=True)
+def replaced_run_replaces_run_command(monkeypatch) -> None:
+    """A test that replaces `subprocess.run` replaces `run_command` too.
+
+    Otherwise such a test would start the real `claude` or `git`.
+    """
+
+    def run(command, *, own_session=True, **kwargs):
+        if subprocess.run is REAL_RUN:
+            return run_command(command, own_session=own_session, **kwargs)
+        return subprocess.run(command, **kwargs)
+
+    for module in (claude_runner, edits, implement_issue):
+        monkeypatch.setattr(module, "run_command", run)
 
 
 @pytest.fixture()

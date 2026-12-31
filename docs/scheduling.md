@@ -48,6 +48,8 @@ WantedBy=timers.target
 
 If Claude or GitHub can't be reached, for example because your usage limit is reached, `autoloop implement` stops with exit code 1. systemd then shows the service as failed, and `journalctl --user -u myapp-implement` has the reason. You don't have to do anything: the issue stays `ready`, and the next run of the timer tries it again. After three such runs in a row, [the issue gets `needs-human`](how-it-works.md#if-claude-or-github-cant-be-reached).
 
+If you stop the service during a build, or it reaches `TimeoutStartSec`, the issue is `ready` again too. systemd then shows the exit code 143. See [If you stop a build](how-it-works.md#if-you-stop-a-build).
+
 Common frequencies:
 - Daily: `OnCalendar=*-*-* 00:00:00 UTC`
 - Every 6 hours: `OnCalendar=*-*-* 00/6:00:00 UTC`
