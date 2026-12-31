@@ -5633,6 +5633,56 @@ def test_long_private_output_is_safe_in_the_issue_comment(monkeypatch, tmp_path,
     assert "\n```\n" in block
 
 
+def test_changed_test_modules(monkeypatch, tmp_path):
+    """Test data, conftest.py, deleted files and old names are left out (#759)."""
+    moved = "".join(f"VALUE_{n} = {n}\n" for n in range(20))
+    base = {"tests/test_old.py": moved, "tests/test_gone.py": "x = 1\n", "tests/test_same.py": ""}
+    awkward = "tests/test_it's a ü.py"
+    repo = _seed_repo(
+        tmp_path,
+        monkeypatch,
+        {"tests/test_edited.py": "x = 1\n", **base},
+        {
+            "src/calc.py": CALC_SRC,
+            "src/test_calc.py": "",
+            "tests/test_edited.py": "x = 2\n",
+            awkward: "",
+            "tests/conftest.py": "",
+            "tests/data.json": "{}",
+            "tests/helpers.py": "",
+        },
+    )
+    subprocess.run(["git", "mv", "tests/test_old.py", "tests/test_new.py"], cwd=repo, check=True)
+    subprocess.run(["git", "rm", "-q", "tests/test_gone.py"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "move"], cwd=repo, check=True)
+    monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg())
+
+    files = implement_issue._changed_test_modules("feature", repo)
+
+    assert set(files) == {awkward, "tests/test_edited.py", "tests/test_new.py"}
+
+
+def test_mutation_gate_runs_the_changed_tests_first(monkeypatch, tmp_path, capsys):
+    repo = _seed_repo(
+        tmp_path,
+        monkeypatch,
+        {"README.md": "fixture\n"},
+        {"src/calc.py": CALC_SRC, "tests/test_calc.py": STRONG_CHECK},
+    )
+    cfg = _mutation_cfg(
+        verify_cmd=_python_cmd("tests/test_calc.py"),
+        mutation_targeted_cmd=f"{shlex.quote(sys.executable)} {{files}}",
+        mutation_threshold=80,
+    )
+    monkeypatch.setattr(implement_issue, "cfg", cfg)
+
+    report = mutation_gate("feature", "feature", repo)
+
+    killed = report.result.killed
+    assert killed > 0
+    assert f"The changed tests caught {killed} of {killed} mutants" in capsys.readouterr().out
+
+
 def test_run_changed_lines_stage_prints_counts_and_timed_out_mutants(monkeypatch, capsys):
     report = _report(survivors=[_survivor()], killed=3, timed_out=[_mutant()])
     monkeypatch.setattr(implement_issue, "cfg", _mutation_cfg())

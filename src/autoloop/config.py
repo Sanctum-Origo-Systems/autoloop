@@ -144,6 +144,7 @@ class AutoLoopConfig:
     implement_isolation: str = "worktree"
     mutation_mode: str = ""
     mutation_test_cmd: str = ""
+    mutation_targeted_cmd: str = ""
     mutation_max_mutants: int = 20
     mutation_timeout: int = 120
     mutation_threshold: int = 0
@@ -422,6 +423,14 @@ def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoL
         config.mutation_mode = mutation_mode
     if "test_cmd" in mutation:
         config.mutation_test_cmd = str(mutation["test_cmd"])
+    if "targeted_cmd" in mutation:
+        targeted_cmd = str(mutation["targeted_cmd"])
+        if targeted_cmd and "{files}" not in targeted_cmd:
+            raise ValueError(
+                "mutation.targeted_cmd must contain {files}, the place for the changed test "
+                f"files, got '{targeted_cmd}'"
+            )
+        config.mutation_targeted_cmd = targeted_cmd
     if "max_mutants" in mutation:
         config.mutation_max_mutants = int(mutation["max_mutants"])
     if "timeout" in mutation:

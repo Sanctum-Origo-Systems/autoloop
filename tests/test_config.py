@@ -479,6 +479,7 @@ def test_implement_isolation_invalid_raises(tmp_path, monkeypatch):
 MUTATION_FIELDS = (
     "mutation_mode",
     "mutation_test_cmd",
+    "mutation_targeted_cmd",
     "mutation_max_mutants",
     "mutation_timeout",
     "mutation_threshold",
@@ -637,9 +638,23 @@ def test_docs_describes_mutation_memory_limit():
         assert text in rows[0], text
 
 
+@pytest.mark.parametrize("command", ["", "pytest -q -x {files}"])
+def test_mutation_targeted_cmd(tmp_path, command):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text(f'repo = "acme-corp/widget"\n[mutation]\ntargeted_cmd = "{command}"\n')
+    assert load_config(toml_path).mutation_targeted_cmd == command
+
+
+def test_mutation_targeted_cmd_needs_files(tmp_path):
+    toml_path = tmp_path / "autoloop.toml"
+    toml_path.write_text('repo = "acme-corp/widget"\n[mutation]\ntargeted_cmd = "pytest -q"\n')
+    with pytest.raises(ValueError, match=r"mutation.targeted_cmd must contain \{files\}"):
+        load_config(toml_path)
+
+
 def test_docs_documents_mutation_keys():
     settings = (Path(__file__).parent.parent / "docs" / "settings.md").read_text()
-    for key in ("mode", "test_cmd", "max_mutants", "timeout", "threshold"):
+    for key in ("mode", "test_cmd", "targeted_cmd", "max_mutants", "timeout", "threshold"):
         assert f"`mutation.{key}`" in settings, key
 
 

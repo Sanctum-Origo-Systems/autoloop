@@ -1381,12 +1381,26 @@ def print_unmutated_output(output: str, hint: str) -> None:
         print(f"  {hint}")
 
 
+def _changed_test_modules(branch: str, repo_dir: Path | None) -> list[str]:
+    """Return the test files that *branch* adds, changes or renames, by their names on it.
+
+    Leaves out other files that match `test_pattern`, such as test data and `conftest.py`.
+    """
+    files = _changed_test_files(f"{default_branch_ref(cfg)}...{branch}", repo_dir)
+    return [
+        new
+        for _, new in files or []
+        if fnmatch.fnmatch(new, cfg.test_pattern) and is_collected_file(new)
+    ]
+
+
 def run_changed_lines_stage(branch: str, repo_dir: Path | None = None) -> MutationReport:
     """Mutate the lines changed on `branch`, run the tests on each mutant, print the outcome."""
     base = repo_dir or Path()
     diff = collect_diff(branch, repo_dir, cfg)
     mutants, skipped_files = generate_mutants(diff, base, cfg.test_pattern)
-    result = run_mutants(mutants, base, cfg)
+    changed_tests = _changed_test_modules(branch, repo_dir) if cfg.mutation_targeted_cmd else []
+    result = run_mutants(mutants, base, cfg, changed_tests)
     print(f"  Changed-lines mutation: {summarize_mutation_result(result)}")
     for mutant in result.timed_out:
         print(f"  Mutant timed out: {describe_mutant(mutant)}")

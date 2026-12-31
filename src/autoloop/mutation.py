@@ -7,6 +7,9 @@ mutant in place for its test run and restores the original bytes afterwards.
 With `mutation.workers` above 1, mutants run at the same time in temporary copies of the repo.
 Control runs first check that this gives the same results as running them one at a time.
 Mutants for which it might not are applied in the repo itself, one at a time.
+
+With `mutation.targeted_cmd`, the changed test files run first. They can only prove that a mutant
+is caught: without that, the full command decides, as it does without the setting.
 """
 
 from __future__ import annotations
@@ -347,6 +350,15 @@ def mutation_test_command(config: AutoLoopConfig) -> str:
     return config.mutation_test_cmd or config.verify_cmd
 
 
+def targeted_command(test_files: list[str], config: AutoLoopConfig) -> str:
+    """Return `mutation.targeted_cmd` for *test_files*, or "" if either is empty."""
+    if not test_files:
+        return ""
+    # A name that starts with - or @ would be read as an option.
+    paths = [f"./{file}" if file[0] in "-@" else file for file in test_files]
+    return config.mutation_targeted_cmd.replace("{files}", shlex.join(paths))
+
+
 def _run_tests(
     command: str,
     repo_dir: Path,
@@ -396,38 +408,44 @@ class _Outcome(Enum):
 
 
 def _run_mutant(
-    mutant: Mutant, repo_dir: Path, config: AutoLoopConfig, stop: threading.Event | None = None
-) -> _Outcome:
+    mutant: Mutant,
+    repo_dir: Path,
+    config: AutoLoopConfig,
+    stop: threading.Event | None = None,
+    targeted: str = "",
+) -> tuple[_Outcome, bool]:
     """Apply one mutant in `repo_dir`, run the tests, and restore the file.
+
+    The command `targeted` runs first, if there is one. The full command runs only if that
+    passes. Returns the outcome, and whether the full command ran.
 
     Raises CommandStopped, after restoring the file, if `stop` was set.
     """
+    limits = (repo_dir, config.mutation_timeout, config.mutation_memory_limit, stop)
+    ran_all = False
     target = _mutant_target(repo_dir, mutant.file)
     if target is None:
-        return _Outcome.ERRORED
+        return _Outcome.ERRORED, ran_all
     try:
         original = target.read_bytes()
     except OSError:
-        return _Outcome.ERRORED
+        return _Outcome.ERRORED, ran_all
     try:
         try:
             target.write_text(mutant.source, encoding="utf-8")
         except OSError:
-            return _Outcome.ERRORED
-        failed = _test_run_failed(
-            mutation_test_command(config),
-            repo_dir,
-            config.mutation_timeout,
-            config.mutation_memory_limit,
-            stop,
-        )
+            return _Outcome.ERRORED, ran_all
+        failed = bool(targeted) and _test_run_failed(targeted, *limits)
+        if not failed:
+            ran_all = True
+            failed = _test_run_failed(mutation_test_command(config), *limits)
     except subprocess.TimeoutExpired:
-        return _Outcome.TIMED_OUT
+        return _Outcome.TIMED_OUT, ran_all
     except MemoryLimitExceeded:
-        return _Outcome.OVER_MEMORY
+        return _Outcome.OVER_MEMORY, ran_all
     finally:
         target.write_bytes(original)
-    return _Outcome.KILLED if failed else _Outcome.SURVIVED
+    return (_Outcome.KILLED if failed else _Outcome.SURVIVED), ran_all
 
 
 # How much of the unmutated run's output is kept.
@@ -489,38 +507,52 @@ def _check_unmutated_run(
     timeout: int,
     memory_limit: int,
     timeout_setting: str = "mutation.timeout",
+    name: str = "the unmutated tests",
 ) -> UnmutatedRun:
-    """Run the tests once on the unmutated code. `timeout_setting` says where `timeout` is set."""
+    """Run the tests once on the unmutated code. `timeout_setting` says where `timeout` is set.
+
+    `name` is what messages call the tests.
+    """
     reason = hint = advice = ""
     started = time.monotonic()
     with tempfile.TemporaryFile(prefix="autoloop-output-") as output:
         try:
             result = _run_tests(command, repo_dir, timeout, memory_limit, output=output)
             if result.returncode != 0:
-                reason, hint = "the unmutated tests fail", _repeat_hint(command)
+                reason, hint = f"{name} fail", _repeat_hint(command)
         except subprocess.TimeoutExpired:
             unit = "second" if timeout == 1 else "seconds"
-            reason = (
-                f"the unmutated tests don't finish within {timeout} {unit} (`{timeout_setting}`)"
-            )
+            reason = f"{name} don't finish within {timeout} {unit} (`{timeout_setting}`)"
         except MemoryLimitExceeded:
-            reason = (
-                f"the unmutated tests use more than {memory_limit} MB (`mutation.memory_limit`)"
-            )
+            reason = f"{name} use more than {memory_limit} MB (`mutation.memory_limit`)"
             advice = MEMORY_ADVICE
         if reason:
             return UnmutatedRun(reason, output=_read_tail(output), hint=hint, advice=advice)
     peak = getattr(result, "peak_memory_mb", 0)
     if memory_limit > 0 and peak >= memory_limit * 0.9:
-        print(f"The unmutated tests used {peak} of {memory_limit} MB (`mutation.memory_limit`)")
+        print(f"{name.capitalize()} used {peak} of {memory_limit} MB (`mutation.memory_limit`)")
     elapsed = time.monotonic() - started
     if elapsed <= timeout / 2:
         return UnmutatedRun()
     suggested = math.ceil(elapsed * 3 / 10) * 10
     return UnmutatedRun(
-        warning=f"the unmutated tests took {elapsed:.1f} seconds, more than half of "
+        warning=f"{name} took {elapsed:.1f} seconds, more than half of "
         f"`{timeout_setting}` ({timeout}). Set `{timeout_setting}` to {suggested}."
     )
+
+
+def _passes_alone(targeted: str, folder: Path, config: AutoLoopConfig, name: str) -> bool:
+    """True if the command `targeted` passes on the unmutated code in `folder`. Prints why not.
+
+    `name` is what the message calls the tests.
+    """
+    limits = (config.mutation_timeout, config.mutation_memory_limit)
+    run = _check_unmutated_run(targeted, folder, *limits, name=name)
+    if not run.reason:
+        return True
+    print(f"Using only the full test command, because {run.reason}. The end of their output:")
+    print("\n".join(run.output.splitlines()[-5:]))
+    return False
 
 
 # A line of pytest's summary. Only the part in brackets of a test's name can contain spaces.
@@ -749,11 +781,11 @@ def _check_tests_notice_break(files: list[str], copy: Path, config: AutoLoopConf
 
 
 def _run_in_copies(
-    mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig, workers: int
-) -> list[_Outcome | None]:
+    mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig, workers: int, targeted: str
+) -> list[tuple[_Outcome, bool] | None]:
     """Run mutants at the same time, each worker in a copy of the repo.
 
-    Returns one outcome per mutant, or None if the mutant must run alone in `repo_dir`: the
+    Returns one result of `_run_mutant` per mutant, or None if it must run alone in `repo_dir`: the
     tests don't load its file only from the copies, or it timed out, perhaps only because other
     tests were running. Raises _OneWorkerNeeded, before any mutant runs, if a control fails.
     """
@@ -779,34 +811,40 @@ def _run_in_copies(
                 f"files from their own copy only: {unproven}"
             )
         _check_tests_notice_break(proven, copies[0], config)
+        # They passed in the repo, but may need a file that the copies don't have.
+        if targeted and not _passes_alone(
+            targeted, copies[0], config, "the changed tests in a copy of the repo"
+        ):
+            targeted = ""
 
         idle_copies: SimpleQueue[Path] = SimpleQueue()
         for copy in copies:
             idle_copies.put(copy)
 
-        def run(mutant: Mutant, stop: threading.Event) -> _Outcome:
+        def run(mutant: Mutant, stop: threading.Event) -> tuple[_Outcome, bool]:
             copy = idle_copies.get()  # never waits: there are as many copies as threads
             try:
-                return _run_mutant(mutant, copy, config, stop)
+                return _run_mutant(mutant, copy, config, stop, targeted)
             finally:
                 idle_copies.put(copy)
 
         indexes = [index for index, mutant in enumerate(mutants) if mutant.file in proven]
         results = _run_side_by_side(run, [mutants[index] for index in indexes], workers)
 
-    outcomes: list[_Outcome | None] = [None] * len(mutants)
-    for index, outcome in zip(indexes, results, strict=True):
-        if outcome is not _Outcome.TIMED_OUT:
-            outcomes[index] = outcome
-    return outcomes
+    kept: list[tuple[_Outcome, bool] | None] = [None] * len(mutants)
+    for index, result in zip(indexes, results, strict=True):
+        if result[0] is not _Outcome.TIMED_OUT:
+            kept[index] = result
+    return kept
 
 
 def _run_parallel_part(
-    mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig
-) -> list[_Outcome | None]:
+    mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig, targeted: str
+) -> list[tuple[_Outcome, bool] | None]:
     """Run the mutants that can safely run at the same time; print why if workers are left out.
 
-    Returns one outcome per mutant, or None if the mutant must still run alone in `repo_dir`.
+    Returns one result of `_run_mutant` per mutant, or None if it must still run alone in
+    `repo_dir`.
     """
     requested = config.mutation_workers
     if requested > 1 and mutants:
@@ -816,13 +854,18 @@ def _run_parallel_part(
             print(f"Using {workers} mutation {unit} instead of {requested}: {reason}")
         if workers > 1:
             try:
-                return _run_in_copies(mutants, repo_dir, config, workers)
+                return _run_in_copies(mutants, repo_dir, config, workers, targeted)
             except _OneWorkerNeeded as exc:
                 print(f"Using 1 mutation worker instead of {requested}: {exc}")
     return [None] * len(mutants)
 
 
-def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -> MutationResult:
+def run_mutants(
+    mutants: list[Mutant],
+    repo_dir: Path,
+    config: AutoLoopConfig,
+    changed_tests: list[str] | None = None,
+) -> MutationResult:
     """Run `mutation.test_cmd` (or `verify_cmd`) against each mutant and score the results.
 
     The command first runs on the unmutated code, and once more if it fails there. Unless it
@@ -831,6 +874,10 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
     Mutants stopped for memory are printed. A run longer than `mutation.timeout` seconds
     puts the mutant in `timed_out`: it is neither killed nor survived.
     Only the first `mutation.max_mutants` mutants run; the rest are reported as skipped.
+
+    With `mutation.targeted_cmd`, the test files `changed_tests` run first for each mutant. If
+    they fail, the mutant is killed, and the full command doesn't run. They are not used if they
+    don't pass on the unmutated code. The output says how many mutants they caught.
 
     With `mutation.workers` above 1, several mutants run at the same time in copies of the
     repo, if control runs show that this is safe. The result is the same as with one worker.
@@ -856,14 +903,27 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
         to_run = []
     if unmutated.warning:
         print(f"Warning: {unmutated.warning}")
+    targeted = ""
+    if to_run and config.mutation_targeted_cmd:
+        targeted = targeted_command(changed_tests or [], config)
+        if not targeted:
+            print("Using only the full test command, because no test file was added or changed")
+        elif not _passes_alone(targeted, repo_dir, config, "the changed tests alone"):
+            targeted = ""
+    # What the changed tests stopped, without the full command.
+    stopped_early = {_Outcome.KILLED: 0, _Outcome.OVER_MEMORY: 0, _Outcome.TIMED_OUT: 0}
+    full_runs = 0
     killed = 0
     survivors: list[Survivor] = []
     errored: list[Mutant] = []
     timed_out: list[Mutant] = []
-    parallel_outcomes = _run_parallel_part(to_run, repo_dir, config)
-    for mutant, outcome in zip(to_run, parallel_outcomes, strict=True):
-        if outcome is None:
-            outcome = _run_mutant(mutant, repo_dir, config)
+    parallel_results = _run_parallel_part(to_run, repo_dir, config, targeted)
+    for mutant, parallel_result in zip(to_run, parallel_results, strict=True):
+        outcome, ran_all = parallel_result or _run_mutant(mutant, repo_dir, config, None, targeted)
+        if ran_all:
+            full_runs += 1
+        elif outcome in stopped_early:
+            stopped_early[outcome] += 1
         if outcome is _Outcome.OVER_MEMORY:
             print(
                 f"Mutant stopped for memory (over {memory_limit} MB): "
@@ -877,6 +937,13 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
             survivors.append(Survivor(mutant.file, mutant.function, mutant.description))
         else:
             killed += 1
+    if targeted:
+        caught = stopped_early[_Outcome.KILLED] + stopped_early[_Outcome.OVER_MEMORY]
+        print(
+            f"The changed tests caught {caught} of {len(to_run)} mutants, "
+            f"{stopped_early[_Outcome.TIMED_OUT]} timed out in them, "
+            f"and {full_runs} needed the full test command"
+        )
     tested = killed + len(survivors)
     ran = tested + len(timed_out)
     if len(timed_out) >= 2 and len(timed_out) * 4 > ran:
