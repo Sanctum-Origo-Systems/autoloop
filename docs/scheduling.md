@@ -20,7 +20,8 @@ ExecStart=/home/user/.local/bin/autoloop triage
 
 # ~/.config/systemd/user/myapp-triage.timer
 [Timer]
-OnCalendar=*-*-* 00:00:00 UTC    # once daily at midnight
+# Once daily at midnight
+OnCalendar=*-*-* 00:00:00 UTC
 Persistent=true
 
 [Install]
@@ -39,7 +40,8 @@ TimeoutStartSec=14400
 
 # ~/.config/systemd/user/myapp-implement.timer
 [Timer]
-OnCalendar=*-*-* 02:00:00 UTC    # once daily at 2am
+# Once daily at 2am
+OnCalendar=*-*-* 02:00:00 UTC
 Persistent=true
 
 [Install]
@@ -66,7 +68,8 @@ MemoryMax=8G
 
 # ~/.config/systemd/user/myapp-run.timer
 [Timer]
-OnCalendar=*-*-* 00/6:00:00 UTC    # every 6 hours, if it isn't running
+# Every 6 hours, if it isn't running
+OnCalendar=*-*-* 00/6:00:00 UTC
 Persistent=true
 
 [Install]
