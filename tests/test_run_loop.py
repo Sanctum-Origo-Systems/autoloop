@@ -892,6 +892,17 @@ def test_second_ctrl_c_ends_the_agent(world, helpers, during):
     assert world.labels() == ({"ready"} if during == "build" else {"in-review"})
 
 
+def _is_tee_running(group: int) -> bool:
+    command = ["ps", "-A", "-o", "pgid=,stat=,comm="]
+    listed = subprocess.run(command, capture_output=True, text=True).stdout
+    rows = [line.split(None, 2) for line in listed.splitlines()]
+    return any(
+        int(row[0]) == group and not row[1].startswith("Z") and row[2].endswith("tee")
+        for row in rows
+        if len(row) == 3
+    )
+
+
 PIPELINE = {"tee": "| tee log.txt", "both": "2>&1 | tee log.txt"}
 
 
@@ -918,9 +929,9 @@ def test_ctrl_c_ends_the_program_that_reads_the_output(world, helpers, during, p
     world.started.append(proc)
     helpers.wait_ready("agent")
 
+    assert _is_tee_running(proc.pid)
     os.killpg(proc.pid, signal.SIGINT)
-    assert proc.wait(timeout=LONG) != 0  # the shell and `tee` have ended
-
+    _wait_for(lambda: not _is_tee_running(proc.pid), "The end of tee")
     helpers.stop()
     _wait_for(lambda: not (world.repo / ".autoloop.lock").exists(), "The end of the run")
     end = world.end()
