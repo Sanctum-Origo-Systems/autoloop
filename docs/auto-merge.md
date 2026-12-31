@@ -78,11 +78,12 @@ Needs you: 2
 |---|---|---|
 | `low` | All changed files are in `low_paths` | CI passed, and the last review of the newest commit passed |
 | `medium` | Neither low nor high | The same, and an [attack review](pull-requests.md#attack-risky-changes) passed for exactly this change |
-| `high` | A changed file is in `high_paths` or `protected_paths`, or the issue or the PR has one of the `high_labels` | Never |
+| `high` | A changed file is in `high_paths` or `protected_paths`, or the PR or an issue that it closes has one of the `high_labels` | Never |
 
 Everything else is `for the owner`, with the first reason. Paths are compared as in `protected_paths`: a file is in `docs/` if its path starts with that. A renamed file counts with its old and its new path.
 
-- **To hold a PR back,** put `needs-human` or one of your `auto_merge_block_labels` on it or on its issue. The reason names the label.
+- **CI has to run.** A skipped job counts as passed in the CI column, but at least one job other than `review-queue` must have run and passed. If your CI skips changes to docs, they are `for the owner`.
+- **To hold a PR back,** put `needs-human` or one of your `auto_merge_block_labels` on it or on an issue that it closes. The reason names the label.
 - **In doubt, it is `high`:** if autoloop didn't build the PR, it comes from a fork, it goes into another branch than the default one, it doesn't say `Closes #N` for its issue, it changes more than 100 files (GitHub lists only these), or GitHub's answer can't be read.
 - **An attack review runs only if `review.depth` is `"attack"` and the change looks risky.** To get one for another change, put the label `attack-review` on the PR and run `autoloop review-pr`.
 - **A new commit needs a new review.** Merging the default branch into the PR is a new commit too, but the attack review still counts if the change stayed the same.

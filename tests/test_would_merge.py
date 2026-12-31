@@ -5,6 +5,8 @@ These tests use real git repos with a local bare remote. GitHub and Claude are f
 
 import json
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -53,6 +55,8 @@ class World:
             "isCrossRepository": False,
         }
         self.issue_labels: list[str] = []
+        self.labels_of: dict[int, list[str]] = {}  # of one issue, by its number
+        self.issue_answer: dict | None = None
         self.state = "OPEN"
         self.change_answer = lambda files: files
         self.more_prs: list[dict] = []
@@ -133,7 +137,10 @@ class World:
         if call.startswith("pr checks"):
             return done(json.dumps(self.checks))
         if call.startswith("issue view"):
-            labels = [{"name": name} for name in self.issue_labels]
+            if self.issue_answer is not None:
+                return done(json.dumps(self.issue_answer))
+            names = self.labels_of.get(int(cmd[3]), self.issue_labels)
+            labels = [{"name": name} for name in names]
             return done(json.dumps({"title": "Fox", "body": "", "labels": labels}))
         if call.startswith("issue list"):
             return done(json.dumps([{"number": 1}] if "--label" in cmd else []))
@@ -207,12 +214,27 @@ def test_docs_only_change(fox):
         ([{"bucket": "pending", "name": "test", "link": ""}], "CI pending"),
         ([{"bucket": "fail", "name": "test", "link": ""}], "CI failing"),
         ([], "no checks"),
+        ([{"bucket": "skipping", "name": "cleanup", "link": ""}], "no CI job ran"),
+        (
+            [
+                {"bucket": "skipping", "name": "cleanup", "link": ""},
+                {"bucket": "skipping", "name": "auto-close-parent", "link": ""},
+                {"bucket": "pass", "name": "review-queue", "link": ""},
+            ],
+            "no CI job ran",
+        ),
     ],
 )
 def test_ci_has_to_pass(fox, checks, reason):
     fox.review()
     fox.checks = checks
     assert fox.says() == f"low, for the owner: {reason}"
+
+
+def test_skipped_job_next_to_one_that_passed(fox):
+    fox.review()
+    fox.checks.append({"bucket": "skipping", "name": "cleanup", "link": ""})
+    assert fox.says() == READY
 
 
 def test_one_file_outside_is_not_low(fox):
@@ -265,6 +287,16 @@ def test_failed_attack_holds_back_a_low_change_too(fox, result, reason):
     assert fox.says() == f"low, for the owner: {reason}"
 
 
+def test_last_attack_of_a_change_counts(fox):
+    fox.set_files(MEDIUM)
+    fox.review()
+    fox.attack(attack.INCOMPLETE)
+    fox.attack()
+    assert "would merge" in fox.says()
+    fox.attack(attack.FAULTS)
+    assert fox.says() == "medium, for the owner: the attack review found faults"
+
+
 @pytest.mark.parametrize(
     ("files", "reason"),
     [
@@ -293,6 +325,31 @@ def test_labels(fox, place, label, level):
         fox.pr["labels"] = [{"name": label}]
     where = "issue #7" if place == "issue" else "the pull request"
     assert fox.says() == f"{level}, for the owner: label `{label}` on {where}"
+
+
+@pytest.mark.parametrize("answer", [{}, {"labels": None}, {"labels": [{}]}])
+@pytest.mark.parametrize("is_listed", [False, True])
+def test_unknown_labels_of_the_issue(fox, answer, is_listed):
+    """`autoloop status` has the labels from its list of issues, if that has the issue."""
+    fox.review()
+    fox.issue_answer = {"title": "Fox", "body": ""} | answer
+    if is_listed and answer:
+        issues = [{"number": 7, **fox.issue_answer}]
+        cfg = fox.world.cfg
+        [row] = review_queue.build_open_rows(review_queue.list_open_prs(cfg), cfg, issues)
+        said = review_queue.describe_merge(row["merge"])
+    else:
+        said = fox.says()
+    assert said == "high, for the owner: the labels of issue #7 couldn't be read"
+
+
+def test_pull_request_that_closes_two_issues(fox):
+    fox.pr["body"] = "Closes #8\nCloses #7"
+    fox.review()
+    assert fox.says() == READY
+    for number in (7, 8):
+        fox.labels_of = {number: ["risky"]}
+        assert fox.says() == f"high, for the owner: label `risky` on issue #{number}"
 
 
 def test_file_moved_out_of_a_high_path(fox):
@@ -351,6 +408,13 @@ def test_no_changed_files(fox):
     _git(fox.world.author, "revert", "--no-edit", "HEAD")
     _git(fox.world.author, "push", "-q", "origin", BRANCH)
     assert fox.says() == "high, for the owner: GitHub listed 0 of 0 changed files"
+
+
+def test_copy_of_a_file_in_a_high_path(fox):
+    fox.review()
+    copy = {"status": "copied", "previous_filename": "src/auth/key.md"}
+    fox.change_answer = lambda files: [files[0] | copy]
+    assert fox.says() == "high, for the owner: it changes `src/auth/` (`merge.high_paths`)"
 
 
 def test_more_files_than_github_lists(fox):
@@ -464,6 +528,17 @@ def test_settings_come_from_the_default_branch(fox):
     fox.review()
     toml = fox.world.repo / "autoloop.toml"
     toml.write_text(toml.read_text().replace('"docs/"', '"docs/", "src/"'))
+    fox.set_files(MEDIUM)
+    assert fox.says().startswith("medium, ")
+
+
+def test_settings_do_not_come_from_the_branch_that_is_checked_out(fox):
+    """For example the pull request's own branch, with isolation turned off."""
+    repo = fox.world.repo
+    toml = repo / "autoloop.toml"
+    _git(repo, "checkout", "-q", "-b", BRANCH)
+    toml.write_text(toml.read_text().replace('"docs/"', '"docs/", "src/"'))
+    _git(repo, "commit", "-qam", "change the settings")
     fox.set_files(MEDIUM)
     assert fox.says().startswith("medium, ")
 
@@ -625,6 +700,23 @@ def test_log_has_a_line_per_change(fox):
         unreviewed | {"commit": second},
         {"pr": 7, "commit": second, "outcome": "merged"},
     ]
+
+
+def test_two_refreshes_at_once_log_one_line(fox, monkeypatch):
+    read = would_merge._last_entries
+
+    def read_slowly(file):
+        entries = read(file)
+        time.sleep(0.1)  # without the lock, the others read the log now too
+        return entries
+
+    monkeypatch.setattr(would_merge, "_last_entries", read_slowly)
+    cfg, ctx = fox.world.cfg, RepoContext(fox.world.repo)
+    prs = review_queue.list_open_prs(cfg)
+    rows = review_queue.build_open_rows(prs, cfg)
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda _: would_merge.log_statements(prs, rows, cfg, ctx), range(4)))
+    assert len(fox.log()) == 1
 
 
 def test_closed_and_opened_again(fox):

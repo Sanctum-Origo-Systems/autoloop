@@ -145,6 +145,7 @@ def fetch_ci_status(
     cfg: AutoLoopConfig,
     problems: list[str] | None = None,
     notes: list[str] | None = None,
+    passed: list[str] | None = None,
 ) -> str:
     """Return the state of a pull request's checks, as `gh pr checks` lists them.
 
@@ -152,6 +153,7 @@ def fetch_ci_status(
     without running a step), ``pending``, ``pass``. ``no checks`` means that there are none, and
     ``unknown`` that GitHub can't be asked. The reason for that is added to *problems*.
     A job whose steps can't be read counts as failed, and *notes* says so.
+    A skipped job counts as passed. *passed* gets the names of those that ran and passed.
 
     The ``review-queue`` job's own check run is excluded.
     """
@@ -170,6 +172,8 @@ def fetch_ci_status(
             problems.append(f"CI of PR #{pr_number}: {reason}")
         return "unknown"
     checks = [c for c in checks if c.get("name") != REVIEW_QUEUE_CHECK_NAME]
+    if passed is not None:
+        passed += [c.get("name", "") for c in checks if c.get("bucket") == "pass"]
     if not checks:
         return "no checks"
     failed = [c for c in checks if c.get("bucket") == "fail"]
@@ -325,10 +329,14 @@ def _sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+def parse_closes_numbers(body: str) -> list[int]:
+    """Return the issue number of every ``Closes #N`` in a PR *body*, each one once."""
+    return list(dict.fromkeys(int(number) for number in _CLOSES_RE.findall(body or "")))
+
+
 def parse_closes_number(body: str) -> int | None:
     """Return the issue number from the first ``Closes #N`` in a PR *body*, or ``None``."""
-    match = _CLOSES_RE.search(body or "")
-    return int(match.group(1)) if match else None
+    return next(iter(parse_closes_numbers(body)), None)
 
 
 def escape_cell(text: str) -> str:
@@ -344,6 +352,12 @@ def escape_cell(text: str) -> str:
 
 def _label_names(labels: list[dict] | None) -> set[str]:
     return {label.get("name", "") for label in labels or []}
+
+
+def _has_labels(issue: dict) -> bool:
+    """True if GitHub's answer says which labels the issue has, also if it has none."""
+    labels = issue.get("labels")
+    return isinstance(labels, list) and all(label.get("name") for label in labels)
 
 
 def priority_rank(pr_labels: set[str], issue_labels: set[str]) -> int:
@@ -431,19 +445,23 @@ def resolve_mergeable(
 def _fetch_issue_details(issue_number: int, cfg: AutoLoopConfig, problems: list[str]) -> dict:
     """Return ``{"body": str, "labels": set[str]}`` for an issue (empty on failure).
 
-    On a failure, ``is_read`` is False.
+    ``has_labels`` is False if the answer doesn't say which labels there are.
     """
     result = run_gh("issue", "view", str(issue_number), "--repo", cfg.repo, "--json", "body,labels")
     if result.returncode != 0:
         if not _is_missing(result):
             problems.append(f"issue #{issue_number}: {gh_error(result)}")
-        return {"body": "", "labels": set(), "is_read": False}
+        return {"body": "", "labels": set(), "has_labels": False}
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
         problems.append(f"issue #{issue_number}: {UNREADABLE}")
-        return {"body": "", "labels": set(), "is_read": False}
-    return {"body": data.get("body", "") or "", "labels": _label_names(data.get("labels"))}
+        return {"body": "", "labels": set(), "has_labels": False}
+    return {
+        "body": data.get("body", "") or "",
+        "labels": _label_names(data.get("labels")),
+        "has_labels": _has_labels(data),
+    }
 
 
 def _is_open(number: int, cfg: AutoLoopConfig, problems: list[str]) -> bool:
@@ -497,6 +515,7 @@ def build_open_rows(
         issue["number"]: {
             "body": issue.get("body") or "",
             "labels": _label_names(issue.get("labels")),
+            "has_labels": _has_labels(issue),
         }
         for issue in open_issues or []
     }
@@ -527,7 +546,8 @@ def build_open_rows(
         blocking = [d for d in deps if dep_is_open(d, unknown)]
 
         ci_notes: list[str] = []
-        ci = fetch_ci_status(number, cfg, unknown, ci_notes)
+        passed: list[str] = []
+        ci = fetch_ci_status(number, cfg, unknown, ci_notes, passed)
         notes = []
         if pr.get("isDraft"):
             state = "draft"
@@ -564,9 +584,10 @@ def build_open_rows(
             "unknown": unknown,
         }
         if judge:
-            row["merge"] = judge.judge(
-                pr, row, issue["labels"] if issue.get("is_read", True) else None
-            )
+            issues = {} if issue_number is None else {issue_number: issue}
+            for other in parse_closes_numbers(pr_body)[1:]:
+                issues[other] = known.get(other) or _fetch_issue_details(other, cfg, unknown)
+            row["merge"] = judge.judge(pr, row, issues, has_ci_run=bool(passed))
         return row
 
     with ThreadPoolExecutor(_PARALLEL_CALLS) as pool:

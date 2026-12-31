@@ -96,11 +96,12 @@ def _own_issue(pr: dict) -> int | None:
     return int(branch[1]) if branch and pr.get("isCrossRepository") is False else None
 
 
-def _find_label(names: list[str], pr: dict, issue: int | None, issue_labels: set[str]) -> str:
+def _find_label(names: list[str], pr: dict, issues: dict[int, dict]) -> str:
     """Return the first of these labels and where it is, or "". The case doesn't matter."""
     wanted = {name.casefold() for name in names}
-    pr_labels = {label["name"] for label in pr["labels"]}
-    for labels, place in ((pr_labels, "the pull request"), (issue_labels, f"issue #{issue}")):
+    places = {"the pull request": {label["name"] for label in pr["labels"]}}
+    places |= {f"issue #{number}": issue["labels"] for number, issue in issues.items()}
+    for place, labels in places.items():
         for name in sorted(labels):
             if name.casefold() in wanted:
                 return f"label `{name}` on {place}"
@@ -139,15 +140,17 @@ class Judge:
         result = run_gh("api", "user", "--jq", ".login")
         return result.stdout.strip().casefold() if result.returncode == 0 else ""
 
-    def judge(self, pr: dict, row: dict, issue_labels: set[str] | None) -> dict:
+    def judge(self, pr: dict, row: dict, issues: dict[int, dict], *, has_ci_run: bool) -> dict:
         """Return the level, the verdict and the first reason for it.
 
-        *row* is the pull request's row in the Review Queue. *issue_labels* is None if the labels
-        of the issue couldn't be read.
+        *row* is the pull request's row in the Review Queue, and *issues* are the ones that it
+        closes. *has_ci_run* is False if no CI job ran and passed: skipped ones test nothing.
         """
         try:
-            hold, level, reason = self._find_level(pr, row, issue_labels)
-            reason = hold or (reason if level == HIGH else self._find_obstacle(pr, row, level))
+            hold, level, reason = self._find_level(pr, row, issues)
+            if not hold and level != HIGH:
+                reason = self._find_obstacle(pr, row, level, has_ci_run)
+            reason = hold or reason
         except (KeyError, TypeError, AttributeError, ValueError):
             level, reason = HIGH, "GitHub's answer couldn't be read"
         if reason:
@@ -159,28 +162,25 @@ class Judge:
             reason = f"{passed}, and so did the attack review"
         return {"level": level, "verdict": WOULD_MERGE, "reason": reason}
 
-    def _find_level(
-        self, pr: dict, row: dict, issue_labels: set[str] | None
-    ) -> tuple[str, str, str]:
+    def _find_level(self, pr: dict, row: dict, issues: dict[int, dict]) -> tuple[str, str, str]:
         """Return the label that holds the pull request back or "", the level, and why it is high."""
-        rules, issue = self.rules, _own_issue(pr)
+        rules, own_issue = self.rules, _own_issue(pr)
         if rules is None:
             ref = default_branch_ref(self.cfg)
             return "", HIGH, f"there are no `[merge]` settings in `autoloop.toml` on {ref}"
-        holding = [impl.ALWAYS_BLOCKING_LABEL, *rules.auto_merge_block_labels]
-        linked = row["issue_number"]
-        hold = _find_label(holding, pr, linked, issue_labels or set())
+        hold = _find_label([impl.ALWAYS_BLOCKING_LABEL, *rules.auto_merge_block_labels], pr, issues)
         if pr["isCrossRepository"] is not False:
             return hold, HIGH, "it comes from a fork"
-        if issue is None:
+        if own_issue is None:
             return hold, HIGH, "autoloop didn't build it"
         if pr["baseRefName"] != default_branch_name(self.cfg):
             return hold, HIGH, "it doesn't go into the default branch"
-        if linked != issue:
-            return hold, HIGH, f"it doesn't say that it closes issue #{issue}"
-        if issue_labels is None:
-            return hold, HIGH, f"the labels of issue #{issue} couldn't be read"
-        if label := _find_label(rules.merge_high_labels, pr, issue, issue_labels):
+        if own_issue not in issues:
+            return hold, HIGH, f"it doesn't say that it closes issue #{own_issue}"
+        for number, issue in issues.items():
+            if not issue["has_labels"]:
+                return hold, HIGH, f"the labels of issue #{number} couldn't be read"
+        if label := _find_label(rules.merge_high_labels, pr, issues):
             return hold, HIGH, label
         level, reason = self._rate_files(pr, row)
         return hold, level, reason
@@ -212,7 +212,7 @@ class Judge:
         is_low = all(touches_protected_path([path], rules.merge_low_paths) for path in paths)
         return LOW if is_low else MEDIUM, ""
 
-    def _find_obstacle(self, pr: dict, row: dict, level: str) -> str:
+    def _find_obstacle(self, pr: dict, row: dict, level: str, has_ci_run: bool) -> str:
         """Return the first reason why a low or medium one can't be merged now, or ""."""
         if row["state"] == "draft":
             return "it is a draft"
@@ -220,6 +220,8 @@ class Judge:
             return row["notes"][0]
         if row["ci"] != "pass":
             return row["ci"] if row["ci"] == "no checks" else f"CI {row['ci']}"
+        if not has_ci_run:
+            return "no CI job ran"
         number, accounts = pr["number"], {self.account, attack.GITHUB_BOT} - {""}
         try:
             commit, change, attacks = _read_reviews(number, accounts, self.cfg)
