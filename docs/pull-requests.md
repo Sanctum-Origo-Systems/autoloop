@@ -85,25 +85,18 @@ Review such a pull request by hand, for example on GitHub.
 
 ## After a merge
 
-Two jobs in `.github/workflows/autoloop-cleanup.yml` run when a PR is merged, **also when it comes from a fork**:
+Two jobs in `.github/workflows/autoloop-cleanup.yml` run when a PR from a branch of your repo is merged:
 
 - `cleanup` removes autoloop's labels from the issues that the PR closes. A label that an issue doesn't have is ignored. Any other error fails the job.
 - `auto-close-parent` closes a parent issue once all its sub-issues are done.
 
 GitHub says which issues a PR closes, so `Fixes #12` works as well as `Closes #12`. It only links issues for PRs into the default branch. Issues in other repos are left alone.
 
-### Why the jobs use `pull_request_target`
+### After a merge from a fork
 
-GitHub gives `pull_request` runs from forks a read-only token, whatever `permissions:` says. On that event, the jobs couldn't change anything after a fork's PR was merged. `pull_request_target` runs the workflow file from your own repo, with a token that can write.
+Both jobs are skipped, because GitHub gives `pull_request` runs from forks a read-only token, whatever `permissions:` says. Clean up by hand after such a merge: take autoloop's labels, such as `in-progress`, off the issues that the PR closed, and close a parent issue if that was its last open sub-issue.
 
-That is only safe while nothing from the PR runs. In this workflow:
-
-- The jobs start only after someone with write access has merged the PR.
-- No job checks out the PR's code. `auto-close-parent` reads `autoloop.toml` from the default branch.
-- The PR's title, body and branch name are never put into a script. The jobs only use its number.
-- Each job has only the permissions it needs, and `review-queue` doesn't run on this event.
-
-**If you add a job to this file,** put `github.event_name != 'pull_request_target'` in its `if:`. Without it, the job also runs whenever a fork's PR is closed, merged or not, and its token may be able to write.
+GitHub has another event with a token that can write, `pull_request_target`, but blocks it in public repos by default. v0.31.0 and v0.32.0 used it, so the jobs never started there. Run `autoloop upgrade` to [change that](upgrading.md#the-steps).
 
 ## Did it work well?
 

@@ -176,8 +176,6 @@ def review_queue_paste(text: str, version: str) -> str:
     triggers = WORKFLOW_TEMPLATE[
         WORKFLOW_TEMPLATE.index("on:\n") : WORKFLOW_TEMPLATE.index("\npermissions:")
     ]
-    # The job doesn't use this event, and old jobs in the file might react to it.
-    triggers = triggers.replace("\n".join(_template_target_trigger()) + "\n", "")
     triggers = "\n".join(line for line in triggers.split("\n") if _strip_comment(line))
     job = _installed_as_in(text, _template_job(REVIEW_QUEUE_JOB), version)
     return f"{triggers}\n\njobs:\n{job}"
@@ -192,111 +190,51 @@ def _installed_as_in(text: str, job: str, version: str) -> str:
 
 # --- The event for merged pull requests ---
 
+# v0.31.0 and v0.32.0 ran these jobs on pull_request_target, which GitHub blocks in public repos.
 TARGET_EVENT = "pull_request_target"
 MERGED_PR_JOBS = ("cleanup", "auto-close-parent")
 NOT_ON_TARGET = f"if: github.event_name != '{TARGET_EVENT}'"
 
-# What `autoloop init` wrote before these jobs moved to pull_request_target. Only a job that is
-# still exactly like this is replaced.
-_OLD_FORK_CONDITION = (
-    "if: github.event_name != 'pull_request'"
-    " || github.event.pull_request.head.repo.full_name == github.repository"
+# What those versions wrote. Only a trigger or a job that is still exactly like this is replaced.
+_TARGET_TRIGGER = """\
+  pull_request_target:
+    # Only for cleanup and auto-close-parent. GitHub gives pull_request runs from forks a
+    # read-only token, but this event can write. That is safe only as long as no job here checks
+    # out the pull request's code, or puts its title, body or branch name into a script.
+    types: [closed]"""
+_TARGET_CONDITION = (
+    f"if: github.event_name == '{TARGET_EVENT}' && github.event.pull_request.merged == true"
 )
-_OLD_PERMISSIONS = """\
-permissions:
-  issues: write
-  contents: write
-  pull-requests: read"""
-_OLD_CLEANUP = """\
-  cleanup:
-    if: github.event.pull_request.merged == true
-    runs-on: ubuntu-latest
-    steps:
-      - name: Remove autoloop labels from linked issues
-        uses: actions/github-script@v7
-        with:
-          script: |
-            const labels = [
-              'ready', 'rejected', 'needs-decomposition',
-              'in-progress', 'in-review', 'needs-human',
-              'p0', 'p1', 'p2'
-            ];
-            const body = context.payload.pull_request.body || '';
-            const matches = body.match(/Closes #(\\d+)/g) || [];
-            for (const match of matches) {
-              const issueNumber = parseInt(match.replace('Closes #', ''));
-              for (const label of labels) {
-                try {
-                  await github.rest.issues.removeLabel({
-                    owner: context.repo.owner,
-                    repo: context.repo.repo,
-                    issue_number: issueNumber,
-                    name: label
-                  });
-                } catch (e) {}
-              }
-            }"""
-_OLD_CHECKOUT = """\
-      - name: Check out repository
-        uses: actions/checkout@v4
-"""
-_OLD_AUTO_CLOSE = f"""\
-  auto-close-parent:
-    if: github.event.pull_request.merged == true
-    runs-on: ubuntu-latest
-    steps:
-{_OLD_CHECKOUT}\
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-      - name: Install autoloop
-        run: pip install git+https://github.com/Sanctum-Origo-Systems/autoloop@main
-      - name: Auto-close parent issue
-        env:
-          GH_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
-        run: autoloop auto-close-parent "${{{{ github.event.pull_request.number }}}}\""""
-_OLD_JOBS = {
-    "cleanup": (_OLD_CLEANUP,),
-    # The first releases had no checkout step.
-    "auto-close-parent": (_OLD_AUTO_CLOSE, _OLD_AUTO_CLOSE.replace(_OLD_CHECKOUT, "")),
-}
+_TARGET_FORK_CONDITION = f"{NOT_ON_TARGET} && ({FORK_CONDITION.removeprefix('if: ')})"
+
+_CLOSED_TRIGGER = """\
+  pull_request:
+    types: [closed]"""
 _INSTALLED_REF = re.compile(rf"(?<={re.escape(AUTOLOOP_REPO)}@)[\w./-]+")
 
 
 def _triggers(lines: list[str]) -> dict[str, tuple[int, int]]:
     """Return the span of each event in the `on:` section."""
     sections = _spans(lines, 0, len(lines), -1)
-    if "on" not in sections:
+    start, end = sections.get("on", (0, 0))
+    if not _children(lines, start + 1, end, 0):
         raise ValueError("has no `on:` section that autoloop recognises")
-    start, end = sections["on"]
     return _spans(lines, start + 1, end, 0)
 
 
-def _template_target_trigger() -> list[str]:
-    """Return the lines of the pull_request_target trigger that `autoloop init` writes."""
-    lines = WORKFLOW_TEMPLATE.split("\n")
-    start, end = _triggers(lines)[TARGET_EVENT]
-    return lines[start:end]
+def _names_target_event(text: str) -> bool:
+    """Return True if some line of *text* that isn't a comment names pull_request_target."""
+    return any(re.search(rf"\b{TARGET_EVENT}\b", _strip_comment(x)) for x in text.split("\n"))
 
 
-def _runs_on_closed(lines: list[str], span: tuple[int, int]) -> bool:
-    """Return True if the trigger at *span* names the type `closed`."""
-    return any(re.search(r"\bclosed\b", _strip_comment(line)) for line in lines[slice(*span)])
-
-
-def _has_target_trigger(lines: list[str]) -> bool:
-    """Return True if the workflow runs when a pull request closes, on pull_request_target."""
-    span = _triggers(lines).get(TARGET_EVENT)
-    if span and not _runs_on_closed(lines, span):
-        raise ValueError(f"uses `{TARGET_EVENT}`, but not when a pull request is closed")
-    return span is not None
-
-
-def _names_target_event(job: Job) -> bool:
-    """Return True if the job's own `if:` already says what to do on pull_request_target."""
-    lines = (job.condition or "").split("\n")
-    return any(re.search(rf"\b{TARGET_EVENT}\b", _strip_comment(line)) for line in lines)
+def _skips_target_event(job: Job) -> bool:
+    """Return True if the job's own `if:` clearly keeps it off pull_request_target."""
+    code = re.sub(r"^\s*if:\s*(?:[>|]-?\s)?", "", _strip_comment(job.condition or ""))
+    inner = None  # Without what is in brackets, only the top level is left.
+    while code != inner:
+        code, inner = re.sub(r"\([^()]*\)", "", code), code
+    terms = [term.strip() for term in code.split("&&")]
+    return "||" not in code and NOT_ON_TARGET.removeprefix("if: ") in terms
 
 
 def runs_merged_pr_jobs(text: str) -> bool:
@@ -305,88 +243,101 @@ def runs_merged_pr_jobs(text: str) -> bool:
     return any(work.search(_strip_comment(line)) for line in text.split("\n"))
 
 
-def handles_merged_prs(text: str) -> bool:
-    """Return True if the workflow uses pull_request_target and every job's `if:` names it."""
-    lines = text.split("\n")
-    jobs = [find_job(text, name) for _, name, _ in _list_jobs(lines)[0]]
-    return _has_target_trigger(lines) and all(_names_target_event(job) for job in jobs)
-
-
-def _new_job(name: str, old: str) -> list[str]:
-    """Return the lines of the job that replaces *old*, installing the same autoloop."""
-    job = _template_job(name)
-    if ref := _INSTALLED_REF.search(old):
-        job = job.replace("autoloop@main", f"autoloop@{ref[0]}")
-    return job.split("\n")
+def _released_job(name: str) -> str:
+    """Return the job *name* of v0.31.0 and v0.32.0. Only its condition was different."""
+    lines = _template_job(name).split("\n")
+    after = next(n for n, line in enumerate(lines) if line.startswith("    runs-on:"))
+    return "\n".join([lines[0], f"    {_TARGET_CONDITION}", *lines[after:]])
 
 
 # The lines from the first number up to the second, and the ones to put there.
 _LineEdit = tuple[int, int, list[str]]
 
 
-def _trigger_edit(lines: list[str], names: list[str]) -> _LineEdit:
-    """Return the edit that adds the pull_request_target trigger to a workflow with jobs *names*.
+def _is_released_trigger(lines: list[str], span: tuple[int, int]) -> bool:
+    """Return True if the trigger at *span* is the pull_request_target one of those versions."""
+    indent = " " * _indent(lines[span[0]])
+    new = [indent + line[2:] for line in _TARGET_TRIGGER.split("\n")]
+    return [line.rstrip() for line in lines[slice(*span)]] == new
 
-    It takes the place of pull_request if the workflow only has the jobs that move.
+
+def _trigger_edit(lines: list[str], triggers: dict[str, tuple[int, int]]) -> _LineEdit | None:
+    """Return the edit that removes the pull_request_target trigger, or None if there is none.
+
+    The trigger becomes pull_request if the workflow doesn't have that yet.
     """
-    problem = "has a `pull_request` trigger that autoloop doesn't recognise"
-    span = _triggers(lines).get("pull_request")
-    if span is None:
-        raise ValueError(problem)
-    start, end = span
-    indent = _indent(lines[start])
-    # A filter such as `branches` would have to apply to the new event too.
-    if list(_spans(lines, start + 1, end, indent)) != ["types"] or not _runs_on_closed(lines, span):
-        raise ValueError(problem)
-    new = [" " * indent + line[2:] for line in _template_target_trigger()]
-    return start if set(names) <= set(MERGED_PR_JOBS) else end, end, new
+    target, span = triggers.get(TARGET_EVENT), triggers.get("pull_request")
+    if target:
+        if not _is_released_trigger(lines, target):
+            raise ValueError(f"has a `{TARGET_EVENT}` trigger that was edited")
+        if not span:
+            indent = " " * _indent(lines[target[0]])
+            return *target, [indent + line[2:] for line in _CLOSED_TRIGGER.split("\n")]
+    # With a filter such as `branches`, the jobs wouldn't run after every merge.
+    if (
+        not span
+        or list(_spans(lines, span[0] + 1, span[1], _indent(lines[span[0]]))) != ["types"]
+        or not any(re.search(r"\bclosed\b", _strip_comment(x)) for x in lines[slice(*span)])
+    ):
+        raise ValueError("has a `pull_request` trigger that autoloop doesn't recognise")
+    return (*target, []) if target else None
 
 
-def _job_edit(lines: list[str], name: str, job: Job, keys: dict[str, tuple[int, int]]) -> _LineEdit:
-    """Return the edit that moves the job to pull_request_target, or keeps it off that event."""
-    if name in MERGED_PR_JOBS:
+def _job_edit(lines: list[str], name: str, job: Job, has_target: bool) -> _LineEdit | None:
+    """Return the edit that makes the job independent of pull_request_target, or None.
+
+    *has_target* says whether the workflow has that trigger, so that any job could depend on it.
+    """
+    condition = _strip_comment(job.condition or "").strip()
+    keys = _spans(lines, job.start + 1, job.end, _indent(lines[job.start]))
+    if name in MERGED_PR_JOBS and (has_target or _names_target_event(condition)):
         end = max(end for _, end in keys.values())
         old = "\n".join(line.rstrip() for line in lines[job.start : end])
-        if _INSTALLED_REF.sub("main", old) not in _OLD_JOBS[name]:
+        unpinned = _INSTALLED_REF.sub("main", old)
+        if unpinned == _template_job(name):
+            return None
+        if unpinned != _released_job(name):
             raise ValueError(f"has a `{name}` job that was edited")
-        return job.start, end, _new_job(name, old)
-    if name == REVIEW_QUEUE_JOB and job.condition is None:
-        indent = " " * _indent(lines[job.first_key])
-        return job.first_key, job.first_key, [indent + NOT_ON_TARGET]
-    if name == REVIEW_QUEUE_JOB and _strip_comment(job.condition).strip() == _OLD_FORK_CONDITION:
+        new = _template_job(name)
+        if ref := _INSTALLED_REF.search(old):
+            new = new.replace("autoloop@main", f"autoloop@{ref[0]}")
+        return job.start, end, new.split("\n")
+    if name == REVIEW_QUEUE_JOB:
+        if condition in ("", FORK_CONDITION):
+            return None
         at = keys["if"][0]
-        new = lines[at].rstrip("\r").replace(_OLD_FORK_CONDITION, FORK_CONDITION)
-        return at, at + 1, [new]
-    raise ValueError(f"has a `{name}` job that could also run on `{TARGET_EVENT}`")
+        if condition == _TARGET_FORK_CONDITION:
+            line = lines[at].rstrip("\r").replace(_TARGET_FORK_CONDITION, FORK_CONDITION)
+            return at, at + 1, [line]
+        # `upgrade` added this if the step for forks was turned off.
+        if lines[at].strip() == NOT_ON_TARGET:
+            return at, at + 1, []
+    if has_target and not _skips_target_event(job):
+        raise ValueError(f"has a `{name}` job that could also run on `{TARGET_EVENT}`")
+    return None
 
 
 def move_merged_pr_jobs(text: str) -> str:
-    """Return *text* with the jobs for merged pull requests on pull_request_target.
+    """Return *text* with the jobs for merged pull requests on pull_request again.
 
-    No other job may react to that event, because its token can write even for a pull request from
-    a fork. Raises ValueError if that takes more than replacing what `autoloop init` wrote.
+    A workflow that doesn't use pull_request_target is returned as it is. Raises ValueError if it
+    takes more than replacing what `autoloop init` or `autoloop upgrade` wrote.
     """
+    if not _names_target_event(text):
+        return text
     lines = text.split("\n")
-    names = [name for _, name, _ in _list_jobs(lines)[0]]
-    edits: list[_LineEdit] = []
-    own_permissions = True
-    for name in names:
-        job = find_job(text, name)
-        keys = _spans(lines, job.start + 1, job.end, _indent(lines[job.start]))
-        moves = not _names_target_event(job)
-        if moves:
-            edits.append(_job_edit(lines, name, job, keys))
-        own_permissions &= "permissions" in keys or (moves and name in MERGED_PR_JOBS)
-    if not _has_target_trigger(lines):
-        edits.append(_trigger_edit(lines, names))
-    # A job without `permissions:` of its own depends on the ones at the top.
-    span = _spans(lines, 0, len(lines), -1).get("permissions")
-    if own_permissions and span:
-        if "\n".join(line.rstrip() for line in lines[slice(*span)]) == _OLD_PERMISSIONS:
-            new = next(x for x in WORKFLOW_TEMPLATE.split("\n") if x.startswith("permissions:"))
-            edits.append((*span, [new]))
+    triggers = _triggers(lines)
+    target = triggers.get(TARGET_EVENT)
+    jobs = {name: find_job(text, name) for _, name, _ in _list_jobs(lines)[0]}
+    if target and "pull_request" in triggers and not _is_released_trigger(lines, target):
+        work = [j for j in jobs.values() if runs_merged_pr_jobs("\n".join(lines[j.start : j.end]))]
+        if not any(_names_target_event(job.condition or "") for job in work):
+            return text  # The trigger is for a job of the repo, and these jobs don't need it.
+    edits = [_job_edit(lines, name, job, target is not None) for name, job in jobs.items()]
+    if target or any(edits):
+        edits.append(_trigger_edit(lines, triggers))
     ending = "\r" if "\r\n" in text else ""
-    for start, end, new in sorted(edits, reverse=True):
+    for start, end, new in sorted((edit for edit in edits if edit), reverse=True):
         lines[start:end] = [line + ending for line in new]
     return "\n".join(lines)
 
@@ -394,8 +345,7 @@ def move_merged_pr_jobs(text: str) -> str:
 def merged_pr_jobs_paste(text: str, version: str) -> str:
     """Return the trigger and the jobs to add by hand to the workflow *text*."""
     jobs = "\n\n".join(_template_job(name) for name in MERGED_PR_JOBS)
-    trigger = "\n".join(_template_target_trigger())
-    return f"on:\n{trigger}\n\njobs:\n{_installed_as_in(text, jobs, version)}"
+    return f"on:\n{_CLOSED_TRIGGER}\n\njobs:\n{_installed_as_in(text, jobs, version)}"
 
 
 # --- Version pins ---
@@ -464,14 +414,14 @@ class ForkCondition:
 
 @dataclass(frozen=True)
 class MergedPRJobs:
-    """Run the jobs for merged pull requests on pull_request_target."""
+    """Run the jobs for merged pull requests on pull_request, not on pull_request_target."""
 
     path: str = WORKFLOW_PATH
 
     @property
     def summary(self) -> tuple[str, ...]:
         jobs = " and ".join(MERGED_PR_JOBS)
-        return (f"run {jobs} on {TARGET_EVENT}, which can write for pull requests from forks",)
+        return (f"run {jobs} without {TARGET_EVENT}, which GitHub blocks in public repos",)
 
     def apply(self, root: Path) -> None:
         """Move the jobs."""
