@@ -377,6 +377,7 @@ def main():
             repo_dir: Target repository directory. Defaults to server's working directory.
         """
         from autoloop.config import load_config
+        from autoloop.running import list_running_builds, name_issues
 
         ctx = _make_context(repo_dir)
         parts = []
@@ -400,7 +401,10 @@ def main():
 
         lockfile = ctx.repo_dir / ".autoloop.lock"
         active = []
-        if lockfile.exists():
+        builds = list_running_builds(ctx)
+        if len(builds) > 1:
+            active.append(f"implementation of {name_issues(b['issue'] for b in builds)}")
+        elif builds or lockfile.exists():
             active.append("implementation")
         if _is_process_running("autoloop triage"):
             active.append("triage")

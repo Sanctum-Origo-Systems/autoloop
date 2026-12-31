@@ -10,7 +10,6 @@ import contextlib
 import fcntl
 import fnmatch
 import functools
-import hashlib
 import json
 import logging
 import os
@@ -37,6 +36,7 @@ from autoloop.config import (
     default_branch_name,
     default_branch_ref,
     load_config,
+    pin_default_branch,
 )
 from autoloop.context import resolve_section
 from autoloop.edits import (
@@ -68,6 +68,7 @@ from autoloop.integrity import (
     tests_in,
 )
 from autoloop.interrupt import Interrupted, exit_on_signals, seconds_left
+from autoloop.jev_log import append_line
 from autoloop.mutation import (
     Mutant,
     MutationResult,
@@ -104,8 +105,8 @@ from autoloop.review_queue import (
     refresh_review_queue,
     strip_markdown_code,
 )
-from autoloop.running import RunningBuild
-from autoloop.shell import run_command, run_shell
+from autoloop.running import RunningBuild, checkout_id
+from autoloop.shell import run_command, run_shell, wait_for_git_lock
 from autoloop.unfinished import (
     KEEP_FAILED_DAYS,
     clear_unfinished,
@@ -175,16 +176,20 @@ REVIEW_FAILURE_MARKER = "<!-- autoloop:review-pr-failed -->"
 # --- Worktree lifecycle helpers ---
 
 
-def ensure_worktree(ctx: RepoContext, branch: str) -> Path:
-    """Create a persistent worktree for *branch* under ctx.worktree_dir if it doesn't exist."""
+def ensure_worktree(ctx: RepoContext, branch: str, start: str = "") -> Path:
+    """Create a persistent worktree for *branch* under ctx.worktree_dir if it doesn't exist.
+
+    The branch then points to *start*, by default the default branch.
+    """
     wt_path = ctx.worktree_dir / branch
     if wt_path.exists():
         return wt_path
     ctx.worktree_dir.mkdir(parents=True, exist_ok=True)
     # On a signal, git gets the time to remove a half-made worktree, or its lock file in the other
     # calls like this one. Killed at once, it would leave them, and they block the next build.
-    run_command(
-        ["git", "worktree", "add", str(wt_path), "-B", branch, default_branch_ref(cfg)],
+    wait_for_git_lock(
+        run_command,
+        ["git", "worktree", "add", str(wt_path), "-B", branch, start or default_branch_ref(cfg)],
         own_session=False,
         cwd=ctx.repo_dir,
         check=True,
@@ -192,33 +197,39 @@ def ensure_worktree(ctx: RepoContext, branch: str) -> Path:
     return wt_path
 
 
-def reset_worktree_branch(worktree_path: Path, branch: str) -> None:
-    """Reset a worktree without unsaved work, and its branch, to the default branch."""
-    if work := unsaved_work(worktree_path, default_branch_ref(cfg)):
+def reset_worktree_branch(worktree_path: Path, branch: str, start: str = "") -> None:
+    """Reset a worktree without unsaved work, and its branch, to *start* or the default branch.
+
+    Builds pass a commit ID: `checkout -B` reads a ref twice, for the files and for the branch. If
+    a fetch moved it in between, the next commit would undo what was merged.
+    """
+    start = start or default_branch_ref(cfg)
+    if work := unsaved_work(worktree_path, start):
         raise UnsavedEditsError(f"{worktree_path} has {describe_unsaved(work)}")
     subprocess.run(["git", "reset", "--hard"], cwd=worktree_path, check=True)
     subprocess.run(["git", "clean", "-fd"], cwd=worktree_path, check=True)
-    subprocess.run(
-        ["git", "checkout", "-B", branch, default_branch_ref(cfg)],
+    wait_for_git_lock(
+        subprocess.run,
+        ["git", "checkout", "-B", branch, start],
         cwd=worktree_path,
         check=True,
     )
 
 
 def resolve_working_dir(
-    isolation: str, ctx: RepoContext, branch: str, dry_run: bool = False
+    isolation: str, ctx: RepoContext, branch: str, dry_run: bool = False, start: str = ""
 ) -> Path:
     """Return the working directory based on isolation mode.
 
-    When isolation is 'worktree', creates/reuses a worktree and resets the branch.
+    When isolation is 'worktree', creates/reuses a worktree and resets the branch to *start*.
     With dry_run, returns the worktree path without creating it or touching git.
     When isolation is 'off', returns Path.cwd().
     """
     if isolation == "worktree":
         if dry_run:
             return ctx.worktree_dir / branch
-        wt_path = ensure_worktree(ctx, branch)
-        reset_worktree_branch(wt_path, branch)
+        wt_path = ensure_worktree(ctx, branch, start)
+        reset_worktree_branch(wt_path, branch, start)
         return wt_path
     return Path.cwd()
 
@@ -584,10 +595,7 @@ def log_run(
         entry["auto_merge"] = auto_merge
     if attack is not None:
         entry["attack"] = attack
-    log_file = ctx.data_dir / "run_history.jsonl"
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_file, "a") as f:
-        f.write(json.dumps(entry) + "\n")
+    append_line(ctx.data_dir / "run_history.jsonl", entry)
 
 
 # --- Active session detection ---
@@ -800,6 +808,18 @@ PARKED_LABELS = frozenset({"needs-human", "needs-design", "external"})
 QUEUE_LIMIT = 1000
 
 
+def read_answer(result: subprocess.CompletedProcess, what: str, kind: type) -> list | dict:
+    """Return the JSON that `gh` printed. Raises SystemicError if there is no *kind* in it."""
+    try:
+        answer = json.loads(result.stdout)
+    except ValueError:
+        answer = None
+    if not isinstance(answer, kind):
+        text = clean_output(result.stdout or "").strip()[:200]
+        raise SystemicError(f"{what}: GitHub's answer can't be read: {text or 'it is empty'}")
+    return answer
+
+
 def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dict | None:
     """Pick the top ready issue, grouping sub-issues by parent.
 
@@ -824,10 +844,11 @@ def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dic
         capture_output=True,
         text=True,
     )
-    stop_if_failed(result, "The ready issues couldn't be read from GitHub")
+    what = "The ready issues couldn't be read from GitHub"
+    stop_if_failed(result, what)
     candidates = [
         issue
-        for issue in json.loads(result.stdout)
+        for issue in read_answer(result, what, list)
         if issue["number"] not in exclude
         and not PARKED_LABELS & {lbl["name"] for lbl in issue.get("labels", [])}
     ]
@@ -851,7 +872,7 @@ def get_issue_by_number(number: int) -> dict:
         text=True,
     )
     stop_if_failed(result, f"#{number}: could not fetch issue")
-    return json.loads(result.stdout)
+    return read_answer(result, f"#{number}: could not fetch issue", dict)
 
 
 def dependencies_met(issue: dict, timeout: float | None = None) -> bool:
@@ -880,7 +901,7 @@ def dependencies_met(issue: dict, timeout: float | None = None) -> bool:
                 (result.stderr or "").strip(),
             )
             return False
-        data = json.loads(result.stdout)
+        data = read_answer(result, f"Dependency #{dep_num} couldn't be read from GitHub", dict)
         state = (data.get("state") or "").lower()
         reason = (data.get("state_reason") or "").lower()
         if state != "closed" or reason != "completed":
@@ -1004,8 +1025,10 @@ def set_aside_earlier_build(branch: str, issue_number: int, repo_dir: Path | Non
     print(f"  Kept the earlier build of #{issue_number} as {name}")
 
 
-def make_room_for_build(wt_path: Path, branch: str, issue_number: int, repo_dir: Path) -> None:
-    """Save what is left in the worktree and on the branch that the next build will use.
+def make_room_for_build(
+    wt_path: Path, branch: str, issue_number: int, repo_dir: Path, start: str
+) -> None:
+    """Save what is left in the worktree and on the branch that the next build will reset to *start*.
 
     Uncommitted edits are committed to *branch*, which is then renamed. If they can't be
     committed, the worktree is moved aside. Raises BlockedWorktreeError if neither works. The
@@ -1020,7 +1043,7 @@ def make_room_for_build(wt_path: Path, branch: str, issue_number: int, repo_dir:
             raise BlockedWorktreeError(str(exc)) from exc
         try:
             message = WIP_MESSAGE if is_failed_build else LEFTOVER_MESSAGE
-            save_edits(wt_path, branch, message=message, reset_to=default_branch_ref(cfg))
+            save_edits(wt_path, branch, message=message, reset_to=start)
         except UnsavedEditsError as exc:
             aside, number = move_worktree_aside(wt_path, repo_dir)
             print(f"  Moved the edits of an earlier build to {aside}: {exc}")
@@ -1028,7 +1051,8 @@ def make_room_for_build(wt_path: Path, branch: str, issue_number: int, repo_dir:
         set_aside_earlier_build(branch, issue_number, repo_dir)
         if aside and get_branch_commit(branch, repo_dir):
             # The new build needs the name, and this branch has no commits of its own.
-            subprocess.run(
+            wait_for_git_lock(
+                subprocess.run,
                 ["git", "branch", "-m", branch, f"{branch}-unsaved-{number}"],
                 cwd=repo_dir,
                 check=True,
@@ -1062,7 +1086,8 @@ def create_branch(issue: dict, repo_dir: Path | None = None) -> str:
         capture_output=True,
     )
     # Without the second option, git overwrites ignored files that the remote's branch has.
-    options = ["--no-track", "--no-overwrite-ignore", "-B", branch, default_branch_ref(cfg)]
+    start = default_branch_ref(pin_default_branch(cfg, repo_dir))  # see `reset_worktree_branch`
+    options = ["--no-track", "--no-overwrite-ignore", "-B", branch, start]
     subprocess.run(["git", "checkout", *options], cwd=repo_dir, check=True)
     mark_unfinished(branch, issue["number"], repo_dir)
     return branch
@@ -1074,7 +1099,8 @@ def create_worktree_branch(issue: dict, ctx: RepoContext) -> tuple[str, Path]:
     Returns (branch, worktree_path). Raises BlockedWorktreeError if an old worktree is in the way.
     """
     branch = build_branch_name(issue)
-    make_room_for_build(ctx.worktree_dir / branch, branch, issue["number"], ctx.repo_dir)
+    start = default_branch_ref(pin_default_branch(cfg, ctx.repo_dir))  # one commit for all steps
+    make_room_for_build(ctx.worktree_dir / branch, branch, issue["number"], ctx.repo_dir, start)
     if not (ctx.worktree_dir / branch).exists():
         for folder, checked_out in list_worktrees(ctx):
             if checked_out == branch:  # git allows that in one folder only
@@ -1087,7 +1113,7 @@ def create_worktree_branch(issue: dict, ctx: RepoContext) -> tuple[str, Path]:
         cwd=ctx.repo_dir,
         capture_output=True,
     )
-    wt_path = resolve_working_dir(cfg.implement_isolation, ctx, branch)
+    wt_path = resolve_working_dir(cfg.implement_isolation, ctx, branch, start=start)
     mark_unfinished(branch, issue["number"], ctx.repo_dir)
     return branch, wt_path
 
@@ -1608,6 +1634,31 @@ def _not_committed_in_the_way(base: Path, paths: list[str], branch: str) -> list
     return list(dict.fromkeys(found))
 
 
+@contextmanager
+def mutation_turn(issue_type: str) -> Iterator[None]:
+    """Wait until no other build on this machine runs its mutation check.
+
+    The check can use all processor cores, and mutants that only time out for that reason count as
+    not tested. The turn ends with this process, also after `kill -9`.
+    """
+    if not cfg.test_pattern or issue_type in (cfg.test_gate_skip_types or []):
+        yield  # there is no check
+        return
+    with contextlib.ExitStack() as stack:
+        try:
+            folder = Path.home() / ".autoloop"
+            folder.mkdir(exist_ok=True)
+            lock = stack.enter_context(open(folder / "mutation-check.lock", "w"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                print("  Waiting for the mutation check of another build to end...")
+                fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError as exc:  # such as a read-only folder, or a network file system
+            print(f"  Can't make sure that no other mutation check is running, going on: {exc}")
+        yield
+
+
 def mutation_gate(
     branch: str, issue_type: str, repo_dir: Path | None = None
 ) -> MutationReport | None:
@@ -1823,8 +1874,7 @@ def _default_branch_folder(commit: str, ctx: RepoContext) -> Iterator[Path]:
         return
     # Clones of one repo share worktree_dir. The lock allows one run per clone, so a folder
     # with this name is left over from a run that was killed.
-    clone_id = hashlib.sha256(os.fsencode(ctx.repo_dir)).hexdigest()[:8]
-    path = ctx.worktree_dir.resolve() / f"default-branch-check-{clone_id}"
+    path = ctx.worktree_dir.resolve() / f"default-branch-check-{checkout_id(ctx.repo_dir)}"
     remove_temporary_worktree(ctx.repo_dir, path)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2208,7 +2258,10 @@ def check_automatic_fix(
         ]
         if _get_commit_sha(commit, repo_dir) is None:
             fetch.append(f"refs/heads/{branch}")
-        fetched = run_command(fetch, own_session=False, cwd=repo_dir, capture_output=True)
+        # If another build fetches right now, that is no reason to doubt the comparison.
+        fetched = wait_for_git_lock(
+            run_command, fetch, own_session=False, cwd=repo_dir, capture_output=True
+        )
         found = check_test_integrity(commit, repo_dir)
         if fetched.returncode != 0:
             reason = "git can't fetch the newest commits, so the comparison may be wrong"
@@ -2628,7 +2681,7 @@ def _drop_failed_branch(branch: str, repo_dir: Path | None) -> str:
     """
     kept = ""
     if has_no_own_commits(branch, default_branch_ref(cfg), repo_dir):
-        subprocess.run(["git", "branch", "-D", branch], cwd=repo_dir)
+        wait_for_git_lock(subprocess.run, ["git", "branch", "-D", branch], cwd=repo_dir)
     else:
         try:
             kept = get_branch_commit(branch, repo_dir)
@@ -2998,6 +3051,32 @@ def settle_interrupted_build(
     else:
         print(f"  The unfinished work is on the branch {branch} in {work_dir or Path.cwd()}")
         print("  The next build of the issue doesn't delete it.")
+
+
+def back_to_ready_command(number: int) -> str:
+    return shlex.join(_label_command(number, *BACK_TO_READY))
+
+
+def settle_killed_build(issue: dict, ctx: RepoContext) -> None:
+    """Label the issue of a build that was killed, so that it couldn't do this itself."""
+    number, branch = issue["number"], build_branch_name(issue)
+    try:
+        labels = {label["name"] for label in get_issue_by_number(number).get("labels", [])}
+        if "in-progress" not in labels:
+            return
+        has_pr = bool(_find_open_pr(cfg, branch, ctx.repo_dir))
+    except (SystemicError, RepoPRError) as exc:
+        print(f"  {clean_output(str(exc))}")
+        print(
+            f"  If #{number} is `in-progress` and has no pull request, run this to build it again:"
+        )
+        print(f"  {back_to_ready_command(number)}")
+        return
+    if has_pr:
+        clear_unfinished(branch, ctx.repo_dir)
+        label_in_review(number)
+    elif change_labels(number, *BACK_TO_READY):
+        print(f"  #{number} is `ready`. The unfinished work is on the branch {branch}.")
 
 
 def find_unblocked_issues() -> Iterator[dict]:
@@ -3559,7 +3638,8 @@ def implement_single_issue(
         if use_worktree:
             if ctx is None:
                 raise ValueError("implement.isolation = 'worktree' requires a RepoContext (ctx)")
-            subprocess.run(
+            wait_for_git_lock(
+                subprocess.run,
                 ["git", "fetch", "origin", default_branch_name(cfg)],
                 cwd=repo_dir,
                 capture_output=True,
@@ -3684,12 +3764,9 @@ def implement_single_issue(
                 continue
 
             try:
-                with phases.measure("mutation_check"):
-                    mutation_report = mutation_gate(
-                        branch,
-                        detect_issue_type(issue.get("body", ""), issue.get("title", "")),
-                        work_dir,
-                    )
+                issue_type = detect_issue_type(issue.get("body", ""), issue.get("title", ""))
+                with mutation_turn(issue_type), phases.measure("mutation_check"):
+                    mutation_report = mutation_gate(branch, issue_type, work_dir)
             except (RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as e:
                 gate_msg = f"Mutation gate error: {e}"
                 gate_report = getattr(e, "report", None)
@@ -3750,8 +3827,8 @@ def implement_single_issue(
             try:
                 push = ["git", "push", "-u", "origin", branch]
                 with phases.measure("push"):
-                    pushed = run_command(
-                        push, own_session=False, cwd=work_dir, capture_output=True, text=True
+                    pushed = wait_for_git_lock(
+                        run_command, push, own_session=False, cwd=work_dir, capture_output=True
                     )
                 phase_times = phases.so_far()
                 stop_if_failed(pushed, "The branch couldn't be pushed")
@@ -4093,6 +4170,8 @@ class BatchResult:
     # was no build, because a person has to act first.
     outcomes: dict[int, bool | None] = field(default_factory=dict)
     stopped: SystemicError | None = None  # the failed call that ended the batch
+    # The builds that such a call stopped. With `--max-parallel`, others can end normally.
+    stops: dict[int, SystemicError] = field(default_factory=dict)
 
 
 def prepare_builds(ctx: RepoContext, issue: int | None = None) -> None:
@@ -4106,6 +4185,42 @@ def prepare_builds(ctx: RepoContext, issue: int | None = None) -> None:
     run_prune(ctx)
 
 
+def next_issue(tried: Set[int], skipped: set[int]) -> dict | None:
+    """Return the top ready issue, or None. One that an open PR closes goes to *skipped*."""
+    while top_issue := get_top_ready_issue(exclude=tried | skipped):
+        number = top_issue["number"]
+        block_reason = open_pr_block_reason(number)
+        if block_reason is None:
+            return top_issue
+        print(f"#{number}: {block_reason}, skipping.")
+        skipped.add(number)
+    return None
+
+
+def limit_parallel(max_parallel: int) -> int:
+    """Return how many builds may run at the same time in this repo."""
+    if max_parallel > 1 and cfg.implement_isolation != "worktree":
+        print(
+            "Building one issue at a time: --max-parallel needs worktree isolation, and "
+            f'autoloop.toml has isolation = "{cfg.implement_isolation}".'
+        )
+        return 1
+    return max_parallel
+
+
+def has_living_builds(ctx: RepoContext) -> bool:
+    """Say so if builds of a killed run are still going. Nothing may be started or tidied up then.
+
+    The caller holds the lock.
+    """
+    from autoloop.parallel import find_living_builds
+
+    if living := find_living_builds(ctx):
+        print(f"An earlier run was killed, but its builds are still going: {living}.")
+        print("Nothing is started or tidied up until they have ended.")
+    return bool(living)
+
+
 def run_batch(
     ctx: RepoContext,
     max_issues: int,
@@ -4113,12 +4228,15 @@ def run_batch(
     auto_fix: bool = False,
     exclude: Set[int] = frozenset(),
     before_build: Callable[[int], bool] | None = None,
+    after_build: Callable[[int], None] | None = None,
+    max_parallel: int = 1,
     **options,
 ) -> BatchResult:
     """Build up to *max_issues* ready issues. The caller holds the lock.
 
     *before_build* gets the number of each issue right before its build. The batch ends if it
-    returns False. The *options* are for `implement_single_issue`.
+    returns False. The *options* are for `implement_single_issue`. With *max_parallel* above 1,
+    each build has a process of its own, and *after_build* gets the number when it has ended.
     """
     prepare_builds(ctx)
     # Each issue gets one attempt per run: a failed issue keeps its ready label, so
@@ -4127,18 +4245,21 @@ def run_batch(
     tried = result.outcomes
     # Issues left to an open PR; they count neither toward max_issues nor as failures.
     skipped = set(exclude)
-    while len(tried) < max_issues:
-        top_issue = get_top_ready_issue(exclude=tried.keys() | skipped)
+    if max_parallel > 1:
+        from autoloop.parallel import build_side_by_side
+
+        options |= {"require_design": require_design, "auto_fix": auto_fix}
+        result = build_side_by_side(
+            ctx, max_issues, max_parallel, skipped, before_build, after_build, options
+        )
+        tried = result.outcomes
+    while max_parallel == 1 and len(tried) < max_issues:
+        top_issue = next_issue(tried.keys(), skipped)
         if not top_issue:
             print("No more ready issues.")
             break
 
         number = top_issue["number"]
-        block_reason = open_pr_block_reason(number)
-        if block_reason is not None:
-            print(f"#{number}: {block_reason}, skipping.")
-            skipped.add(number)
-            continue
         if before_build and not before_build(number):
             break
         tried[number] = False
@@ -4149,7 +4270,7 @@ def run_batch(
             )
             tried[number] = None if _is_protected(top_issue) else is_built
         except SystemicError as exc:
-            result.stopped = exc
+            result.stopped = result.stops[number] = exc
             break
 
     _refresh_review_queue_safely()
@@ -4167,6 +4288,7 @@ def main(
     require_design=False,
     auto_fix=False,
     ignore_open_prs=False,
+    max_parallel=1,
 ):
     """Implement *issue*, or a batch of ready issues. *ignore_open_prs* only affects *issue*.
 
@@ -4195,6 +4317,8 @@ def main(
         if not acquire_lock(ctx.repo_dir):
             print("Another implementation is running. Exiting.")
             return
+        if has_living_builds(ctx):
+            return
 
         # Checked before the housekeeping below, which edits labels on GitHub: a blocked
         # --issue run must change nothing.
@@ -4212,7 +4336,8 @@ def main(
             )
             return
 
-        result = run_batch(ctx, max_issues, require_design=require_design, auto_fix=auto_fix)
+        options = {"require_design": require_design, "auto_fix": auto_fix}
+        result = run_batch(ctx, max_issues, max_parallel=limit_parallel(max_parallel), **options)
         if result.stopped:
             raise result.stopped
     finally:

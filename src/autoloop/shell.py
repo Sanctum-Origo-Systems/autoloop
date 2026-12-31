@@ -4,14 +4,18 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import functools
 import os
+import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 from autoloop.interrupt import exit_on_signals, signals_held
@@ -25,7 +29,16 @@ _PS_TIMEOUT_SECONDS = 10
 _GRACE_SECONDS = 3
 _KILL_SECONDS = 3
 
+# Another git needs a moment. If its lock file is still there after this time, nobody deletes it.
+_GIT_LOCK_SECONDS = 30
+_GIT_LOCKED = re.compile(
+    r"\.lock': File exists|(could not|cannot|unable to) lock |Another git process", re.IGNORECASE
+)
+
 _memory_warning_shown = False
+
+# Gets the PID of each command below, and whether it runs, right after its start and its end.
+on_command: Callable[[int, bool], None] | None = None
 
 
 class MemoryLimitExceeded(Exception):
@@ -157,6 +170,38 @@ def _end_found(proc: subprocess.Popen, grace: float) -> bool:
                     os.kill(pid, signal.SIGKILL if is_kill else signal.SIGTERM)
         time.sleep(0.05)
     return False
+
+
+def end_leftovers(commands: Mapping[int, float]) -> None:
+    """End commands, and all that they started, whose autoloop was killed.
+
+    *commands* has the PID of each one, and a time (`time.time()`) when it was running. A process
+    that started later only got the same PID, and isn't touched.
+    """
+    processes = _list_processes(_PS_TIMEOUT_SECONDS)
+    for pid, seen in commands.items():
+        if pid in processes and processes[pid].started <= seen + 1:  # `ps` can be off by one
+            kill = functools.partial(os.kill, pid, signal.SIGKILL)
+            _end_tree(SimpleNamespace(pid=pid, returncode=None, kill=kill), _GRACE_SECONDS)
+
+
+def is_group_running(group: int) -> bool:
+    """True if a process is left in the group of one that has ended, or if `ps` can't say."""
+    processes = _list_processes(_PS_TIMEOUT_SECONDS)
+    if group in processes:
+        return False  # a new process has this PID, and there is none before the group is empty
+    return not processes or any(p.group == group and p.is_running for p in processes.values())
+
+
+def wait_for_group(group: int, seconds: float) -> None:
+    """Wait until no process is left in the group of one that has ended. After *seconds*, end them."""
+    end = time.monotonic() + seconds
+    while is_group_running(group):
+        if time.monotonic() > end:
+            kill = functools.partial(os.kill, group, signal.SIGKILL)
+            _end_tree(SimpleNamespace(pid=group, returncode=None, kill=kill), _GRACE_SECONDS)
+            return
+        time.sleep(0.1)
 
 
 def _warn_memory_unreadable(reason: str) -> None:
@@ -299,6 +344,8 @@ def _run(
         try:
             with signals_held():  # or a process that just started would be lost
                 proc = subprocess.Popen(command, **kwargs)
+                if on_command:
+                    on_command(proc.pid, True)
             if memory_limit > 0:
                 stdout, stderr, peak_memory_mb = _communicate_within_memory(
                     proc, timeout, memory_limit, stop
@@ -316,6 +363,8 @@ def _run(
             if proc is not None:
                 with proc:  # closes its pipes and waits for it
                     pass
+                if on_command:
+                    on_command(proc.pid, False)
     result = ShellResult(command, proc.returncode, stdout, stderr)
     result.peak_memory_mb = peak_memory_mb
     return result
@@ -342,12 +391,22 @@ def own_sessions() -> Iterator[None]:
         subprocess.Popen = start
 
 
-def _pump(source: int, target: int) -> None:
+def _read_parts(source: int, prefix: bytes) -> Iterator[bytes]:
+    """Read *source* up to its end. With a *prefix*, in whole lines that start with it."""
+    if not prefix:
+        yield from iter(lambda: os.read(source, 65536), b"")
+        return
+    with open(source, "rb", closefd=False) as lines:
+        for line in lines:
+            yield prefix + line.removesuffix(b"\n") + b"\n"
+
+
+def _pump(source: int, target: int, prefix: bytes) -> None:
     """Copy *source* to *target* up to its end, and drop what can't be written."""
     # Signals have to interrupt what the main thread waits for.
     signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
     is_lost = False
-    while data := os.read(source, 65536):
+    for data in _read_parts(source, prefix):
         while data and not is_lost:
             try:
                 data = data[os.write(target, data) :]
@@ -357,12 +416,12 @@ def _pump(source: int, target: int) -> None:
 
 
 @contextmanager
-def safe_output() -> Iterator[None]:
+def safe_output(prefix: str = "") -> Iterator[None]:
     """Go on without output if nobody reads stdout or stderr any more, as after `tee` has ended.
 
     Meanwhile, this process and all that it starts write to pipes that stay open. A thread copies
     them to the real output. Otherwise a `print` would raise an exception, and a `git` that writes
-    a line would be ended by SIGPIPE.
+    a line would be ended by SIGPIPE. Each line gets the *prefix*.
     """
     sys.stdout.flush()
     sys.stderr.flush()
@@ -374,7 +433,8 @@ def safe_output() -> Iterator[None]:
         for number in numbers:
             os.dup2(sink, number)
         os.close(sink)
-        thread = threading.Thread(target=_pump, args=(source, real[0][1]), daemon=True)
+        args = (source, real[0][1], prefix.encode())
+        thread = threading.Thread(target=_pump, args=args, daemon=True)
         thread.start()
         kept.append((real, thread))
     try:
@@ -420,6 +480,45 @@ def run_command(
     )
     if check:
         result.check_returncode()
+    return result
+
+
+def wait_for_git_lock(
+    run: Callable[..., subprocess.CompletedProcess],
+    command: list[str],
+    *,
+    check: bool = False,
+    **kwargs: Any,
+) -> subprocess.CompletedProcess:
+    """`run(command, **kwargs)`, again for some time while another git holds a lock file.
+
+    Builds that run side by side share one `.git` folder. For most of its files, git doesn't wait
+    itself. *run* is `subprocess.run` or `run_command`.
+    """
+    is_shown = not kwargs.get("capture_output")
+    env = {**(kwargs.pop("env", None) or os.environ), "LANGUAGE": "en"}  # to know the message
+    kwargs = {"text": True, **kwargs, "env": env}
+    end = time.monotonic() + _GIT_LOCK_SECONDS
+    while True:
+        if is_shown:
+            # Not a pipe: a process that a hook left in the background would keep it open.
+            with tempfile.TemporaryFile() as file:
+                result = run(command, **kwargs, stderr=file)
+                file.seek(0)
+                errors = file.read()
+        else:
+            result = run(command, **kwargs)
+            errors = getattr(result, "stderr", None) or ""
+        if isinstance(errors, bytes):
+            errors = errors.decode(errors="replace")
+        is_locked = result.returncode != 0 and _GIT_LOCKED.search(errors)
+        if not is_locked or time.monotonic() > end:
+            break
+        time.sleep(0.2)
+    if is_shown and errors:
+        print(errors, end="", file=sys.stderr, flush=True)
+    if check and result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, command, result.stdout, errors)
     return result
 
 

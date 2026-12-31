@@ -678,7 +678,7 @@ def test_settling_does_not_hang(world, helpers, monkeypatch, call):
     world.set_issues(_issue(1, "", "in-progress"))
     monkeypatch.setattr(impl, "cfg", AutoLoopConfig(repo="acme-corp/widget"))
     this = run_loop._Run(RepoContext(world.repo), impl.cfg, {})
-    this.unsettled = 1
+    this.unsettled = {1}
     helpers.pause_gh("before", call)
     with pytest.raises(SystemicError):
         this.settle()
@@ -1262,6 +1262,20 @@ def test_waiting_for_a_claude_code_session(world, monkeypatch, capsys):
     assert capsys.readouterr().out.count("Waiting for the Claude Code session in ") == 1
 
 
+def test_builds_of_which_two_were_stopped(monkeypatch, tmp_path):
+    """The one whose pull request is open isn't built again, even if it is still `ready`."""
+    stops = {1: impl.ReviewUnfinishedError("PR #101 is open"), 2: SystemicError("no answer")}
+    result = impl.BatchResult({1: False, 2: False, 3: True}, stops[1], stops)
+    monkeypatch.setattr(impl, "run_batch", lambda *args, **options: result)
+    done = subprocess.CompletedProcess([], 0, "", "")
+    monkeypatch.setattr(run_loop, "run_command", lambda *args, **options: done)
+    this = run_loop._Run(RepoContext(tmp_path), AutoLoopConfig(default_branch="main"), {}, 3)
+    this.built = {2}
+    this.build(set(), is_retry=False)
+    assert this.built == {1, 3}
+    assert this.unsettled == {1, 2}
+
+
 def test_times_of_the_retries():
     assert run_loop.GITHUB_SECONDS + run_loop.STOP_POLL_SECONDS < 60
     assert run_loop.RETRY_SECONDS == (5 * 60, 15 * 60, 60 * 60)
@@ -1281,8 +1295,9 @@ def test_options_are_passed_on(monkeypatch, tmp_path):
     monkeypatch.setattr(run_loop, "run", run)
     monkeypatch.chdir(tmp_path)
     argv = ["autoloop", "run", "--auto-fix", "--require-design", "--max-pr-review-rounds", "5"]
+    argv += ["--max-parallel", "2"]
     monkeypatch.setattr("sys.argv", argv)
     with pytest.raises(SystemExit) as ended:
         main()
     assert ended.value.code == 1
-    assert seen == {"auto_fix": True, "require_design": True, "rounds": 5}
+    assert seen == {"auto_fix": True, "require_design": True, "rounds": 5, "max_parallel": 2}

@@ -29,7 +29,7 @@ from autoloop.claude_runner import ClaudeResult
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_branch_name
 from autoloop.phases import PhaseTimes
 from autoloop.redact import clean_output, code_block, publishable
-from autoloop.shell import run_command
+from autoloop.shell import run_command, wait_for_git_lock
 
 LABEL = "attack-review"
 GITHUB_BOT = "github-actions[bot]"
@@ -322,8 +322,16 @@ def _git(cwd: Path, *args: str, own_session: bool = True, **options) -> bytes:
     # Without LFS files: the copy has no remote to load them from.
     env = {**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"}
     command = ["git", *args]
-    result = run_command(
-        command, cwd=cwd, env=env, own_session=own_session, capture_output=True, **options
+    # Two builds at a time fetch into the same repo.
+    result = wait_for_git_lock(
+        run_command,
+        command,
+        cwd=cwd,
+        env=env,
+        own_session=own_session,
+        capture_output=True,
+        text=False,
+        **options,
     )
     if result.returncode != 0:
         reason = clean_output(result.stderr.decode(errors="replace")).strip()[-1000:]

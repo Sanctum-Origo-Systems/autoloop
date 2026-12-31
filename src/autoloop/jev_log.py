@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import re
 import subprocess
@@ -43,6 +45,15 @@ def applied_bands(point: str, jev_call: dict, cfg: AutoLoopConfig) -> dict:
     return bands
 
 
+def append_line(log_file: Path, entry: dict) -> None:
+    """Append *entry* as one line of JSON, also if another process does the same right now."""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(log_file, "ab", buffering=0) as f:
+        with contextlib.suppress(OSError):  # not every network file system can do it
+            fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(entry).encode() + b"\n")
+
+
 def log_decision(record: dict, ctx: RepoContext, cfg: AutoLoopConfig | None = None) -> None:
     """Append one decision record. With cfg, jev_call also gets the band each probability used."""
     missing = [k for k in REQUIRED_KEYS if k not in record]
@@ -53,10 +64,7 @@ def log_decision(record: dict, ctx: RepoContext, cfg: AutoLoopConfig | None = No
         bands = applied_bands(record["point"], jev_call, cfg)
         if bands:
             record = {**record, "jev_call": {**jev_call, "band": bands}}
-    log_file = decisions_path(ctx)
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_file, "a") as f:
-        f.write(json.dumps(record) + "\n")
+    append_line(decisions_path(ctx), record)
 
 
 def _read_jsonl(log_file: Path) -> list[dict]:

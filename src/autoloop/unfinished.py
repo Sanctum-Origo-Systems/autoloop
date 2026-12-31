@@ -9,6 +9,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+from autoloop.shell import wait_for_git_lock
 from autoloop.unsaved import GitUnclearError
 
 # prune deletes the commits of a failed build this many days after the last one was made, if the
@@ -17,9 +18,8 @@ KEEP_FAILED_DAYS = 30
 
 
 def _git(args: list[str], cwd: Path | None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        ["git", *args], capture_output=True, encoding="utf-8", errors="surrogateescape", cwd=cwd
-    )
+    how = {"capture_output": True, "encoding": "utf-8", "errors": "surrogateescape"}
+    return wait_for_git_lock(subprocess.run, ["git", *args], cwd=cwd, **how)
 
 
 def _read(args: list[str], cwd: Path | None) -> str:
@@ -92,7 +92,8 @@ def set_aside(branch: str, label: str, repo_dir: Path | None) -> str:
         if not found:
             break
     # A rename also works while the branch is checked out in a worktree.
-    subprocess.run(["git", "branch", "-m", branch, name], cwd=repo_dir, check=True)
+    rename = ["git", "branch", "-m", branch, name]
+    wait_for_git_lock(subprocess.run, rename, cwd=repo_dir, check=True)
     if get_branch_commit(name, repo_dir) != commit:
         raise GitUnclearError(f"{branch} was renamed, but {name} doesn't have its last commit")
     return name

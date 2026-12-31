@@ -22,6 +22,7 @@ from autoloop.config import QUESTION_LABEL, REVIEW_QUEUE_LABEL
 from autoloop.create_issue import build_issue_body
 from autoloop.implement_issue import detect_issue_type, parse_spec_references, read_conventions
 from autoloop.integrity import _span
+from autoloop.jev_log import append_line
 from autoloop.redact import publishable
 from autoloop.review_queue import (
     _DEPENDS_ON_RE,
@@ -816,10 +817,7 @@ def log_run(
     }
     if issues_triaged:
         entry["issues_triaged"] = issues_triaged
-    log_file = data_dir / "run_history.jsonl"
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_file, "a") as f:
-        f.write(json.dumps(entry) + "\n")
+    append_line(data_dir / "run_history.jsonl", entry)
 
 
 # --- Jev shadow-mode helpers ---

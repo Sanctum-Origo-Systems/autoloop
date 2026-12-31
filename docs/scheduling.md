@@ -80,6 +80,8 @@ WantedBy=timers.target
 - **After `autoloop run --stop`, the timer starts it again** at the next scheduled time. To keep it off, turn off the timer too: `systemctl --user disable --now myapp-run.timer`. To go on, use `enable --now`.
 - **Triage keeps its own timer.** `run` builds what is `ready`, and doesn't triage.
 
+`--max-parallel 2` also works with both kinds of timers. On a small server, leave it out: see [when to stay at 1](how-it-works.md#build-several-issues-at-the-same-time).
+
 ### Turn the timers on
 
 Common frequencies:
