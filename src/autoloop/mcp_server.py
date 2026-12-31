@@ -356,11 +356,13 @@ def main():
             return f"Review of PR #{pr_number} completed but returned invalid output: {snippet}"
 
         status = "passed" if data.get("success") else "failed"
+        is_skipped = data.get("attack") == "not-needed"
+        note = " Nothing was attacked, because no risk was recognized." if is_skipped else ""
         cost = data.get("cost_usd", 0)
         inp = data.get("input_tokens", 0)
         out = data.get("output_tokens", 0)
         return (
-            f"Review {status} for PR #{pr_number}. "
+            f"Review {status} for PR #{pr_number}.{note} "
             f"Cost: ${cost:.2f}, tokens: {inp:,} input / {out:,} output."
         )
 

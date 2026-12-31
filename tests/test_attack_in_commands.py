@@ -369,14 +369,95 @@ def test_depth_option(attacked, monkeypatch, capsys, setting, option, expected):
     assert json.loads(capsys.readouterr().out)["success"] is (expected == "basic")
 
 
+NOT_ATTACKED = "not attacked, because no risk was recognized in the change"
+
+
 def test_not_risky_says_so(reviewed, monkeypatch, capsys):
     monkeypatch.setattr(attack, "find_risks", lambda *args: {})
-    assert reviewed.review()["success"] is True
-    assert "no risk recognized. To run it anyway, add the label" in capsys.readouterr().err
-    assert len(reviewed.comments) == 1
+
+    result = reviewed.review()
+
+    assert (result["success"], result["attack"]) == (True, "not-needed")
+    said = capsys.readouterr().err
+    assert f"Attack review: {NOT_ATTACKED}. To attack it anyway, run `autoloop review-pr 7" in said
+    assert "attack passed" not in said and "review: passed" not in said
+    [comment] = reviewed.comments
+    assert "attack" not in comment["body"].lower()
+
+
+def test_build_says_that_it_did_not_attack(risky, merges, monkeypatch, capsys):
+    monkeypatch.setattr(attack, "find_risks", lambda *args: {})
+    _build(risky)
+    assert f"Attack review: {NOT_ATTACKED}\n" in capsys.readouterr().out
+    assert (risky.prompts, len(merges), _comments(risky)) == ([], 1, [])
+
+
+def _type(world, monkeypatch, *options) -> int:
+    """Run `autoloop review-pr 7` with *options*, and return the exit code."""
+    world.cfg.implement_isolation = "off"
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr("autoloop.config.load_config", lambda: world.cfg)
+    monkeypatch.setattr(implement_issue, "detect_active_claude_session", lambda folder: False)
+    monkeypatch.setattr(implement_issue, "verify_implementation", lambda *a, **kw: (True, ""))
+    monkeypatch.setattr("sys.argv", ["autoloop", "review-pr", "7", *options])
+    try:
+        main()
+    except SystemExit as exc:
+        return exc.code
+    return 0
+
+
+@pytest.mark.parametrize("setting", ["basic", "attack"])
+@pytest.mark.parametrize(
+    ("text", "code", "shown"),
+    [
+        (answer(), 0, "passed"),
+        (answer(finding(harm="damaged-data", met="rarely")), 1, "faults"),
+        (answer(finding(harm="crash", met="rarely")), 0, "passed"),
+        ("unreadable", 1, "incomplete"),
+    ],
+)
+def test_depth_on_the_command_line_always_attacks(
+    attacked, monkeypatch, capsys, setting, text, code, shown
+):
+    monkeypatch.setattr(attack, "find_risks", lambda *args: {})
+    attacked.cfg.review_depth = setting
+    attacked.answers = [said(json.dumps({"approved": True})), said(text)]
+
+    assert _type(attacked, monkeypatch, "--depth", "attack") == code
+
+    assert len(attacked.prompts) == 2
+    assert f"Attack review: {shown}. See the comments" in capsys.readouterr().err
+    assert f"result={shown} " in attacked.comments[-1]["body"].split("\n")[0]
+    assert attacked.labels == ({"needs-human"} if code else set())
+
+
+def test_pull_request_without_a_change_cannot_be_attacked(attacked, monkeypatch, capsys):
+    attacked.edit("if is_old is not None:", "if is_old:")
+    attacked.answers = [said(json.dumps({"approved": True}))]
+    assert _type(attacked, monkeypatch, "--depth", "attack") == 1
+    err = capsys.readouterr().err
+    assert "Attack review: not attacked, because the pull request changes nothing" in err
+
+
+def test_result_of_an_earlier_attack_says_so(reviewed, capsys):
+    reviewed.review(answer())
+    assert "passed. See the comments" in capsys.readouterr().err
+    reviewed.review()
+    assert "passed, by an earlier attack on the same change. See" in capsys.readouterr().err
 
 
 # --- MCP server ---
+
+
+@pytest.mark.parametrize("extra", ["", ', "attack": "not-needed"'])
+def test_mcp_server_says_if_nothing_was_attacked(mcp_tools, tmp_path, monkeypatch, extra):
+    done = SimpleNamespace(returncode=0, stdout=f'{{"success": true{extra}}}', stderr="")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: done)
+    (tmp_path / "autoloop.toml").write_text('repo = "example-org/fox"\n')
+    text = asyncio.run(mcp_tools["autoloop_review_pr"](pr_number=7, repo_dir=str(tmp_path)))
+    assert text.startswith("Review passed for PR #7.")
+    assert ("Nothing was attacked" in text) is bool(extra)
 
 
 @pytest.mark.parametrize(("depth", "expected"), [("basic", 100), ("attack", 130)])
