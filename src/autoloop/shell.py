@@ -10,6 +10,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -182,6 +183,25 @@ def end_leftovers(commands: Mapping[int, float]) -> None:
         if pid in processes and processes[pid].started <= seen + 1:  # `ps` can be off by one
             kill = functools.partial(os.kill, pid, signal.SIGKILL)
             _end_tree(SimpleNamespace(pid=pid, returncode=None, kill=kill), _GRACE_SECONDS)
+
+
+def wait_for_group(group: int, seconds: float) -> bool:
+    """Wait until no process is left in the group of a process that has just ended.
+
+    After *seconds*, end them. Returns whether they ended by themselves.
+    """
+    end = time.monotonic() + seconds
+    while processes := _list_processes(_PS_TIMEOUT_SECONDS):
+        # A process with this PID is a new one, and there is none before the group is empty.
+        is_reused = group in processes
+        if is_reused or not any(p.group == group and p.is_running for p in processes.values()):
+            return True
+        if time.monotonic() > end:
+            kill = functools.partial(os.kill, group, signal.SIGKILL)
+            _end_tree(SimpleNamespace(pid=group, returncode=None, kill=kill), _GRACE_SECONDS)
+            break
+        time.sleep(0.1)
+    return False
 
 
 def _warn_memory_unreadable(reason: str) -> None:
@@ -476,14 +496,19 @@ def wait_for_git_lock(
     itself. *run* is `subprocess.run` or `run_command`.
     """
     is_shown = not kwargs.get("capture_output")
-    if is_shown:
-        kwargs |= {"stderr": subprocess.PIPE}
     env = {**(kwargs.pop("env", None) or os.environ), "LANGUAGE": "en"}  # to know the message
     kwargs = {"text": True, **kwargs, "env": env}
     end = time.monotonic() + _GIT_LOCK_SECONDS
     while True:
-        result = run(command, **kwargs)
-        errors = getattr(result, "stderr", None) or ""
+        if is_shown:
+            # Not a pipe: a process that a hook left in the background would keep it open.
+            with tempfile.TemporaryFile() as file:
+                result = run(command, **kwargs, stderr=file)
+                file.seek(0)
+                errors = file.read()
+        else:
+            result = run(command, **kwargs)
+            errors = getattr(result, "stderr", None) or ""
         if isinstance(errors, bytes):
             errors = errors.decode(errors="replace")
         is_locked = result.returncode != 0 and _GIT_LOCKED.search(errors)

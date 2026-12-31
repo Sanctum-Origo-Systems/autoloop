@@ -8892,7 +8892,7 @@ def test_create_worktree_branch_resolves_worktree(monkeypatch, tmp_path):
 
     resolved = []
 
-    def fake_resolve(isolation, ctx_arg, branch, dry_run=False):
+    def fake_resolve(isolation, ctx_arg, branch, dry_run=False, start=""):
         resolved.append((isolation, ctx_arg, branch))
         return ctx_arg.worktree_dir / branch
 

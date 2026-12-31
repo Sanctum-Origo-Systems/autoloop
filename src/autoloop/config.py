@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import os
 import re
@@ -162,6 +163,7 @@ class AutoLoopConfig:
     default_branch: str = ""
     # Cache for default_branch_name(); filled on first detection so git runs once per config.
     _detected_default_branch: str = field(default="", init=False, repr=False, compare=False)
+    _default_branch_commit: str = field(default="", init=False, repr=False, compare=False)
 
     def jev_band(self, point: str, prob: str) -> tuple[float, float]:
         """Resolve the (low, high) Jev band for one probability, falling back to gate_low/high."""
@@ -538,8 +540,31 @@ def default_branch_name(cfg: AutoLoopConfig) -> str:
 
 
 def default_branch_ref(cfg: AutoLoopConfig) -> str:
-    """Return the remote-tracking ref of the default branch, e.g. ``origin/main``."""
-    return f"origin/{default_branch_name(cfg)}"
+    """Return the remote-tracking ref of the default branch, e.g. ``origin/main``.
+
+    Another build, or an editor, can fetch at any time and move it. So steps that need the same
+    commit, and also one git command that reads the ref twice, such as ``git checkout -B``, take
+    the commit ID from `pin_default_branch`.
+    """
+    return getattr(cfg, "_default_branch_commit", "") or f"origin/{default_branch_name(cfg)}"
+
+
+def pin_default_branch(cfg: AutoLoopConfig, repo_dir: Path | None) -> AutoLoopConfig:
+    """Return a copy of *cfg* for which `default_branch_ref` is the commit ID that the ref has now.
+
+    If git can't find the commit, it is *cfg* itself, and the next command fails with the reason.
+    """
+    result = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{default_branch_ref(cfg)}^{{commit}}"],
+        capture_output=True,
+        text=True,
+        cwd=repo_dir,
+    )
+    if result.returncode != 0 or not (commit := result.stdout.strip()):
+        return cfg
+    pinned = copy.copy(cfg)
+    pinned._default_branch_commit = commit
+    return pinned
 
 
 def touches_protected_path(files: list[str], protected: list[str]) -> bool:

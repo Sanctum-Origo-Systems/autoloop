@@ -27,7 +27,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from autoloop.config import SystemicError, default_branch_name, default_branch_ref
+from autoloop.config import (
+    SystemicError,
+    default_branch_name,
+    default_branch_ref,
+    pin_default_branch,
+)
 from autoloop.edits import UnsavedEditsError, untracked_files
 from autoloop.private_files import (
     PrivateFiles,
@@ -968,6 +973,8 @@ def _fix_in_folder(
         private.refresh()
 
         update_main(repo_dir, cfg)
+        # What is checked for private files has to be what the rebase brings.
+        cfg = pin_default_branch(cfg, repo_dir)
         actions: list[str] = []
         needs_rebase = is_behind_main(pr.branch, repo_dir, cfg)
         # What a failed run left on the branch has to be checked and pushed too.

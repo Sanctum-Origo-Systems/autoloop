@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import json
+import logging
 import os
 import pickle
 import posixpath
@@ -38,6 +39,7 @@ from autoloop.review_queue import parse_dependency_numbers, strip_markdown_code
 _POLL_SECONDS = 0.2
 # After a signal, a child needs up to 10 seconds for its cleanup, or more on a busy machine.
 _STOP_SECONDS = 60
+_CALL_SECONDS = 10  # for a call of GitHub that a killed build had started
 _MAX_NAMED = 10
 # For every git of a build, also those of the agent: no cleanup of the repo that the builds share,
 # and more patience (in milliseconds) with the lock files for which git can wait itself.
@@ -57,7 +59,14 @@ _FILES_SECTION = re.compile(
     r"^(#+)[ \t]*Files to Modify[ \t]*:?[ \t]*$(?P<list>.*?)(?=^(?!\1#)#|\Z)",
     re.IGNORECASE | re.MULTILINE | re.DOTALL,
 )
-_NO_FILE = {"?", "n/a", "none", "tbd", "unknown"}
+# One or more paths with a comma or "and" between them, and maybe a remark in brackets or after a
+# dash or colon.
+_WORD = r"`?[^\s`,;()<>\"']*[^\s`,;()<>\"':]`?"
+_FILES_LINE = re.compile(
+    rf"(?P<paths>{_WORD}(?:(?:\s*[,;]\s*(?:and\s+)?|\s+and\s+){_WORD})*)[,;]?\s*(?:[(—–:].*|-\s.*)?"
+)
+_IS_PATH = re.compile(r"/|(^|[\w*}\]])\.[a-z]\w+$|\w\w\.[a-z]$")
+_NO_FILE = {"?", "a", "n", "na", "none", "tba", "tbd", "todo", "unknown"}  # also in n/a
 # Any change of one of these can break or change the other build.
 _SHARED_FILE = re.compile(
     r"(.*/)?(pyproject\.toml|[^/]*[-.]lock(b|file|\.\w+)?|npm-shrinkwrap\.json|go\.sum)"
@@ -72,26 +81,30 @@ def _to_path(name: str) -> str:
     return posixpath.normpath(name).lstrip("/")
 
 
-def list_files(issue: dict) -> set[str]:
-    """Return the paths under `Files to Modify`, in lower case. Empty if a line isn't clear.
+def _split_paths(text: str) -> list[str]:
+    return [name for name in re.split(r"[\s,;()<>\"'`]+", text) if name and name != "and"]
 
-    A line has one path, or starts with one. A later word that is taken for a path does no harm:
-    the issue then only waits for others more often.
-    """
+
+def _is_path(name: str) -> bool:
+    """True if *name* is clearly a path: it has a slash or an extension, and isn't "n/a"."""
+    parts = name.split("/")
+    name = re.sub(r"[:#].*|\.+$", "", name)
+    return bool(_IS_PATH.search(name)) and not {part.strip("*_.") for part in parts} <= _NO_FILE
+
+
+def list_files(issue: dict) -> set[str]:
+    """Return the paths under `Files to Modify`, in lower case. Empty if any line isn't clear."""
     # GitHub's editor ends lines with \r\n.
     body = strip_markdown_code((issue.get("body") or "").replace("\r\n", "\n"))
     paths: set[str] = set()
     for section in _FILES_SECTION.finditer(body):
         for line in filter(None, map(str.strip, section["list"].splitlines())):
             text = re.sub(r"^([-*+]|\d+[.)])\s+(\[.\]\s+)?", "", line).casefold()
-            words = [word for word in re.split(r"[\s,;()\[\]<>\"'`]+", text) if word]
-            if len(words) == 1:
-                found = {_to_path(words[0])} - _NO_FILE
-            else:
-                found = {_to_path(word) for word in words if re.search(r"/|\.\w", word)}
-            if not found or _to_path(words[0]) not in found or "://" in line:
+            match = _FILES_LINE.fullmatch(text)
+            if not match or not all(map(_is_path, _split_paths(match["paths"]))) or "://" in line:
                 return set()
-            paths |= found
+            # A path in the remark counts too. At worst, the issue then waits for others.
+            paths |= {_to_path(name) for name in _split_paths(text) if _is_path(name)}
     return paths
 
 
@@ -110,7 +123,8 @@ def _read_dependencies(number: int) -> list[int]:
     if result.returncode != 0 and re.search(r"HTTP 4(04|10)", result.stderr or ""):
         return []
     impl.stop_if_failed(result, f"Dependency #{number} couldn't be read from GitHub")
-    return parse_dependency_numbers(json.loads(result.stdout).get("body") or "")
+    answer = impl.read_answer(result, f"Dependency #{number} couldn't be read from GitHub", dict)
+    return parse_dependency_numbers(answer.get("body") or "")
 
 
 def _depends_on(issue: dict, number: int, known: dict[int, list[int]]) -> bool:
@@ -351,7 +365,9 @@ def _read_answer(build: _Build, ctx: RepoContext) -> _Answer:
     print(f"The build of #{build.number} ended without a result (exit code {code}).")
     if (lock := take_lock(_lock_file(build.number, ctx))) is not None:
         os.close(lock)
-    impl.settle_killed_build(build.issue, ctx)
+    # Its calls of `gh` go on without it, and one of them can be about to change the labels.
+    is_over = shell.wait_for_group(build.proc.pid, _CALL_SECONDS)
+    impl.settle_killed_build(build.issue, ctx, is_over)
     return _Answer()
 
 
@@ -407,7 +423,10 @@ def build_side_by_side(
                     issue = impl.next_issue(result.outcomes.keys(), skipped)
                     others = [build.issue for build in builds]
                     can_start = issue is not None and can_build_beside(issue, others, known)
-                except SystemicError as exc:
+                except Exception as exc:  # whatever it is, the running builds go on
+                    if not isinstance(exc, SystemicError):
+                        logging.exception("The next issue couldn't be chosen")
+                        exc = SystemicError(f"The next issue couldn't be chosen: {exc!r}")
                     result.stopped, is_closed = exc, True
                     break
                 if issue is None and not builds:

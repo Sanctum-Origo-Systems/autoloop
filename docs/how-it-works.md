@@ -118,7 +118,7 @@ Put the label `design-required` on an issue, or run `autoloop implement --requir
 Two issues are built at the same time only if all of this is true:
 
 - Neither depends on the other, also not through a third issue.
-- Both have a section `Files to Modify` with one path per line. An issue without that section, with `Unknown`, or with a line that doesn't start with a path is built alone.
+- Both have a section `Files to Modify` with one path per line. A path has a slash or an extension, so write `./Makefile`. A remark goes behind it in brackets or after a dash. An issue without that section, or with a line that isn't clearly a path, such as `Unknown`, is built alone.
 - No path is in both lists. A folder stands for everything in it.
 - Neither list has `pyproject.toml` or a lock file such as `uv.lock` or `package-lock.json`.
 

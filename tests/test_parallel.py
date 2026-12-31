@@ -24,11 +24,12 @@ import pytest
 from autoloop import implement_issue as impl
 from autoloop import parallel, shell
 from autoloop.cli import build_parser, main
-from autoloop.config import AutoLoopConfig, RepoContext
+from autoloop.config import AutoLoopConfig, RepoContext, SystemicError
 from autoloop.jev_log import append_line
 from autoloop.running import RunningBuild
 from tests.test_attack import answer, finding
 from tests.test_failed_calls import APPROVED, _commit, _git, fails, works
+from tests.test_failed_calls import world as single
 from tests.test_interrupted_build import (
     ADD_CALC,
     LONG,
@@ -40,7 +41,7 @@ from tests.test_interrupted_build import (
 from tests.test_mcp_repo_dir import mcp_tools
 from tests.test_run_loop import NO_CHANGES, LoopWorld, _branch, _issue
 
-__all__ = ["helpers", "mcp_tools"]
+__all__ = ["helpers", "mcp_tools", "single"]
 
 CLAUDE = """\
 import json, os, re, subprocess, sys
@@ -95,6 +96,13 @@ class ParallelWorld(LoopWorld):
         code = code.replace('if label in i["labels"] and', f"if ({all_labels}) and")
         code = code.replace(
             '"body": "", "comments"', '"baseRefName": "main", "body": "", "comments"'
+        )
+        code = code.replace(
+            "code = reply()",
+            'if what == "issue list" and "ready" in args and (world / "garbled").exists():\n'
+            "    print((world / 'garbled').read_text())\n"
+            "    sys.exit()\n"
+            "code = reply()",
         )
         gh.write_text(code)
 
@@ -323,6 +331,43 @@ def test_claude_cannot_be_reached_in_one(two, helpers):
     assert "Implementing #3" not in output
 
 
+@pytest.mark.parametrize("answer", ["<html>oops</html>", "", "null", '[{"title": "no number"}]'])
+def test_github_answers_with_something_else(two, helpers, answer):
+    """Regression: the builds that were running were stopped."""
+    two.set_steps(1, works(helpers.command("one", "polite")))
+    paused = helpers.pause_gh(
+        "before", "issue edit 2 --repo acme-corp/widget --remove-label in-progress"
+    )
+    two.set_steps(2, works(_commit("two.txt")), works(result=APPROVED))
+    proc = two.implement("--max-parallel", "2", "--max-issues", "9")
+    helpers.wait_ready("one")
+    helpers.wait_paused(paused)
+    os.kill(two.pid(1), signal.SIGTERM)  # so that the parent asks for the next one
+    (two.root / "garbled").write_text(answer)
+    _wait_for(lambda: not two.is_building(1), "The end of the first build")
+    time.sleep(1)
+    helpers.stop()
+    code, output = _finish(proc)
+    assert code == 1, output
+    assert output.splitlines()[-1].startswith("Run stopped: The ")
+    assert two.labels(2) == {"in-review"}
+
+
+@pytest.mark.parametrize("answer", ["<html>oops</html>", "", "null"])
+def test_an_answer_that_is_not_json_is_a_failed_call(monkeypatch, answer):
+    run = lambda command, **kwargs: subprocess.CompletedProcess(command, 0, answer, "")  # noqa: E731
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(impl, "cfg", AutoLoopConfig(repo="acme-corp/widget"))
+    for ask in (
+        impl.get_top_ready_issue,
+        lambda: impl.get_issue_by_number(1),
+        lambda: impl.dependencies_met(_issue(1, "Depends on: #2")),
+        lambda: parallel._read_dependencies(2),
+    ):
+        with pytest.raises(SystemicError, match="answer can't be read"):
+            ask()
+
+
 def test_github_cannot_be_asked_for_the_next_one(two, helpers):
     """The builds that are running still end normally."""
     two.set_steps(1, works(_commit("one.txt")), works(result=APPROVED))
@@ -402,6 +447,57 @@ def test_a_build_is_killed_after_its_pull_request(two, helpers):
     two.wait_labeled(1, "in-review")
     helpers.stop()
     assert _finish(proc)[0] == 0
+
+
+@pytest.mark.parametrize("does_answer", [True, False])
+def test_a_build_is_killed_while_it_claims_the_issue(two, helpers, does_answer):
+    """Regression: `gh` went on alone, and the issue stayed `in-progress` without a word."""
+    paused = helpers.pause_gh("before", "issue edit 1 --repo acme-corp/widget --remove-label ready")
+    two.set_steps(1)
+    log = two.root / "log.txt"
+    with open(log, "w") as file:
+        proc = two.implement("--max-parallel", "2", stdout=file)
+    helpers.wait_paused(paused)
+    helpers.wait_ready("two")
+    os.kill(two.pid(1), signal.SIGKILL)
+    if does_answer:
+        time.sleep(1)  # the parent has noticed it by then
+    else:
+        _wait_for(lambda: "had to be ended" in log.read_text(), "The end of `gh`")
+    helpers.stop()
+    code, output = proc.wait(LONG), log.read_text()
+    assert code == 0, output
+    assert two.labels(1) == {"ready"}
+    assert two.labels(2) == {"in-review"}
+    if does_answer:
+        assert "  #1 is `ready`." in output
+    else:
+        command = "gh issue edit 1 --repo acme-corp/widget --remove-label in-progress --add-label"
+        assert "A command of the build of #1 had to be ended." in output
+        assert f"\n  {command} ready\n" in output
+
+
+def test_a_build_is_killed_while_github_opens_the_pull_request(two, helpers):
+    """`gh` goes on alone, and the parent asks for the pull request only after that."""
+    two.set_steps(1, works(_commit("one.txt")), works(result=APPROVED))
+    paused = helpers.pause_gh("before", "pr create")
+    proc = two.implement("--max-parallel", "2")
+    helpers.wait_paused(paused)
+    os.kill(two.pid(1), signal.SIGKILL)
+    time.sleep(1)  # the parent has noticed it by then
+    helpers.stop()
+    code, output = _finish(proc)
+    assert code == 0, output
+    assert two.labels(1) == two.labels(2) == {"in-review"}
+
+
+def test_a_new_process_with_the_pid_of_a_build_is_left_alone(helpers):
+    proc = subprocess.Popen(shlex.split(helpers.command("fox")), start_new_session=True)
+    helpers.wait_ready("fox")
+    assert shell.wait_for_group(proc.pid, 0)
+    assert helpers.running() == ["fox"]
+    helpers.stop()
+    proc.wait()
 
 
 def test_what_a_killed_build_left_is_ended_by_the_next_run(two, helpers):
@@ -639,6 +735,19 @@ def test_one_mutation_check_at_a_time(world, helpers):
     assert phases[3 - int(waiting)]["mutation_check"] >= 2
 
 
+@pytest.mark.parametrize("how", [(), ("--max-parallel", "2")])
+def test_lock_of_the_mutation_check_cannot_be_opened(world, how):
+    """Regression: the build failed after the agent was paid, and the issue stayed `in-progress`."""
+    _set_mutation(world, test_cmd="true")
+    world.set_issues(_issue(1, _files("calc.py")))
+    world.set_steps(1, works(ADD_CALC), works(result=APPROVED))
+    (Path.home() / ".autoloop" / "mutation-check.lock").mkdir(parents=True)
+    code, output = _finish(world.implement(*how))
+    assert code == 0, output
+    assert world.labels(1) == {"in-review"}
+    assert output.count("Can't make sure that no other mutation check is running, going on") == 1
+
+
 def test_normal_tests_run_side_by_side(two, helpers):
     tests = helpers.command("tests") + '-$(basename "$PWD")'
     toml = two.repo / "autoloop.toml"
@@ -712,6 +821,59 @@ def test_signal_during_two_attacks(attacks, helpers):
 
 # --- One .git folder for all ---
 
+# During `git checkout -B`, someone's fetch brings a merge of another pull request.
+MOVE_MAIN = """\
+#!/bin/sh
+case "$(ps -o args= -p $PPID)" in
+    *"checkout "*"-B "*) git update-ref refs/remotes/origin/main refs/heads/merged ;;
+esac
+"""
+
+
+@pytest.mark.parametrize("single", ["off", "worktree"], indirect=True)
+def test_main_moves_while_git_makes_the_branch(single):
+    """Regression: the branch started at the new commit, with the files of the old one. So the
+    agent's commit undid the merge, without a conflict."""
+    _git(single.repo, "checkout", "-q", "-b", "merged")
+    (single.repo / "merged.txt").write_text("merged work\n")
+    _git(single.repo, "add", ".")
+    _git(single.repo, "commit", "-qm", "merged work")
+    _git(single.repo, "checkout", "-q", "main")
+    hook = single.repo / ".git" / "hooks" / "post-index-change"
+    hook.write_text(MOVE_MAIN)
+    hook.chmod(0o755)
+    start = _git(single.repo, "rev-parse", "main")
+
+    code, output = single.run(
+        works("git add -A && " + _commit("fox.txt")), works(result=APPROVED), args=("--issue", "1")
+    )
+
+    assert code == 0, output
+    branch = _branch(1)
+    assert _git(single.repo, "show", "--format=%P", "--name-only", branch) == f"{start}\n\nfox.txt"
+
+
+def test_agent_that_merges_a_newer_main(world):
+    """What others merged doesn't count as a change of the build. So its base can't simply be the
+    commit that the branch started from."""
+    toml = world.repo / "autoloop.toml"
+    toml.write_text('protected_paths = ["infra/"]\n' + toml.read_text())
+    _git(world.repo, "checkout", "-q", "-b", "newer")
+    (world.repo / "infra").mkdir()
+    (world.repo / "infra" / "den.txt").write_text("den\n")
+    _git(world.repo, "add", "infra")
+    _git(world.repo, "commit", "-qm", "den")
+    _git(world.repo, "checkout", "-q", "main")
+    merge = "git push -q origin newer:main && git fetch -q && git merge -q --no-edit origin/main"
+    world.set_issues(_issue(1))
+    world.set_steps(1, works(f"{_commit('fox.txt')} && {merge}"), works(result=APPROVED))
+    code, output = _finish(world.implement())
+    assert code == 0, output
+    assert "infra/den.txt" in _git(world.repo, "ls-tree", "-r", "--name-only", _branch(1))
+    assert "Protected paths changed" not in output
+    assert world.labels(1) == {"in-review"}
+
+
 GIT = """\
 #!/bin/sh
 # The real git. It leaves a note when it can't get the lock of the settings.
@@ -773,13 +935,33 @@ def test_no_automatic_gc_in_a_build(two):
     assert (two.root / "seen").read_text() == "0\nquick\n"
 
 
+@pytest.mark.parametrize("single", ["off", "worktree"], indirect=True)
+def test_hook_that_leaves_a_process_in_the_background(single, helpers):
+    """Regression: the build waited until that process had ended."""
+    hook = single.repo / ".git" / "hooks" / "post-checkout"
+    hook.write_text(f"#!/bin/sh\n{helpers.command('hook')} &\n")
+    hook.chmod(0o755)
+    single.github = {**single.github, "calls": []}
+    (single.root / "steps.json").write_text(
+        json.dumps([works(_commit("fox.txt")), works(result=APPROVED)])
+    )
+    with open(single.root / "log.txt", "w") as output:
+        command = ["autoloop", "implement", "--issue", "1"]
+        subprocess.run(command, cwd=single.repo, stdout=output, stderr=output, timeout=LONG)
+    assert single.labels() == {"in-review"}
+    assert helpers.running() == ["hook"]
+
+
 @pytest.mark.parametrize("capture_output", [True, False])
 def test_other_errors_of_git_are_not_repeated(monkeypatch, capsys, capture_output):
     calls = []
 
     def run(command, **kwargs):
         calls.append(command)
-        return subprocess.CompletedProcess(command, 1, "", "fatal: 'x' is locked, use --force\n")
+        message = "fatal: 'x' is locked, use --force\n"
+        if "stderr" in kwargs:
+            kwargs["stderr"].write(message.encode())
+        return subprocess.CompletedProcess(command, 1, "", message)
 
     result = shell.wait_for_git_lock(run, ["git", "x"], capture_output=capture_output)
     assert (result.returncode, len(calls)) == (1, 1)
@@ -836,6 +1018,21 @@ def test_writers_do_not_mix_their_lines(tmp_path):
     ]
 
 
+def test_a_writer_waits_for_the_lock(tmp_path):
+    path = tmp_path / "run_history.jsonl"
+    context = multiprocessing.get_context("spawn")
+    start = context.Barrier(2)
+    proc = context.Process(target=_append, args=(path, 1, start))
+    with open(path, "w") as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        proc.start()
+        start.wait()
+        proc.join(1)
+        assert path.read_text() == ""
+    proc.join()
+    assert len(path.read_text().splitlines()) == 40
+
+
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
@@ -847,7 +1044,7 @@ def test_writers_do_not_mix_their_lines(tmp_path):
         ),
         (_files("`src/fox.py` — greets, see den.md"), {"src/fox.py", "den.md"}),
         (
-            _files("[ ] src/fox.py (new)", "./src/den/", "Makefile"),
+            _files("[ ] src/fox.py (new)", "./src/den/", "./Makefile"),
             {"src/fox.py", "src/den", "makefile"},
         ),
         (_files("src/fox.py:12", "src/den.py#L3"), {"src/fox.py", "src/den.py"}),
@@ -855,6 +1052,17 @@ def test_writers_do_not_mix_their_lines(tmp_path):
         (_files("*.py"), {"."}),
         (_files("Unknown"), set()),
         (_files("Unknown."), set()),
+        (_files("src/fox.py", "_Unknown_"), set()),
+        (_files("n/a for now"), set()),
+        (_files("N/A (yet)"), set()),
+        (_files("_n/a_"), set()),
+        (_files("none/unknown"), set()),
+        (_files("and/or the lexer"), set()),
+        (_files("the parser"), set()),
+        (_files("Makefile"), set()),
+        (_files("src/fox.py new"), set()),
+        (_files("app/[id]/page.tsx", ".env"), {"app/[id]/page.tsx", ".env"}),
+        (_files("src/fox.py: greets", "den.c - digs"), {"src/fox.py", "den.c"}),
         (_files("src/fox.py", "The parser, e.g. its errors"), set()),
         (_files("src/fox.py") + "### Tests\n- tests/test_fox.py\n", set()),
         (_files("https://github.com/acme-corp/widget/blob/main/fox.py"), set()),

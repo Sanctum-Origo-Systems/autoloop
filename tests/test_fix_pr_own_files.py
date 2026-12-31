@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
+from autoloop import fix_pr as fix_pr_module
 from autoloop.fix_pr import fix_pr
 from autoloop.private_files import PrivateFiles, PrivateFilesError, shown
 from tests.test_fix_pr import _build_repo, _cfg, _ctx, _fake_pr_info, _git
@@ -554,7 +555,8 @@ class _GitBreaks:
 
     def __call__(self, cmd, **kwargs):
         # The commands of the tests themselves use check=True.
-        is_hit = cmd[0] == "git" and " ".join(cmd[1:]).startswith(self.words)
+        command = " ".join(cmd[1:])
+        is_hit = cmd[0] == "git" and command.startswith(self.words) and command != "rebase --abort"
         if is_hit and not kwargs.get("check"):
             self.hits += 1
             if self.act is _kill:
@@ -566,7 +568,7 @@ class _GitBreaks:
 GIT_STEPS = [
     "ls-files --others --full-name",
     "checkout pr",
-    "rebase origin",
+    "rebase ",
     "rev-parse HEAD",
     "rev-list HEAD ^",
     "diff-tree",
@@ -678,6 +680,29 @@ def test_operation_in_progress_stops_the_run(world, capsys):
     _git(world.folder, "merge", "--quiet", "--no-commit", "--no-ff", "pr")
     assert _is_stop(world, world.fix())
     assert "A merge is in progress" in capsys.readouterr().out
+
+
+def test_main_moves_before_the_rebase(world, monkeypatch):
+    """A fetch of another build brings a file after the check that nothing is in the way."""
+    (world.repo / ".git" / "info" / "exclude").write_text("secret.env\n")
+    _git(world.repo, "checkout", "--quiet", "-b", "newer", "origin/main")
+    (world.repo / "secret.env").write_text("public\n")
+    _git(world.repo, "add", "-f", "secret.env")
+    _git(world.repo, "commit", "-m", "feat: an example")
+    _git(world.repo, "checkout", "--quiet", "main")
+    world.write_private(**{"secret.env": "EXAMPLE=1\n"})
+
+    look = fix_pr_module._files_of_rebase
+
+    def look_and_fetch(*args):
+        files = look(*args)
+        _git(world.repo, "update-ref", "refs/remotes/origin/main", "newer")
+        return files
+
+    monkeypatch.setattr(fix_pr_module, "_files_of_rebase", look_and_fetch)
+    result, [comment] = world.fix()
+    assert result is True, comment
+    assert (world.folder / "secret.env").read_text() == "EXAMPLE=1\n"
 
 
 def test_rebase_does_not_overwrite_an_ignored_file(world, capsys):
