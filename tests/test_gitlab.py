@@ -520,9 +520,9 @@ def _hang(server) -> None:
 
 
 def _wait_for_end(server) -> None:
-    """Fail if the last `glab` is still running."""
-    pid, end = server.started()[-1]["pid"], time.monotonic() + 30
-    while _pid_alive(pid):
+    """Fail if a `glab` is still running."""
+    end = time.monotonic() + 30
+    while any(_pid_alive(call["pid"]) for call in server.started()):
         assert time.monotonic() < end, "glab is still running"
         time.sleep(0.05)
 
@@ -538,7 +538,13 @@ def test_time_limit_ends_glab(server, run):
     _wait_for_end(server)
 
 
-CALL = f"""
+# In the background and under `nohup`, some signals are ignored, and children inherit that.
+RESET = """
+import signal
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, signal.SIG_DFL)
+"""
+CALL = f"""{RESET}
 import subprocess
 from autoloop import gitlab
 from autoloop.interrupt import exit_on_signals
@@ -884,7 +890,8 @@ def test_title_of_an_issue_is_no_command_in_the_merge_request(server, repo):
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
 def test_interrupted_build_and_the_next_one(server, repo, signum):
     (server.folder / "hang").touch()
-    command = [sys.executable, "-P", "-m", "autoloop.cli", "implement", "--issue", "2"]
+    code = f"{RESET}\nfrom autoloop.cli import main; main()"
+    command = [sys.executable, "-P", "-c", code, "implement", "--issue", "2"]
     with subprocess.Popen(
         command, cwd=repo, stdout=subprocess.PIPE, text=True, start_new_session=True
     ) as proc:
