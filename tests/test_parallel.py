@@ -25,6 +25,7 @@ from autoloop import implement_issue as impl
 from autoloop import parallel, shell
 from autoloop.cli import build_parser, main
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError
+from autoloop.integrity import IntegrityReport
 from autoloop.jev_log import append_line
 from autoloop.running import RunningBuild
 from tests.test_attack import answer, finding
@@ -59,6 +60,9 @@ print(step["out"])
 print(step.get("err", ""), file=sys.stderr)
 sys.exit(step.get("code", 0))
 """
+BACK_TO_READY = (
+    "gh issue edit 1 --repo acme-corp/widget --remove-label in-progress --add-label ready"
+)
 START_IMPLEMENT = """\
 import signal, sys
 from autoloop import cli
@@ -463,18 +467,34 @@ def test_a_build_is_killed_while_it_claims_the_issue(two, helpers, does_answer):
     if does_answer:
         time.sleep(1)  # the parent has noticed it by then
     else:
-        _wait_for(lambda: "had to be ended" in log.read_text(), "The end of `gh`")
+        look = ["issue", "view", "1", "--repo", "acme-corp/widget", "--json"]
+        look.append("number,title,body,labels")
+        _wait_for(lambda: look in two.calls("issue", "view"), "The look at the labels")
     helpers.stop()
     code, output = proc.wait(LONG), log.read_text()
     assert code == 0, output
     assert two.labels(1) == {"ready"}
     assert two.labels(2) == {"in-review"}
-    if does_answer:
-        assert "  #1 is `ready`." in output
-    else:
-        command = "gh issue edit 1 --repo acme-corp/widget --remove-label in-progress --add-label"
-        assert "A command of the build of #1 had to be ended." in output
-        assert f"\n  {command} ready\n" in output
+    assert ("  #1 is `ready`." in output) == does_answer
+    assert f"\n  {BACK_TO_READY}\n" in output
+
+
+def test_ctrl_c_while_the_call_of_a_killed_build_goes_on(two, helpers):
+    """Regression: the issue stayed `in-progress` without a word."""
+    paused = helpers.pause_gh("before", "issue edit 1 --repo acme-corp/widget --remove-label ready")
+    two.set_steps(1)
+    log = two.root / "log.txt"
+    with open(log, "w") as file:
+        proc = two.implement("--max-parallel", "2", stdout=file)
+    helpers.wait_paused(paused)
+    helpers.wait_ready("two")
+    os.kill(two.pid(1), signal.SIGKILL)
+    _wait_for(lambda: BACK_TO_READY in log.read_text(), "The command")
+    proc.send_signal(signal.SIGINT)
+    assert proc.wait(LONG) == 130, log.read_text()
+    helpers.stop()
+    two.wait_labeled(1, "in-progress")
+    assert two.labels(2) == {"ready"}
 
 
 def test_a_build_is_killed_while_github_opens_the_pull_request(two, helpers):
@@ -494,7 +514,7 @@ def test_a_build_is_killed_while_github_opens_the_pull_request(two, helpers):
 def test_a_new_process_with_the_pid_of_a_build_is_left_alone(helpers):
     proc = subprocess.Popen(shlex.split(helpers.command("fox")), start_new_session=True)
     helpers.wait_ready("fox")
-    assert shell.wait_for_group(proc.pid, 0)
+    shell.wait_for_group(proc.pid, 0)
     assert helpers.running() == ["fox"]
     helpers.stop()
     proc.wait()
@@ -817,6 +837,40 @@ def test_signal_during_two_attacks(attacks, helpers):
     assert helpers.running() == []
     assert _copies(attacks) == []
     assert attacks.labels(1) == attacks.labels(2) == {"in-review"}
+
+
+# --- What builds do together with other parts ---
+
+
+def test_which_could_be_merged_is_logged_once(two, helpers):
+    """Only the parent refreshes the Review Queue, so each pull request gets one line."""
+    toml = two.repo / "autoloop.toml"
+    toml.write_text(toml.read_text() + '[merge]\nlow_paths = ["docs/"]\n')
+    with two.change_github() as state:
+        state["issues"]["9"] = _issue(9, "", "review-queue")
+    proc = two.implement("--max-parallel", "2")
+    helpers.wait_ready("one", "two")
+    helpers.stop()
+    code, output = _finish(proc)
+    assert code == 0, output
+    lines = (two.data / "merge_statements.jsonl").read_text().splitlines()
+    assert sorted(json.loads(line)["pr"] for line in lines) == [101, 102]
+    assert " Merge |" in two.github["issues"]["9"]["body"]
+
+
+def test_look_at_an_automatic_fix_while_another_build_fetches(monkeypatch):
+    """Regression: the lost race was a violation, and the pull request got `needs-human`."""
+    lost = "error: cannot lock ref 'refs/remotes/origin/main': is at 1a but expected 2b\n"
+    results = [subprocess.CompletedProcess([], 1, "", lost), subprocess.CompletedProcess([], 0)]
+    monkeypatch.setattr(impl, "cfg", AutoLoopConfig(repo="acme-corp/x", default_branch="main"))
+    monkeypatch.setattr(impl, "run_command", lambda *args, **options: results.pop(0))
+    monkeypatch.setattr(impl, "_get_commit_sha", lambda *args: "1a")
+    monkeypatch.setattr(impl, "check_test_integrity", lambda *args: IntegrityReport())
+    monkeypatch.setattr(impl, "find_protected_changes", lambda *args: [])
+    known = IntegrityReport()
+    impl.check_automatic_fix("1a", known, [], branch="x", issue_number=1, pr_number=2)
+    assert results == []
+    assert known.violations == []
 
 
 # --- One .git folder for all ---

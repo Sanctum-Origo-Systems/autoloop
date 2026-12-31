@@ -366,8 +366,15 @@ def _read_answer(build: _Build, ctx: RepoContext) -> _Answer:
     if (lock := take_lock(_lock_file(build.number, ctx))) is not None:
         os.close(lock)
     # Its calls of `gh` go on without it, and one of them can be about to change the labels.
-    is_over = shell.wait_for_group(build.proc.pid, _CALL_SECONDS)
-    impl.settle_killed_build(build.issue, ctx, is_over)
+    if shell.is_group_running(build.proc.pid):
+        # Said before the wait, which Ctrl-C can end.
+        print(
+            f"  A command of it is still running. If #{build.number} is `in-progress` later and has"
+        )
+        print("  no pull request, run this to build it again:")
+        print(f"  {impl.back_to_ready_command(build.number)}")
+        shell.wait_for_group(build.proc.pid, _CALL_SECONDS)
+    impl.settle_killed_build(build.issue, ctx)
     return _Answer()
 
 

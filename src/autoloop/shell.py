@@ -185,23 +185,23 @@ def end_leftovers(commands: Mapping[int, float]) -> None:
             _end_tree(SimpleNamespace(pid=pid, returncode=None, kill=kill), _GRACE_SECONDS)
 
 
-def wait_for_group(group: int, seconds: float) -> bool:
-    """Wait until no process is left in the group of a process that has just ended.
+def is_group_running(group: int) -> bool:
+    """True if a process is left in the group of one that has ended, or if `ps` can't say."""
+    processes = _list_processes(_PS_TIMEOUT_SECONDS)
+    if group in processes:
+        return False  # a new process has this PID, and there is none before the group is empty
+    return not processes or any(p.group == group and p.is_running for p in processes.values())
 
-    After *seconds*, end them. Returns whether they ended by themselves.
-    """
+
+def wait_for_group(group: int, seconds: float) -> None:
+    """Wait until no process is left in the group of one that has ended. After *seconds*, end them."""
     end = time.monotonic() + seconds
-    while processes := _list_processes(_PS_TIMEOUT_SECONDS):
-        # A process with this PID is a new one, and there is none before the group is empty.
-        is_reused = group in processes
-        if is_reused or not any(p.group == group and p.is_running for p in processes.values()):
-            return True
+    while is_group_running(group):
         if time.monotonic() > end:
             kill = functools.partial(os.kill, group, signal.SIGKILL)
             _end_tree(SimpleNamespace(pid=group, returncode=None, kill=kill), _GRACE_SECONDS)
-            break
+            return
         time.sleep(0.1)
-    return False
 
 
 def _warn_memory_unreadable(reason: str) -> None:

@@ -248,6 +248,8 @@ The worktree is reset to a clean branch from `origin/main` before each issue. Wh
 
 With isolation on, implement's agent, verification, push and PR creation all run in the worktree, and the main checkout stays on `main` for the whole run. `autoloop doctor` does a dry-run resolution of implement's working directory and fails if it is not under the worktree directory.
 
+Until autoloop pushes the build's branch, it follows no branch on GitHub. So a bare `git pull` in the build's folder fails. If your own instructions let an agent update its branch, let it name the source: `git pull origin main`.
+
 Git allows a branch in one folder only. If you have a pull request's branch checked out in your project directory, switch to another branch there before you run review-pr or fix-pr on it.
 
 ## Builds in your own checkout

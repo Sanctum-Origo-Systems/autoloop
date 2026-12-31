@@ -3053,19 +3053,13 @@ def settle_interrupted_build(
         print("  The next build of the issue doesn't delete it.")
 
 
-def settle_killed_build(issue: dict, ctx: RepoContext, is_over: bool) -> None:
-    """Label the issue of a build that was killed, so that it couldn't do this itself.
+def back_to_ready_command(number: int) -> str:
+    return shlex.join(_label_command(number, *BACK_TO_READY))
 
-    *is_over* is False if a command that the build had started had to be ended too. If that was a
-    call of GitHub, GitHub may still do what it asked for.
-    """
+
+def settle_killed_build(issue: dict, ctx: RepoContext) -> None:
+    """Label the issue of a build that was killed, so that it couldn't do this itself."""
     number, branch = issue["number"], build_branch_name(issue)
-    if not is_over:
-        print(
-            f"  A command of the build of #{number} had to be ended. If the issue is `in-progress`"
-        )
-        print("  later and has no pull request, run this to build it again:")
-        print(f"  {shlex.join(_label_command(number, *BACK_TO_READY))}")
     try:
         labels = {label["name"] for label in get_issue_by_number(number).get("labels", [])}
         if "in-progress" not in labels:
@@ -3076,7 +3070,7 @@ def settle_killed_build(issue: dict, ctx: RepoContext, is_over: bool) -> None:
         print(
             f"  If #{number} is `in-progress` and has no pull request, run this to build it again:"
         )
-        print(f"  {shlex.join(_label_command(number, *BACK_TO_READY))}")
+        print(f"  {back_to_ready_command(number)}")
         return
     if has_pr:
         clear_unfinished(branch, ctx.repo_dir)
