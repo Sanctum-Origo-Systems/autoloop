@@ -48,6 +48,9 @@ def _on_call(code: types.CodeType, offset: int, function: object, argument: obje
         return sys.monitoring.DISABLE
     if isinstance(function, type) and not issubclass(function, _POPEN):
         return sys.monitoring.DISABLE
+    # Since Python 3.15, `(... for part in parts)` counts as a call with `parts`.
+    if getattr(function, "__name__", "") == "<genexpr>":
+        return sys.monitoring.DISABLE
     for command in _commands(function, argument):
         for part in gitlab.find_unknown(command):
             # Without a config file there is no repo, and so nothing says that it is on GitLab.
