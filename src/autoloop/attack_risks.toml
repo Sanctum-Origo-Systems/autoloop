@@ -1,9 +1,9 @@
 # Which changes `review.depth = "attack"` attacks, and what the reviewer is told about each risk.
 # Read by attack.py. The rule is described in docs/pull-requests.md.
 #
-# A risk applies if `paths` matches the name of a changed file, or `code` matches a changed line, one
-# of the 10 lines around it, or the first line of the function, as git shows it. Both are Python
-# regular expressions, in which spaces don't count. Not looked at: comment lines, imports,
+# A risk applies if `paths` matches the name of a changed file, or `code` matches a changed line,
+# one of the 10 lines around it, or the first line of the function, as git shows it. Both are
+# Python regular expressions, in which spaces don't count. Not looked at: comment lines, imports,
 # documentation, lock files, and files that match `test_pattern`.
 #
 # `brief` says what would hurt, not where to look.
@@ -77,7 +77,8 @@ paths = '''(?xi)
     (?:^|[/_.-])(?:secrets?|credentials?|redact\w*|privacy|private|\.?env)(?:[/_.-]|$)
 '''
 code = '''(?xi)
-    passw(?:or)?d | \bsecrets?\b(?!\.GITHUB_TOKEN) | _secrets?\b | \bsecret_ | credential | api_?key | private_?key
+    passw(?:or)?d | \bsecrets?\b(?!\.GITHUB_TOKEN) | _secrets?\b | \bsecret_
+  | credential | api_?key | private_?key
   | (?:access|auth|refresh|bearer|session|id)_?token\b | \bredact | anonymi[sz]e
 '''
 brief = """

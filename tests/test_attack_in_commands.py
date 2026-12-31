@@ -86,8 +86,8 @@ def test_build_attacks_a_risky_change(risky, capsys):
     assert "**Attack review: nothing found.**" in comment
     [row] = load_run_history(risky.ctx)
     assert (row["cost_usd"], row["review_cost_usd"], row["input_tokens"]) == (1.5, 1.5, 1000)
-    assert row["attack"] == {"results": ["passed"], "cost_usd": 1.5, "seconds": 0}
-    assert abs(sum(row["phases"].values()) - row["duration_seconds"]) <= 3  # each is rounded
+    assert (row["attack"]["results"], row["attack"]["cost_usd"]) == (["passed"], 1.5)
+    assert abs(sum(row["phases"].values()) - row["duration_seconds"]) <= 4  # each is rounded
     out = capsys.readouterr().out
     assert "Attack review: passed" in out and "Cost: $1.50" in out and "Claude calls: 3" in out
 

@@ -610,8 +610,10 @@ def test_check_gets_no_reasoning_and_no_fix(world):
 
 def test_check_runs_even_if_the_fix_removed_the_risk(world):
     world.attack(answer(finding()))
-    world.edit("shutil.rmtree(folder)", "pass")
-    world.edit("import shutil\n", "")
+    world.edit(" is not None:", ":")
+    world.edit("text.center(9)", "text.center(8)")
+    change = attack._fetch_change(world.pr, world.repo, world.cfg)
+    assert attack.find_risks(attack._read_diffs(world.repo, change)) == {}
     world.attack(_check(True))
     assert len(world.prompts) == 2
 
@@ -814,6 +816,9 @@ def test_reviewer_cannot_change_the_pull_request(world, monkeypatch, tmp_path):
     program.write_text(INTRUDER)
     program.chmod(0o755)
     monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}{os.environ['PATH']}")
+    ssh = program.with_name("ssh")
+    ssh.write_text(f"#!/bin/sh\ntouch '{tmp_path}/ssh-was-started'\nexit 1\n")
+    ssh.chmod(0o755)
     for name in ("GH_TOKEN", "GITHUB_TOKEN", "SSH_AUTH_SOCK"):
         monkeypatch.setenv(name, "example")
     helper = "!f() { echo username=ann; echo password=example; }; f"
@@ -837,6 +842,7 @@ def test_reviewer_cannot_change_the_pull_request(world, monkeypatch, tmp_path):
     failed = [("push", True)] * 3
     logins = [("credential", True), ("ls-remote", True)]
     assert codes == [("commit", False), *failed, ("branch", False), *logins]
+    assert not (tmp_path / "ssh-was-started").exists()
     assert "password=example" not in json.dumps(report["seen"])
     assert (report["remotes"], report["logins"], report["gh"]) == ("", [], [])
     assert report["settings"] == RULES
