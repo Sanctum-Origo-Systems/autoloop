@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from autoloop import implement_issue, review_queue, triage_issues
+from autoloop import implement_issue, review_queue, run_loop, triage_issues
 from autoloop.cli import main
 from autoloop.config import AutoLoopConfig, RepoContext
 from autoloop.implement_issue import get_top_ready_issue, wait_for_ci
@@ -573,6 +573,19 @@ def test_running_build(github, status, tmp_path):
     note.close()
     assert list_running_builds(ctx) == []
     assert [entry["number"] for entry in status("--json")[1]["needs_you"]] == [1, 2]
+
+
+def test_why_the_last_run_ended(github, status, tmp_path, monkeypatch):
+    ctx = RepoContext(tmp_path / "repo")
+    monkeypatch.setattr(run_loop, "_now", lambda: "2026-01-31T09:00:00+00:00")
+    run_loop._Run(ctx, AutoLoopConfig(repo=REPO), {}).end(1, "two builds\x1b[31m in a row\nfailed")
+    code, out = status()
+    reason = "two builds in a row failed"
+    assert f"Running: nothing (`autoloop run` ended 2026-01-31 09:00 UTC: {reason})\n" in out
+    assert code == 0
+    _, report = status("--json")
+    assert report["last_run_end"]["reason"] == reason
+    assert report["last_run_end"]["exit_code"] == 1
 
 
 def test_a_build_that_starts_during_the_query(github, status, tmp_path):

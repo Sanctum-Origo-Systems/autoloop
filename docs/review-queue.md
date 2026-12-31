@@ -68,6 +68,8 @@ Next: 1 ready issue, 2 more wait for another issue
 - issues that are `in-progress` although nothing builds them. autoloop only knows about builds on the machine where you run the command, so ignore this if the build runs elsewhere
 - each workflow whose last run for a push to the default branch failed
 
+If nothing is running, **Running** says why the last [`autoloop run`](how-it-works.md#build-until-nothing-is-left) ended.
+
 What couldn't be read is shown as `unknown`, with the reason. The rest is still shown, and the exit code is 1.
 
 For scripts, `autoloop status --json` prints the same facts. `needs_you` is a list, and so is `unknown`. If the issues couldn't be read, `ready` and `waiting` under `next` are `null`.

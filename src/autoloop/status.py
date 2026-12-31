@@ -22,6 +22,7 @@ from autoloop.review_queue import (
     ran_no_step,
     read_list,
 )
+from autoloop.run_loop import read_last_end
 from autoloop.running import find_run_without_issue, list_running_builds
 
 # Labels that say that an issue waits for a person.
@@ -175,6 +176,7 @@ def _empty_report() -> dict:
     return {
         "needs_you": [],
         "running": [],
+        "last_run_end": None,
         "next": {"ready": None, "waiting": None, "timers": []},
         "last_implement": None,
         "last_review": None,
@@ -238,6 +240,9 @@ def build_report(cfg: AutoLoopConfig, ctx: RepoContext) -> dict:
     if other_run:
         report["running"].append({"issue": None, "pid": other_run, "since": None, "title": ""})
 
+    if end := read_last_end(ctx):
+        report["last_run_end"] = {**end, "reason": _plain(end["reason"])}
+
     if issues is not None:
         ask("issues", lambda: report["next"].update(_sort_ready(issues, prs or [])))
     last_impl, last_review = ask("run history", lambda: _read_last_runs(ctx)) or (None, None)
@@ -288,8 +293,12 @@ def _print_needs_you(report: dict) -> None:
 
 def _print_running(report: dict) -> None:
     if not report["running"]:
-        # The place for the reason why the last `autoloop run` ended (#769).
-        print("Running: nothing")
+        end = report["last_run_end"]
+        why = ""
+        if end:
+            time = datetime.fromisoformat(end["time"])
+            why = f" (`autoloop run` ended {time:%Y-%m-%d %H:%M} UTC: {end['reason']})"
+        print(f"Running: nothing{why}")
     for build in report["running"]:
         if build["issue"] is None:
             print(f"Running: a run with PID {build['pid']}, which is not building an issue now")
