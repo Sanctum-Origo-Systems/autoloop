@@ -266,6 +266,6 @@ It also doesn't clean what an agent commits. Review that in the pull request, an
 
 ## Where autoloop keeps its data
 
-Operational data (`run_history.jsonl`, `jev_decisions.jsonl`, `run_end.json`) is stored outside the repo tree in `~/.autoloop/<id>/`, keyed by git remote URL. This keeps operational data out of your working tree and supports multiple repos on the same machine.
+Operational data (`run_history.jsonl`, `jev_decisions.jsonl`, `run_end.json`, `merge_statements.jsonl`) is stored outside the repo tree in `~/.autoloop/<id>/`, keyed by git remote URL. This keeps operational data out of your working tree and supports multiple repos on the same machine.
 
 Published reports are explained under [Track your results](commands.md#track-your-results).

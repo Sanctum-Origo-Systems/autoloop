@@ -50,6 +50,64 @@ auto_merge_edit_rate_threshold = 0.05
 auto_merge_promotion_level = "repo"
 ```
 
+## Which pull requests could be merged without you
+
+The numbers above are about autoloop's record, and say nothing about the PR at hand. With a `[merge]` section, autoloop also says for each open PR whether it could be merged without you, and why. **It only says so.** It merges nothing, and `auto_merge` works as before, whatever it says.
+
+```toml
+[merge]
+low_paths = ["docs/"]
+high_paths = ["src/auth/", "migrations/"]
+high_labels = ["ask-first"]
+account = "example-owner"   # runs autoloop
+```
+
+The Review Queue gets a column "Merge", and `autoloop status` a line below the PR:
+
+```
+Needs you: 2
+  PR #12 Explain the search box: can be reviewed
+    low, would merge: only files in `merge.low_paths`, CI and the review passed
+    https://github.com/acme-corp/widget/pull/12
+  PR #14 Sort the list: can be reviewed
+    medium, for the owner: no attack review of this change
+    https://github.com/acme-corp/widget/pull/14
+```
+
+| Level | When | `would merge` if |
+|---|---|---|
+| `low` | All changed files are in `low_paths` | CI passed, and the last review of the newest commit passed |
+| `medium` | Neither low nor high | The same, and an [attack review](pull-requests.md#attack-risky-changes) passed for exactly this change |
+| `high` | A changed file is in `high_paths` or `protected_paths`, or the PR or an issue that it closes has one of the `high_labels` | Never |
+
+Everything else is `for the owner`, with the first reason. Paths are compared as in `protected_paths`: a file is in `docs/` if its path starts with that. A renamed file counts with its old and its new path.
+
+- **CI has to run.** A skipped job counts as passed in the CI column, but at least one job other than `review-queue` must have run and passed. If your CI skips changes to docs, they are `for the owner`.
+- **To hold a PR back,** put `needs-human` or one of your `auto_merge_block_labels` on it or on an issue that it closes. The reason names the label.
+- **In doubt, it is `high`:** if autoloop didn't build the PR, it comes from a fork, it goes into another branch than the default one, it doesn't say `Closes #N` for its issue, it changes more than 100 files (GitHub lists only these), or GitHub's answer can't be read.
+- **An attack review runs only if `review.depth` is `"attack"` and the change looks risky.** To get one for another change, put the label `attack-review` on the PR and run `autoloop review-pr`.
+- **A new commit needs a new review.** Merging the default branch into the PR is a new commit too, but the attack review still counts if the change stayed the same.
+- **The settings are read from the default branch** as your clone knows it, together with `protected_paths` and `auto_merge_block_labels`. A PR can't change them for itself.
+
+With these settings, the comment about a passed review starts with a hidden marker that names the commit and the change. A build posts this comment without `--auto-fix` too. Reviews from before you added the settings have no marker, so they don't count: run `autoloop review-pr` again. A marker counts only at the start of a comment by `merge.account`, or by `github-actions[bot]`.
+
+A comment or a label doesn't refresh the Review Queue issue. After `autoloop review-pr`, run `autoloop review-queue`, or look at `autoloop status`, which asks GitHub each time.
+
+### The log of what it said
+
+`autoloop status`, and refreshes of the Review Queue on your machine, write to `~/.autoloop/<id>/merge_statements.jsonl`. It has a line for each change of what was said about one of autoloop's own PRs, and one for what became of it:
+
+```json
+{"time": "2026-01-31T09:00:00+00:00", "pr": 12, "commit": "0123abcd...", "level": "low", "verdict": "would merge", "reason": "only files in `merge.low_paths`, CI and the review passed"}
+{"time": "2026-01-31T11:30:00+00:00", "pr": 12, "commit": "0123abcd...", "outcome": "merged"}
+```
+
+- `commit` is the newest commit of the PR at that time. If the one at the end is another one than the one of the last `would merge`, somebody changed the PR after that.
+- `outcome` is `merged` or `closed`. It is written when autoloop next looks, so `time` can be later than the merge.
+- A refresh in a GitHub workflow leaves no line, because its files are deleted at the end.
+
+It has no titles, file names or account names. The reasons contain paths and labels from your settings.
+
 ## Test guard
 
 With `test_integrity_guard = true`, `implement` checks that a pull request doesn't make the tests weaker to get them to pass. It looks at every changed file that matches `test_pattern`, and always at `conftest.py`. Functions in changed Python test files are compared between the merge base and the branch using `ast`; nothing is run.

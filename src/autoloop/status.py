@@ -16,6 +16,7 @@ from autoloop.redact import clean_output
 from autoloop.review_queue import (
     STEPS_UNREADABLE,
     build_open_rows,
+    describe_merge,
     fetch_jobs,
     list_open_prs,
     parse_dependency_numbers,
@@ -24,6 +25,7 @@ from autoloop.review_queue import (
 )
 from autoloop.run_loop import read_last_end
 from autoloop.running import find_run_without_issue, list_running_builds
+from autoloop.would_merge import log_statements
 
 # Labels that say that an issue waits for a person.
 WAITING_LABELS = ("needs-human", "needs-design", "question")
@@ -111,7 +113,7 @@ def _pull_request_entry(row: dict, cfg: AutoLoopConfig) -> dict:
     elif row["ci"] == "unknown":
         notes.append("CI unknown")
     can_fix = "merge conflict" in notes or "CI failing" in notes
-    return {
+    entry = {
         "type": "pull request",
         "number": number,
         "title": _plain(row["title"]),
@@ -119,6 +121,9 @@ def _pull_request_entry(row: dict, cfg: AutoLoopConfig) -> dict:
         "url": row["url"] or f"https://github.com/{cfg.repo}/pull/{number}",
         "command": f"autoloop fix-pr {number}" if can_fix else None,
     }
+    if "merge" in row:
+        entry["merge"] = {key: _plain(value) for key, value in row["merge"].items()}
+    return entry
 
 
 def _issue_entry(issue: dict, reason: str, command: str | None = None) -> dict:
@@ -220,6 +225,8 @@ def build_report(cfg: AutoLoopConfig, ctx: RepoContext) -> dict:
     numbers = {build["issue"] for build in builds + now_running}
 
     rows = ask("pull requests", lambda: build_open_rows(prs or [], cfg, issues)) or []
+    if cfg.has_merge_rules and prs is not None:
+        log_statements(prs, rows, cfg, ctx)
     for row in rows:
         reasons = [{"part": "pull requests", "reason": _plain(why)} for why in row["unknown"]]
         report["unknown"] += reasons
@@ -284,6 +291,8 @@ def _print_needs_you(report: dict) -> None:
     for entry in entries:
         name = {"pull request": f"PR #{entry['number']} ", "issue": f"#{entry['number']} "}
         print(f"  {name.get(entry['type'], '')}{entry['title']}: {entry['reason']}")
+        if "merge" in entry:
+            print(f"    {describe_merge(entry['merge'])}")
         print(f"    {entry['url']}")
         if entry["command"]:
             print(f"    {entry['command']}")

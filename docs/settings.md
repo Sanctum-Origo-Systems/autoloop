@@ -93,6 +93,10 @@ See [Auto-merge and the test guard](auto-merge.md) first.
 | `auto_merge_edit_rate_threshold` | `0.05` | Maximum human edit rate for auto-merge eligibility (edit_rate must be strictly below this) |
 | `auto_merge_volume_floor` | `10` | Minimum merged-clean PRs required before auto-merge can activate |
 | `auto_merge_promotion_level` | `"module"` | `"repo"` evaluates aggregate repo metrics; `"module"` evaluates each module independently |
+| `merge.low_paths` | `[]` (list of strings) | Paths whose changes are harmless, such as `["docs/"]`. As soon as one of the three lists is set, the Review Queue and `autoloop status` say [which PRs could be merged without you](auto-merge.md#which-pull-requests-could-be-merged-without-you). It merges nothing. The `merge` settings are read from the default branch |
+| `merge.high_paths` | `[]` (list of strings) | Paths whose changes always need you, in addition to `protected_paths` |
+| `merge.high_labels` | `[]` (list of strings) | Labels on the issue or the PR that say that it always needs you |
+| `merge.account` | `""` | The GitHub account that runs autoloop, whose review comments count. Empty means the account that `gh` is logged in with. Set it if a GitHub workflow refreshes your Review Queue, because a workflow can't find it out |
 | `test_integrity_guard` | `false` | Opt-in guard that flags pull requests that weaken tests. See [Test guard](auto-merge.md#test-guard) |
 | `test_integrity_patterns` | `["pytest.mark.skip", "pytest.mark.xfail"]` | Text in added test lines that the [test guard](auto-merge.md#test-guard) flags |
 
