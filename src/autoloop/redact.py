@@ -29,7 +29,7 @@ _ANSI_ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 # Tokens of GitHub, GitLab, Anthropic, OpenRouter, OpenAI, Slack, AWS and Google.
 _TOKEN = re.compile(
     r"(?<![A-Za-z0-9])(?:"
-    r"gh[opusr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[\w-]{20,}"
+    r"gh[opusr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[\w-]{20,}(?:\.[\w-]+)*"
     r"|sk-(?:ant|or|proj)-[\w-]{20,}|xox[a-z]-[\w-]{10,}"
     r"|AKIA[A-Z0-9]{16}|AIza[\w-]{35}"
     r")",

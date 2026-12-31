@@ -510,7 +510,9 @@ def build_open_rows(
         from autoloop.would_merge import Judge
 
         judge = Judge(cfg)
-    open_pr_numbers = {pr["number"] for pr in prs}
+    # On GitLab, #5 is always the issue, whatever merge request !5 is.
+    is_shared = cfg.forge == "github"
+    open_pr_numbers = {pr["number"] for pr in prs} if is_shared else set()
     known = {
         issue["number"]: {
             "body": issue.get("body") or "",
@@ -541,7 +543,7 @@ def build_open_rows(
 
         deps = []
         for dep in parse_dependency_numbers(pr_body) + parse_dependency_numbers(issue["body"]):
-            if dep not in deps and dep not in (number, issue_number):
+            if dep not in deps and dep not in (number if is_shared else None, issue_number):
                 deps.append(dep)
         blocking = [d for d in deps if dep_is_open(d, unknown)]
 

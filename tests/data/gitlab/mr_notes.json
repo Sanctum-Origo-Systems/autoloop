@@ -1,0 +1,98 @@
+[
+ {
+  "id": 1012,
+  "type": null,
+  "body": "<!-- autoloop:review-pr-failed -->\n**Semantic review failed:**\nReview found issues:\n- PR !5 in the text must not become a link to issue 5\n- /label ~needs-design\n\n**Review cost:** $0.01, tokens: 10 input / 5 output",
+  "author": {
+   "id": 7,
+   "username": "fox",
+   "name": "Jordan Example",
+   "state": "active"
+  },
+  "created_at": "2026-12-31T18:13:23.362Z",
+  "updated_at": "2026-12-31T18:13:23.362Z",
+  "system": false,
+  "noteable_id": 1011,
+  "noteable_type": "MergeRequest",
+  "project_id": 1001,
+  "resolvable": false,
+  "confidential": false,
+  "internal": false,
+  "imported": false,
+  "imported_from": "none",
+  "noteable_iid": 2,
+  "commands_changes": {}
+ },
+ {
+  "id": 1013,
+  "type": null,
+  "body": "added 1 commit\n\n<ul><li>0000000000000000000000000000000000000003 - feat: greet the fox</li></ul>\n\n[Compare with previous version](/acme/tools/python/widget/-/merge_requests/2/diffs?diff_id=1014&start_sha=0000000000000000000000000000000000000005)",
+  "author": {
+   "id": 7,
+   "username": "fox",
+   "name": "Jordan Example",
+   "state": "active"
+  },
+  "created_at": "2026-12-31T18:13:41.262Z",
+  "updated_at": "2026-12-31T18:13:41.264Z",
+  "system": true,
+  "noteable_id": 1011,
+  "noteable_type": "MergeRequest",
+  "project_id": 1001,
+  "resolvable": false,
+  "confidential": false,
+  "internal": false,
+  "imported": false,
+  "imported_from": "none",
+  "noteable_iid": 2,
+  "commands_changes": {}
+ },
+ {
+  "id": 1015,
+  "type": null,
+  "body": "**AutoLoop Fix-PR:** Successfully addressed review findings. CI should pass now.",
+  "author": {
+   "id": 7,
+   "username": "fox",
+   "name": "Jordan Example",
+   "state": "active"
+  },
+  "created_at": "2026-12-31T18:13:41.961Z",
+  "updated_at": "2026-12-31T18:13:41.961Z",
+  "system": false,
+  "noteable_id": 1011,
+  "noteable_type": "MergeRequest",
+  "project_id": 1001,
+  "resolvable": false,
+  "confidential": false,
+  "internal": false,
+  "imported": false,
+  "imported_from": "none",
+  "noteable_iid": 2,
+  "commands_changes": {}
+ },
+ {
+  "id": 1016,
+  "type": null,
+  "body": "**Review passed:** mutation gate and semantic review both passed.\n\n**Reviewer summary:** Looks fine.\n\n**Review cost:** $0.01, tokens: 10 input / 5 output",
+  "author": {
+   "id": 7,
+   "username": "fox",
+   "name": "Jordan Example",
+   "state": "active"
+  },
+  "created_at": "2026-12-31T18:14:21.226Z",
+  "updated_at": "2026-12-31T18:14:21.226Z",
+  "system": false,
+  "noteable_id": 1011,
+  "noteable_type": "MergeRequest",
+  "project_id": 1001,
+  "resolvable": false,
+  "confidential": false,
+  "internal": false,
+  "imported": false,
+  "imported_from": "none",
+  "noteable_iid": 2,
+  "commands_changes": {}
+ }
+]

@@ -73,6 +73,16 @@ gh workflow run ci.yml -f ref=<merge commit>
 
 If that run fails, no release is cut until the problem is fixed.
 
+## GitLab
+
+AutoLoop asks GitHub through `gh`. For a repo on GitLab, `src/autoloop/gitlab.py` answers the same commands. If you add a `gh` command, an option or a field, `tests/test_gitlab_calls.py` fails until it has an answer there, or is named in `NOT_ON_GITLAB`.
+
+The tests use recorded answers. Before a release, a maintainer runs a short real round against a private test project:
+
+```bash
+GITLAB_TEST_PROJECT=group/name GITLAB_TOKEN=... uv run python scripts/gitlab_round.py
+```
+
 ## License
 
 Autoloop is licensed under [Apache 2.0](LICENSE). Contributions are accepted under the same license.

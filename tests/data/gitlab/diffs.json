@@ -1,0 +1,54 @@
+[
+ {
+  "diff": "@@ -0,0 +1,5 @@\n+\"\"\"An example.\"\"\"\n+\n+\n+def greet(name: str) -> str:\n+    return f\"Hello, {name}\"\n",
+  "collapsed": false,
+  "too_large": false,
+  "new_path": "src/fox_tools/extra0.py",
+  "old_path": "src/fox_tools/extra0.py",
+  "a_mode": "0",
+  "b_mode": "1023",
+  "new_file": true,
+  "renamed_file": false,
+  "deleted_file": false,
+  "generated_file": false
+ },
+ {
+  "diff": "@@ -0,0 +1,5 @@\n+\"\"\"An example.\"\"\"\n+\n+\n+def greet(name: str) -> str:\n+    return f\"Hello, {name}\"\n",
+  "collapsed": false,
+  "too_large": false,
+  "new_path": "src/fox_tools/extra1.py",
+  "old_path": "src/fox_tools/extra1.py",
+  "a_mode": "0",
+  "b_mode": "1023",
+  "new_file": true,
+  "renamed_file": false,
+  "deleted_file": false,
+  "generated_file": false
+ },
+ {
+  "diff": "@@ -0,0 +1,5 @@\n+from fox_tools.extra0 import greet\n+\n+\n+def test_greet():\n+    assert greet(\"fox\") == \"Hello, fox\"\n",
+  "collapsed": false,
+  "too_large": false,
+  "new_path": "tests/test_extra0.py",
+  "old_path": "tests/test_extra0.py",
+  "a_mode": "0",
+  "b_mode": "1023",
+  "new_file": true,
+  "renamed_file": false,
+  "deleted_file": false,
+  "generated_file": false
+ },
+ {
+  "diff": "@@ -0,0 +1,5 @@\n+from fox_tools.extra1 import greet\n+\n+\n+def test_greet():\n+    assert greet(\"fox\") == \"Hello, fox\"\n",
+  "collapsed": false,
+  "too_large": false,
+  "new_path": "tests/test_extra1.py",
+  "old_path": "tests/test_extra1.py",
+  "a_mode": "0",
+  "b_mode": "1023",
+  "new_file": true,
+  "renamed_file": false,
+  "deleted_file": false,
+  "generated_file": false
+ }
+]

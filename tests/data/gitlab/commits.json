@@ -1,0 +1,40 @@
+[
+ {
+  "id": "0000000000000000000000000000000000000003",
+  "short_id": "1024",
+  "created_at": "2026-12-31T18:13:38.000+00:00",
+  "parent_ids": [
+   "0000000000000000000000000000000000000005"
+  ],
+  "title": "feat: greet the fox",
+  "message": "feat: greet the fox\n",
+  "author_name": "Test Bot",
+  "author_email": "bot@example.com",
+  "authored_date": "2026-12-31T18:13:38.000+00:00",
+  "committer_name": "Test Bot",
+  "committer_email": "bot@example.com",
+  "committed_date": "2026-12-31T18:13:38.000+00:00",
+  "trailers": {},
+  "extended_trailers": {},
+  "web_url": "https://gitlab.com/acme/tools/python/widget/-/commit/0000000000000000000000000000000000000003"
+ },
+ {
+  "id": "0000000000000000000000000000000000000005",
+  "short_id": "1025",
+  "created_at": "2026-12-31T18:12:36.000+00:00",
+  "parent_ids": [
+   "0000000000000000000000000000000000000004"
+  ],
+  "title": "feat: greet the fox",
+  "message": "feat: greet the fox\n",
+  "author_name": "Test Bot",
+  "author_email": "bot@example.com",
+  "authored_date": "2026-12-31T18:12:36.000+00:00",
+  "committer_name": "Test Bot",
+  "committer_email": "bot@example.com",
+  "committed_date": "2026-12-31T18:12:36.000+00:00",
+  "trailers": {},
+  "extended_trailers": {},
+  "web_url": "https://gitlab.com/acme/tools/python/widget/-/commit/0000000000000000000000000000000000000005"
+ }
+]

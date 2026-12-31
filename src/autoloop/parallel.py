@@ -32,6 +32,7 @@ from typing import IO
 import autoloop.implement_issue as impl
 from autoloop import running, shell
 from autoloop.config import RepoContext, SystemicError, default_branch_ref
+from autoloop.gitlab import replace_gh
 from autoloop.interrupt import Interrupted, exit_on_signals, signals_held
 from autoloop.redact import publishable
 from autoloop.review_queue import parse_dependency_numbers, strip_markdown_code
@@ -266,6 +267,8 @@ def build_in_child() -> None:
             os.set_inheritable(file, False)
         sys.stdout.reconfigure(line_buffering=True)  # so that lines of git come in the right order
         impl.cfg, running.run_pid = job.cfg, job.run_pid
+        if job.cfg.forge == "gitlab":
+            replace_gh()
         shell.on_command = _Note(job.lock).on_command
         answer, prs = _Answer(), []
         with shell.safe_output(prefix=f"#{job.issue['number']} | "):
