@@ -1152,6 +1152,16 @@ def test_answer_of_another_server_is_an_error(monkeypatch, kind):
         gitlab._glab("projects/1", kind=kind)
 
 
+def test_refusal_counts_also_if_glab_ends_with_0(monkeypatch):
+    """glab 1.33 does that."""
+    output = 'HTTP/2.0 404 Not Found\nContent-Type: application/json\nX-Gitlab-Meta: x\n\n{"message":"No"}'
+    result = subprocess.CompletedProcess([], 0, output, "glab: No (HTTP 404)")
+    monkeypatch.setattr(gitlab.subprocess, "run", lambda *args, **kwargs: result)
+    with pytest.raises(gitlab.GitLabError, match=r"^GitLab: No \(HTTP 404\)$") as caught:
+        gitlab.ask("projects/1")
+    assert caught.value.status == 404
+
+
 @pytest.mark.parametrize("can_push", [True, False])
 def test_login_that_runs_out_during_a_build(server, repo, can_push):
     """With an SSH key, git can still push then."""

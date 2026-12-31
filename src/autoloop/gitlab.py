@@ -242,9 +242,10 @@ def _glab(
         raise GitLabError(f"glab, GitLab's command line tool, couldn't be started: {exc}") from exc
     except subprocess.TimeoutExpired as exc:
         raise GitLabError(f"GitLab didn't answer within {ANSWER_SECONDS} seconds") from exc
-    if result.returncode != 0:
+    status, headers, body = _split(result.stdout)
+    # An old glab ends with 0 even if GitLab refused.
+    if result.returncode != 0 or status >= 300:
         raise _failure(result)
-    _, headers, body = _split(result.stdout)
     # glab follows a redirect to any server, such as one where people sign in. GitLab's own
     # answers have headers such as `X-Gitlab-Meta`.
     is_from_gitlab = any("gitlab" in name for name in headers)
