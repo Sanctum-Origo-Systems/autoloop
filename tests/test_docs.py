@@ -83,7 +83,10 @@ def _setting_names() -> list[str]:
             continue
         if name.startswith("mutation_"):
             name = name.replace("_", ".", 1)
-        elif name in ("implement_isolation", "upgrade_skip"):
+        elif name in (
+            *("implement_isolation", "upgrade_skip"),
+            *("review_depth", "review_attack_timeout"),
+        ):
             name = name.replace("_", ".", 1)
         elif name in ("fixup_window_days", "fixup_ignore", "module_prefixes"):
             name = f"eval.{name}"
@@ -159,6 +162,14 @@ def test_commands_page_uses_the_same_groups():
     }
     listed = [(title, names) for title, names in listed.items() if names]
     assert listed == [(t, list(names)) for t, names in COMMAND_GROUPS.items()]
+
+
+def test_example_units_have_no_comment_after_a_value():
+    """Regression: systemd takes it for a part of the value, and refused to load the timers."""
+    text = "\n".join(page.read_text(encoding="utf-8") for page in PAGES)
+    units = "".join(re.findall(r"```ini\n(.*?)```", text, re.S))
+    assert units.count("OnCalendar=") >= 3
+    assert re.findall(r"^\w+=.*#.*$", units, re.M) == []
 
 
 def test_example_timer_for_run_has_no_time_limit():

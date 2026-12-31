@@ -63,11 +63,11 @@ At the end of a build, also of a failed one, the log shows how long each phase t
 - **agent:** Claude implements the changes
 - **tests:** your `verify_cmd` and lint checks
 - **mutation check:** the tests run without the implementation, and with [mutants](mutation-tests.md) if you turned them on
-- **review:** Claude reviews the implementation
+- **review:** Claude reviews the implementation, and [attacks it](pull-requests.md#attack-risky-changes) if you turned that on and the change is risky
 - **push:** the branch is pushed
 - **other:** everything else, such as comments on GitHub
 
-Together they are the duration. What happens after the PR is opened, such as `--auto-fix` rounds or waiting for CI, isn't part of it. The PR shows the times up to the push, and `run_history.jsonl` keeps them under `phases`.
+Together they are the duration. What happens after the PR is opened, such as `--auto-fix` rounds or waiting for CI, isn't part of it, except for the attack. The PR shows the times up to the push, and `run_history.jsonl` keeps them under `phases`.
 
 ### If a build fails
 
@@ -131,6 +131,7 @@ If issues [depend on each other](writing-issues.md#put-issues-in-order), `autolo
 - **It doesn't wait for what can't happen:** an issue that depends on one that was closed as not planned or doesn't exist, or issues that depend on each other in a circle. It names them when it waits for something else or ends. Change their `Depends on:` line.
 - **It doesn't merge or triage.** Run [triage on a timer](scheduling.md), or by hand while `run` is waiting.
 - **One at a time.** While it runs, also while it waits, a second `run` in the same checkout ends with exit code 1, and an `implement` that a timer starts skips its run. Both name the process ID of the first one.
+- **It puts an issue aside once.** If an issue needs you before a build, for example to approve [its design](#ask-for-a-design-first), this run doesn't look at it again. Start `run` again after you approved it.
 - **It reads `autoloop.toml` once, at the start.** Start it again after you change it.
 - **It can't ask you for a password.** `git push` has to work without one, for example with `gh auth setup-git` or an SSH agent.
 - [Without worktree isolation](#builds-in-your-own-checkout), don't work in the checkout while it runs: each build switches branches there. While Claude Code is open in that folder, it waits.
@@ -139,6 +140,8 @@ If issues [depend on each other](writing-issues.md#put-issues-in-order), `autolo
 
 - **After the current build:** `autoloop run --stop`, or Ctrl-C once in its own terminal. The build ends normally, with its review, its fixes and its pull request, and no other issue is started. If no build is running, it ends within a minute. The exit code is 0.
 - **At once:** press Ctrl-C a second time, or `kill` the process ID that `--stop` shows. It then does the same as [a build that you stop](#if-you-stop-a-build), with the same exit codes.
+
+In `autoloop run | tee log.txt`, Ctrl-C also ends `tee`. The build still finishes, but without output. How the run ended is then in `run_end.json`, see below.
 
 There is no pause: stop it, and start it again later. If a timer starts it, [turn off the timer too](scheduling.md#let-a-timer-start-autoloop-run).
 
