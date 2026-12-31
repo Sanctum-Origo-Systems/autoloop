@@ -854,14 +854,14 @@ REPO_WORKFLOW = (
     Path(__file__).resolve().parent.parent / ".github" / "workflows" / "autoloop-cleanup.yml"
 )
 
-# Fork pull requests get a read-only token, so the review-queue job can't edit the issue (#654).
-# pull_request_target is only for the jobs that run after a merge (#730).
+# Fork pull requests get a read-only token, so no job can change anything (#654, #786).
 SKIP_FORKS_CONDITION = (
-    "github.event_name != 'pull_request_target' && (github.event_name != 'pull_request'"
-    " || github.event.pull_request.head.repo.full_name == github.repository)"
+    "github.event_name != 'pull_request'"
+    " || github.event.pull_request.head.repo.full_name == github.repository"
 )
 MERGED_CONDITION = (
-    "github.event_name == 'pull_request_target' && github.event.pull_request.merged == true"
+    "github.event.action == 'closed' && github.event.pull_request.merged == true"
+    " && github.event.pull_request.head.repo.full_name == github.repository"
 )
 
 

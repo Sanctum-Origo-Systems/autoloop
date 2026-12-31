@@ -217,10 +217,9 @@ def _triggers(lines: list[str]) -> dict[str, tuple[int, int]]:
     """Return the span of each event in the `on:` section."""
     sections = _spans(lines, 0, len(lines), -1)
     start, end = sections.get("on", (0, 0))
-    triggers = _spans(lines, start + 1, end, 0)
-    if not triggers:
+    if not _children(lines, start + 1, end, 0):
         raise ValueError("has no `on:` section that autoloop recognises")
-    return triggers
+    return _spans(lines, start + 1, end, 0)
 
 
 def _names_target_event(text: str) -> bool:
