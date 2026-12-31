@@ -95,10 +95,12 @@ from autoloop.prune import (
 from autoloop.redact import clean_output, code_block, publishable
 from autoloop.repo_pr import RepoPRError, _find_open_pr
 from autoloop.review_queue import (
+    REVIEW_QUEUE_CHECK_NAME,
     parse_dependency_numbers,
     refresh_review_queue,
     strip_markdown_code,
 )
+from autoloop.running import RunningBuild
 from autoloop.shell import run_command, run_shell
 from autoloop.unfinished import (
     KEEP_FAILED_DAYS,
@@ -846,7 +848,7 @@ def get_issue_by_number(number: int) -> dict:
     return json.loads(result.stdout)
 
 
-def dependencies_met(issue: dict) -> bool:
+def dependencies_met(issue: dict, timeout: float | None = None) -> bool:
     """Check if all issues in Dependencies field are closed as completed.
 
     An issue closed as not planned (e.g. a parent triage decomposed) does not count.
@@ -859,6 +861,7 @@ def dependencies_met(issue: dict) -> bool:
             ["gh", "api", f"repos/{cfg.repo}/issues/{dep_num}"],
             capture_output=True,
             text=True,
+            timeout=timeout,
         )
         if result.returncode != 0:
             # A wrong number or a deleted issue is no reason to stop the run.
@@ -3164,7 +3167,11 @@ ALWAYS_BLOCKING_LABEL = "needs-human"
 
 
 def wait_for_ci(pr_number: int, timeout: int = 600, poll_interval: int = 30) -> bool:
-    """Poll GitHub CI checks until they complete or timeout. Returns True if all pass."""
+    """Poll GitHub CI checks until they complete or timeout. Returns True if all pass.
+
+    A cancelled job did not pass. Only the ``review-queue`` job is no test of the change, and
+    GitHub cancels it whenever two pull requests change at the same time.
+    """
     deadline = time.time() + timeout
     while time.time() < deadline:
         result = subprocess.run(
@@ -3176,7 +3183,7 @@ def wait_for_ci(pr_number: int, timeout: int = 600, poll_interval: int = 30) -> 
                 "--repo",
                 cfg.repo,
                 "--json",
-                "bucket",
+                "bucket,name",
             ],
             capture_output=True,
             text=True,
@@ -3195,7 +3202,14 @@ def wait_for_ci(pr_number: int, timeout: int = 600, poll_interval: int = 30) -> 
         if "pending" in buckets:
             time.sleep(poll_interval)
             continue
-        return "fail" not in buckets
+        cancelled = [
+            c.get("name")
+            for c in checks
+            if c.get("bucket") == "cancel" and c.get("name") != REVIEW_QUEUE_CHECK_NAME
+        ]
+        if cancelled:
+            print(f"  Auto-merge: CI did not run in full: {len(cancelled)} job(s) cancelled.")
+        return "fail" not in buckets and not cancelled
     return False
 
 
@@ -3368,6 +3382,7 @@ def implement_single_issue(
     # If a signal ends the build: did this run label the issue `in-progress`, and is there a pull
     # request? None means that only GitHub knows.
     branch, is_claimed, has_pr = "", False, False
+    running_build = None  # for `autoloop status`
     try:
         # Run rows belong to the main checkout's data dir, never one derived from work_dir.
         log_ctx = ctx if ctx is not None else RepoContext(Path.cwd())
@@ -3422,6 +3437,7 @@ def implement_single_issue(
         success = False
 
         print(f"Implementing #{issue['number']}: {issue['title']}")
+        running_build = RunningBuild(issue["number"], log_ctx)
 
         own_work = earlier_files = None  # a worktree of our own has only the build's files
         # With worktree isolation, the agent and every git/gh step after branch creation
@@ -3924,6 +3940,9 @@ def implement_single_issue(
     except Exception as exc:
         logging.exception("implement_single_issue failed for #%s", issue.get("number"))
         raise SystemicError(str(exc)) from exc
+    finally:
+        if running_build:
+            running_build.close()
 
 
 def implement_targeted_issue(
