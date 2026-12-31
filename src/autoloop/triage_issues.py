@@ -549,8 +549,8 @@ def _parse_without_questions(stdout: str) -> dict | None:
     return data
 
 
-MAX_QUESTIONS = 10
-MAX_QUESTION_CHARS = 500
+MAX_QUESTIONS = 5
+MAX_QUESTION_CHARS = 300
 
 
 def _clean_question_text(value: object) -> str:

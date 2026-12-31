@@ -276,7 +276,8 @@ def test_only_autoloops_own_or_a_trusted_comment_counts_as_asked(world):
     world.ask(NO_FAILURE)
     assert len(world.questions()) == 1
 
-    world.comments = [world.comments[0] | {"viewerDidAuthor": False}]
+    for comment in world.comments:
+        comment["viewerDidAuthor"] = False
     world.ask(NO_FAILURE)
     assert len(world.questions()) == 2
 
@@ -328,13 +329,13 @@ def test_comment_mentions_nobody_and_closes_nothing(world, monkeypatch):
 
 def test_long_answers_are_cut_after_cleaning(world):
     token = "gh" + "p_" + "q1F2" * 9
-    long = {"question": "x " * 245 + token, "issue_line": "y " * 245 + token}
+    long = {"question": "x " * 145 + token, "issue_line": "y " * 145 + token}
     world.ask(*[long] * 50)
 
     (comment,) = world.questions()
     assert "ghp_" not in comment
-    assert len(comment) < 12_000
-    assert "10. " in comment and "11. " not in comment
+    assert len(comment) < 4_000
+    assert "5. " in comment and "6. " not in comment
 
 
 # --- The label blocks nothing ---
@@ -350,6 +351,7 @@ def test_label_is_no_reason_to_skip_an_issue(monkeypatch):
         return subprocess.CompletedProcess(cmd, 0, out, "")
 
     monkeypatch.setattr(subprocess, "run", gh)
+    monkeypatch.setattr(implement_issue, "cfg", cfg)
     assert triage_issues.list_untriaged_issues(cfg) == [issue]
     issue["labels"].append({"name": "ready"})
     assert implement_issue.get_top_ready_issue() == issue
