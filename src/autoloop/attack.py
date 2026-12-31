@@ -454,11 +454,13 @@ def was_checked(pr_number: int, cfg: AutoLoopConfig, repo_dir: Path) -> bool:
 def _reviewer_env(no_login: Path) -> dict[str, str]:
     """Return the environment without the ways in which git and gh find a login by themselves."""
     logins = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+    logins += ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN")
     asks = ("SSH_AUTH_SOCK", "GIT_ASKPASS", "SSH_ASKPASS")
     env = {name: value for name, value in os.environ.items() if name not in (*logins, *asks)}
     number = int(env.get("GIT_CONFIG_COUNT") or 0)
     return env | {
         "GH_CONFIG_DIR": str(no_login),
+        "GLAB_CONFIG_DIR": str(no_login),
         "GIT_TERMINAL_PROMPT": "0",
         # No https and no SSH, whatever login is in ~/.netrc, in git's settings or in ~/.ssh.
         "GIT_ALLOW_PROTOCOL": "file",

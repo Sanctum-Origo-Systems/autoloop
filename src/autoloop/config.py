@@ -81,6 +81,7 @@ class RepoContext:
 class AutoLoopConfig:
     # Has no usable default: load_config() refuses a config that doesn't name a repo.
     repo: str = ""
+    forge: str = "github"  # or "gitlab", which is a trial. See gitlab.py
     triage_model: str = "sonnet"
     impl_model: str = "claude-opus-5-6"
     review_model: str = ""
@@ -342,6 +343,7 @@ def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoL
         "test_pattern",
         "jev_api_key_env",
         "default_branch",
+        "forge",
     ):
         if key in data:
             setattr(config, key, data[key])
@@ -364,6 +366,9 @@ def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoL
     ):
         if key in data:
             setattr(config, key, int(data[key]))
+
+    if config.forge not in ("github", "gitlab"):
+        raise ValueError(f"forge must be 'github' or 'gitlab', got '{config.forge}'")
 
     if config.max_pr_review_rounds < 1:
         raise ValueError(

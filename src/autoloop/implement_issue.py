@@ -2954,7 +2954,7 @@ def create_pr(
             ) from exc
         if not url:
             stop_if_failed(result, "The pull request couldn't be created")
-    match = re.search(r"/pull/(\d+)", url)
+    match = re.search(r"/(?:pull|merge_requests)/(\d+)", url)
     return int(match.group(1)) if match else None
 
 

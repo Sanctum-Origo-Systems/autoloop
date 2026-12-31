@@ -350,6 +350,9 @@ def main():
         parser.error("--ignore-open-prs requires --issue")
 
     from autoloop.config import RepoContext, load_config
+    from autoloop.gitlab import prepare
+
+    prepare(args.command)
 
     if args.command == "run" and args.stop:
         from autoloop.run_loop import request_stop
