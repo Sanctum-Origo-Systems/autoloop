@@ -346,6 +346,13 @@ def test_unclear_files_are_high(fox, answer, reason):
     assert fox.says() == f"high, for the owner: {reason}"
 
 
+def test_no_changed_files(fox):
+    """For example after a commit that undoes the first one."""
+    _git(fox.world.author, "revert", "--no-edit", "HEAD")
+    _git(fox.world.author, "push", "-q", "origin", BRANCH)
+    assert fox.says() == "high, for the owner: GitHub listed 0 of 0 changed files"
+
+
 def test_more_files_than_github_lists(fox):
     fox.set_files({f"docs/{number}.md": "Fox\n" for number in range(101)})
     fox.review()
@@ -599,7 +606,9 @@ def test_log_has_a_line_per_change(fox):
     fox.says()
     fox.state = "MERGED"
     fox.status()
+    fox.world.gh_calls.clear()
     fox.status()
+    assert not [cmd for cmd in fox.world.gh_calls if cmd[1:3] == ["pr", "view"]]  # it is known
 
     lines = fox.log()
     assert all(line.pop("time").endswith("+00:00") for line in lines)
@@ -643,7 +652,11 @@ def test_no_outcome_while_github_does_not_say(fox):
 def test_only_autoloops_own_pull_requests_are_logged(fox):
     own = {"number": 8, "headRefName": OTHER, "headRefOid": "b" * 40, "changedFiles": 1}
     fox.pr["headRefName"] = "greet-the-fox"
-    fox.more_prs = [fox.pr | own | {"title": "Private words", "body": "Closes #8"}]
+    fork = {"number": 9, "headRefName": "autoloop/9-x", "isCrossRepository": True}
+    fox.more_prs = [
+        fox.pr | own | {"title": "Private words", "body": "Closes #8"},
+        fox.pr | own | fork | {"title": "From a fork"},
+    ]
     fox.refresh()
     [line] = fox.log()
     assert line["pr"] == 8
