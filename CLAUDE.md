@@ -12,7 +12,7 @@ Config-driven AI pipeline for triaging and implementing GitHub issues.
   - `interrupt.py` — turn Ctrl-C, SIGTERM and SIGHUP into an exception, so that a command can clean up
   - `implement_issue.py` — implementation pipeline (branch, implement, verify, review, PR)
   - `run_loop.py` — `autoloop run`: build until nothing is left, and wait for merges in between
-  - `integrity.py` — test guard: compares two versions of a test file and reports weakened checks
+  - `integrity.py` — test guard: compares two versions of a test file, or of the pytest options, and reports what was weakened
   - `triage_issues.py` — triage pipeline (evaluate, decompose, approve/reject)
   - `create_issue.py` — issue template builder and spec parser
   - `attack.py` — a second review that tries to break risky pull requests; `attack_risks.toml` says what is risky, and what the reviewer is told about it
