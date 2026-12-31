@@ -56,14 +56,38 @@ def _add_build_options(parser: argparse.ArgumentParser) -> None:
     )
 
 
+# The order of `autoloop --help` and docs/commands.md. Every command is in exactly one group.
+COMMAND_GROUPS = {
+    "Every day": ("setup", "triage", "run", "status", "doctor"),
+    "By hand": ("implement", "review-pr", "fix-pr", "plan", "prune", "upgrade"),
+    "Reports": ("eval", "jev-report"),
+    "Used by workflows": ("auto-close-parent", "review-queue"),
+    "Other": ("init", "preflight", "version"),
+}
+
+
+class _GroupedHelpFormatter(argparse.HelpFormatter):
+    """List the commands by group. argparse itself has no groups for subcommands."""
+
+    def _format_action(self, action: argparse.Action) -> str:
+        if not isinstance(action, argparse._SubParsersAction):
+            return super()._format_action(action)
+        lines = {c.dest: self._format_action(c) for c in self._iter_indented_subactions(action)}
+        return "\n".join(
+            f"  {title}:\n" + "".join(lines[name] for name in names)
+            for title, names in COMMAND_GROUPS.items()
+        )
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="autoloop",
+        formatter_class=_GroupedHelpFormatter,
         description="Config-driven AI pipeline for triaging and implementing GitHub issues",
     )
     parser.add_argument("--version", action="version", version=f"autoloop {__version__}")
 
-    subparsers = parser.add_subparsers(dest="command")
+    subparsers = parser.add_subparsers(dest="command", title="commands")
 
     # setup
     setup_parser = subparsers.add_parser(

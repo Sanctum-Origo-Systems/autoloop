@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from autoloop import config
-from autoloop.cli import main
+from autoloop.cli import COMMAND_GROUPS, main
 
 ROOT = Path(__file__).resolve().parent.parent
 README = (ROOT / "README.md").read_text(encoding="utf-8")
@@ -137,6 +137,31 @@ def test_every_command_and_flag_is_documented(monkeypatch, capsys):
             if not re.search(rf"{flag}(?![\w-])", everything):
                 missing.append(f"{command} {flag}")
     assert sorted(missing) == []
+
+
+def test_every_command_is_in_exactly_one_group(monkeypatch, capsys):
+    commands = re.search(r"\{([\w,-]+)\}", _help(monkeypatch, capsys))[1].split(",")
+    grouped = [c for names in COMMAND_GROUPS.values() for c in names]
+    assert sorted(grouped) == sorted(commands), "Add the command to COMMAND_GROUPS in cli.py"
+
+
+def test_help_lists_the_commands_by_group(monkeypatch, capsys):
+    monkeypatch.setenv("COLUMNS", "80")
+    text = _help(monkeypatch, capsys).split("\ncommands:\n", 1)[1]
+    parts = re.split(r"^  (\w[\w ]*):$", text, flags=re.M)
+    listed = {t: re.findall(r"^    ([\w-]+)", p, re.M) for t, p in zip(parts[1::2], parts[2::2])}
+    assert list(listed.items()) == [(t, list(names)) for t, names in COMMAND_GROUPS.items()]
+
+
+def test_commands_page_uses_the_same_groups():
+    page = (ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
+    parts = re.split(r"^## (.+)$", page, flags=re.M)
+    listed = {
+        t: re.findall(r"^\| `autoloop ([\w-]+)` \|", p, re.M)
+        for t, p in zip(parts[1::2], parts[2::2])
+    }
+    listed = [(title, names) for title, names in listed.items() if names]
+    assert listed == [(t, list(names)) for t, names in COMMAND_GROUPS.items()]
 
 
 def test_example_units_have_no_comment_after_a_value():
