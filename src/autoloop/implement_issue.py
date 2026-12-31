@@ -4002,7 +4002,7 @@ def implement_single_issue(
         attack = None
         may_merge = True
         if approved and pr_number is not None and cfg.review_depth == "attack":
-            from autoloop.attack import attack_and_fix, describe_attack
+            from autoloop.attack import NOT_ATTACKED, NOT_NEEDED, attack_and_fix, describe_attack
 
             attack_calls: list[ClaudeResult] = []
             attack_times = PhaseTimes()
@@ -4023,7 +4023,8 @@ def implement_single_issue(
             except SystemicError as exc:
                 may_merge = False
                 stopped = f"PR #{pr_number} is open, but its attack review isn't finished. {exc}"
-            print(f"  Attack review: {', then '.join(attack_results)}")
+            words = [NOT_ATTACKED if name == NOT_NEEDED else name for name in attack_results]
+            print(f"  Attack review: {', then '.join(words)}")
             if has_guard and len(attacked) > 1:
                 check_fix(attacked[-1])
             elif has_guard and auto_fix and stopped:  # maybe after the fix, but before its check

@@ -159,9 +159,9 @@ class World:
     def labels(self) -> set[str]:
         return {label["name"] for label in self.pr["labels"]}
 
-    def attack(self, *answers) -> attack.Outcome:
+    def attack(self, *answers, **options) -> attack.Outcome:
         self.answers = [a if isinstance(a, ClaudeResult) else said(a) for a in answers]
-        return attack.attack_pr(7, self.cfg, self.repo, self.ctx, self.calls)
+        return attack.attack_pr(7, self.cfg, self.repo, self.ctx, self.calls, **options)
 
     def was_checked(self) -> bool:
         return attack.was_checked(7, self.cfg, self.repo)
@@ -344,7 +344,7 @@ def test_change_of_only_a_version_number_is_not_risky(old, new, is_risky):
 def test_every_risk_has_a_brief():
     for name, risk in attack.load_risks().items():
         assert risk.title and risk.brief.strip()
-        assert risk.paths or risk.code or name == "tests-only"
+        assert risk.paths or risk.code or name in ("tests-only", "general")
 
 
 @pytest.mark.parametrize("where", ["pr", "issue"])
@@ -357,6 +357,67 @@ def test_label_starts_an_attack_without_a_risk(world, where):
 
     assert "deleting or overwriting files:" in world.prompts[0]
     assert "Plant the fault that each test is there for" not in world.prompts[0]
+    assert "any change:" not in world.prompts[0]
+
+
+def _make_harmless(world) -> None:
+    world.edit("if is_old is not None:", "if is_old:")
+    world.edit("text.center(9)", "text.center(8)")
+
+
+def test_attack_that_a_person_asked_for_needs_no_risk(world):
+    _make_harmless(world)
+    assert world.attack().result == attack.NOT_NEEDED
+    assert world.comments == []
+
+    assert world.attack(answer(), must_attack=True).result == attack.PASSED
+
+    assert "any change:\n- What do the functions that the change calls do?" in world.prompts[0]
+    assert "deleting or overwriting files:" not in world.prompts[0]
+    assert "any change: --depth attack" in world.comments[0]["body"]
+    assert world.was_checked()
+
+
+def test_attack_that_a_person_asked_for_uses_the_briefs_of_the_risks(world):
+    world.attack(answer(), must_attack=True)
+    assert "deleting or overwriting files:" in world.prompts[0]
+    assert "any change:" not in world.prompts[0]
+
+
+def test_docs_are_attacked_if_a_person_asks_for_it(world):
+    world.edit("if is_old is not None:", "if is_old:")
+    world.write(BRANCH, **{"guide.md": "Fox\n"})
+    assert world.attack(answer(), must_attack=True).result == attack.PASSED
+    assert "any change:" in world.prompts[0]
+
+
+def test_change_that_passed_is_attacked_again_only_if_a_person_asks_for_it(world):
+    """For example after an update, whose brief says more."""
+    world.attack(answer())
+    assert world.attack().result == attack.PASSED
+    assert len(world.prompts) == 1
+
+    assert world.attack(answer(finding()), must_attack=True).result == attack.FAULTS
+
+    assert "You check one pull request before it merges" in world.prompts[1]
+    assert not world.was_checked()
+
+
+def test_accepting_all_faults_needs_no_new_attack_even_if_a_person_asks(world):
+    world.attack(answer(finding()))
+    _say(world, f"autoloop accept {_ids(world)[0]}: fine")
+    assert world.attack(must_attack=True).result == attack.PASSED
+    assert len(world.prompts) == 1
+
+
+@pytest.mark.parametrize("text", ["unreadable", answer(finding())])
+def test_attack_without_a_risk_that_did_not_pass_stays_open(world, text):
+    """The next run without the option must not say that nothing had to be attacked."""
+    _make_harmless(world)
+    world.attack(text, must_attack=True)
+    attack._findings_file(world.ctx, 7).unlink(missing_ok=True)  # on another machine
+    assert world.attack(answer()).result == attack.PASSED
+    assert len(world.prompts) == 2
 
 
 def test_label_on_a_change_of_tests_only(world):
@@ -531,7 +592,11 @@ def test_finding_without_a_line_is_a_question(world, breaks):
 
 
 @pytest.mark.parametrize(
-    "harm", ["lost-work", "private-data", "bypassed-approval", "crash", ["lost-work", "crash"]]
+    "harm",
+    [
+        *("lost-work", "damaged-data", "private-data", "bypassed-approval", "crash"),
+        ["lost-work", "crash"],
+    ],
 )
 @pytest.mark.parametrize("breaks", ["", "None found"])
 def test_serious_harm_needs_no_line(world, harm, breaks):
@@ -695,7 +760,11 @@ def test_rare_fault_is_a_known_limit(world, harm):
 
 
 @pytest.mark.parametrize(
-    "harm", ["lost-work", "private-data", "bypassed-approval", ["crash", "lost-work"]]
+    "harm",
+    [
+        *("lost-work", "damaged-data", "private-data", "bypassed-approval"),
+        *(["crash", "lost-work"], ["damaged-data", "crash"]),
+    ],
 )
 @pytest.mark.parametrize("met", ["rarely", "never", None])
 def test_serious_harm_fails_however_rare_it_is(world, harm, met):
@@ -712,6 +781,21 @@ def test_unclear_word_for_who_meets_it(world, harm, met):
     assert (outcome.result, outcome.findings) == (attack.INCOMPLETE, [])
     assert "REASONING" in world.comments[0]["body"].split("**Unclear findings")[1]
     assert not world.was_checked()
+
+
+def test_brief_says_what_damaged_data_is(world):
+    """The first word that fits counts, so it stands before the one for a crash."""
+    world.attack(answer())
+    words = re.findall(r'^- "([a-z-]+)":', world.prompts[0], re.MULTILINE)
+    order = ["lost-work", "damaged-data", "private-data", "bypassed-approval", "crash"]
+    assert words == [*order, "broken-line", "none", "yes", "rarely"]
+    for text in (
+        "an index that misses rows, deleted entries that are back, two files that contradict",
+        "Also if it can be repaired, if it rarely happens, or if there is a crash too",
+        "or a secret, a key or private data stays although its deletion was asked for",
+        '"damaged-data" or "private-data"',
+    ):
+        assert text in " ".join(world.prompts[0].split())
 
 
 def test_missing_word_for_who_meets_it(world):
@@ -915,15 +999,16 @@ def test_spaces_and_the_end_of_a_short_reproduction_count(world):
     assert len(set(_ids(world))) == 4
 
 
-def test_worse_harm_says_that_a_similar_fault_was_accepted(world):
+@pytest.mark.parametrize("worse", ["lost-work", "damaged-data"])
+def test_worse_harm_says_that_a_similar_fault_was_accepted(world, worse):
     world.attack(answer(finding(harm="crash")))
     [first] = _ids(world)
     _say(world, f"autoloop accept {first}: only a crash")
     world.edit("is not None:", "== 2:")
-    world.attack(answer(finding(harm="lost-work"), finding(reproduction="NEW")))
+    world.attack(answer(finding(harm=worse), finding(reproduction="NEW")))
 
     assert "Harm: crash\n```\nREPRO" in world.prompts[1]  # so that the reviewer can compare it
-    similar = f"harm `lost-work`. A similar one was accepted before: `{first}`, harm `crash`\n"
+    similar = f"harm `{worse}`. A similar one was accepted before: `{first}`, harm `crash`\n"
     assert similar in world.comments[-1]["body"]
     assert world.comments[-1]["body"].count("A similar one") == 1
 
