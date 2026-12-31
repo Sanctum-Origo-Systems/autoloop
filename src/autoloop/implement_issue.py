@@ -2943,6 +2943,8 @@ def create_pr(
     )
     url = result.stdout
     if result.returncode != 0:
+        if cfg.forge == "gitlab" and "(HTTP 401)" in result.stderr:  # refused, so there is none
+            stop_if_failed(result, "The pull request couldn't be created")
         # It also fails if GitHub opened the PR and only the answer got lost.
         try:
             url = _find_open_pr(cfg, branch, repo_dir)

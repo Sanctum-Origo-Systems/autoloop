@@ -6,6 +6,7 @@ processes, and git with a local bare remote.
 
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from autoloop import gitlab, implement_issue
+from autoloop import doctor, gitlab, implement_issue
 from autoloop.attack import _reviewer_env
 from autoloop.config import (
     AutoLoopConfig,
@@ -70,7 +71,13 @@ class Server:
                 "new_mr": mr,
                 "pipelines": _read("pipelines"),
                 "jobs": {},
-                "others": {"user": {"id": 7, "username": "fox"}, "users": []},
+                "labels": {},
+                "others": {
+                    "user": {"id": 7, "username": "fox"},
+                    "users": [],
+                    PROJECT: {"path_with_namespace": REPO, "permissions": {}},
+                },
+                "version": "glab 1.141.0 (891223a45)",
                 "answers": {
                     f"GET {PROJECT}/repository/branches/autoloop%2F3-feat-median-of-a-list-of-"
                     "numbers": [json.dumps(_read("branch")), "", 0]
@@ -589,7 +596,7 @@ def test_only_a_repo_on_gitlab_changes_anything(server, tmp_path):
         for command in ("triage", "implement"):
             gitlab.prepare(command, tmp_path)
     _write_toml(tmp_path, 'forge = "gitlab"')
-    others = ("doctor", "eval", "fix-pr", "init", "plan", "run", "setup", "triage", "upgrade")
+    others = ("eval", "fix-pr", "init", "plan", "run", "setup", "triage", "upgrade")
     for command in others:
         with pytest.raises(SystemicError, match=f"`autoloop {command}` doesn't work with GitLab"):
             gitlab.prepare(command, tmp_path)
@@ -973,6 +980,359 @@ def test_prune_asks_about_the_merge_request(server, repo):
     result = _autoloop(repo, "prune")
     assert "0 kept" in result.stdout, result.stdout
     assert BRANCH not in _git(repo, "branch")
+
+
+# --- The login, before a run ---
+
+NO_LOGIN = "GitLab: 401 Unauthorized (HTTP 401)."
+# What GitLab's docs say about the kind of token that has no single permissions.
+NO_API_SCOPE = json.dumps(
+    {
+        "error": "insufficient_scope",
+        "error_description": "The request requires higher privileges than provided by the access "
+        "token.",
+        "scope": "api",
+    }
+)
+RENEWAL = 'ERROR  \n\n  oauth2: "invalid_grant" "The provided authorization grant is invalid".\n'
+
+
+def _lacks(name: str) -> str:
+    text = f"requires a fine-grained personal access token with the following project permissions: [{name}]."
+    return json.dumps({"error": "insufficient_granular_scope", "error_description": text})
+
+
+def _question(name: str) -> str:
+    method, path, _ = gitlab._PERMISSIONS[name]
+    return f"{method} {PROJECT}/{path}"
+
+
+def _expect_no_start(server, result: subprocess.CompletedProcess, *expected: str) -> None:
+    assert result.returncode == 1, result.stdout
+    assert result.stderr.startswith("Run stopped: ")
+    for text in expected:
+        assert text in result.stderr
+    assert "Nothing was started, and no label was changed." in result.stderr
+    assert server.claude() == []
+    state = server.state
+    assert [state["issues"][n]["labels"] for n in "24"] == [["ready"], ["ready"]]
+    assert "issues/2" not in state["notes"]
+    assert "autoloop/" not in _git(server.folder / "origin.git", "branch")
+
+
+@pytest.mark.parametrize("command", ["implement", "implement --issue 2", "review-pr 2"])
+def test_nothing_starts_without_a_login(server, repo, monkeypatch, command):
+    monkeypatch.delenv("GITLAB_TOKEN")
+    result = _autoloop(repo, *command.split())
+    _expect_no_start(server, result, NO_LOGIN, "Log in with `glab auth login")
+
+
+def test_nothing_starts_with_an_expired_token(server, repo):
+    (server.folder / "expired").touch()
+    result = _autoloop(repo, "implement")
+    _expect_no_start(server, result, NO_LOGIN, "Put a valid token in the variable GITLAB_TOKEN")
+
+
+@pytest.mark.parametrize("name", gitlab._PERMISSIONS)
+def test_nothing_starts_if_the_token_lacks_a_permission(server, repo, name):
+    server.fail(_question(name), _lacks(name), "glab: HTTP 403\n")
+    _expect_no_start(server, _autoloop(repo, "implement"), f"The token lacks {name}. Create one")
+
+
+def test_nothing_starts_if_git_may_not_push(server, repo):
+    _git(repo, "remote", "set-url", "--push", "origin", str(repo / "nowhere"))
+    result = _autoloop(repo, "implement")
+    _expect_no_start(server, result, "`git push` doesn't work: fatal:", "Code: Push")
+
+
+def test_login_is_checked_once_for_a_run_and_nothing_is_changed(server, repo):
+    assert "Implemented 2 issue(s)" in _autoloop(repo, "implement", "--max-issues", "2").stdout
+    asked = [f"{method} {path}" for method, path, _ in server.asked()]
+    assert asked[0] == f"GET {PROJECT}"
+    for question in (f"GET {PROJECT}", *map(_question, gitlab._PERMISSIONS)):
+        builds = 2 if question.endswith("/merge_requests") else 0  # they ask the same
+        assert asked.count(question) == 1 + builds
+    assert "doctor-check" not in _git(server.folder / "origin.git", "branch")
+
+
+def test_review_only_asks_for_the_project_first(server, repo):
+    assert _autoloop(repo, "implement", "--issue", "2").returncode == 0
+    before = len(server.asked())
+    assert _autoloop(repo, "review-pr", "3").returncode == 0
+    asked = [path for _, path, _ in server.asked()[before:]]
+    assert asked.count(PROJECT) == 1
+    assert not any("/0" in path for path in asked)
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        (["", NO_NETWORK, 1], "GitLab can't be reached: ERROR Get"),
+        (["", RENEWAL, 1], "GitLab didn't renew the login"),
+        ([_lacks("Project: Read"), "glab: HTTP 403\n", 1], "The token lacks Project: Read."),
+        ([NO_API_SCOPE, "glab: HTTP 403\n", 1], "The token lacks the scope `api`."),
+        (["Retry later\n", "glab: HTTP 429\n", 1], "(HTTP 429). Try again later."),
+        ([LOGIN_PAGE, "", 0], "maybe a login page"),
+        ([json.dumps([]), "", 0], "not a project"),
+        # A public project, and a token for another one.
+        ([json.dumps({"path_with_namespace": REPO}), "", 0], f"may not read {REPO}."),
+        (['{"message":"404 Not found"}', "glab: HTTP 404\n", 1], f"has no project {REPO}"),
+        (
+            [json.dumps({"path_with_namespace": "acme/hen", "permissions": {}}), "", 0],
+            "is now acme/hen. Change `repo`",
+        ),
+    ],
+)
+def test_reason_why_the_login_does_not_do(server, answer, expected):
+    server.change(lambda state: state["answers"].update({f"GET {PROJECT}": answer}))
+    with pytest.raises(gitlab.GitLabError) as caught:
+        gitlab.check_login(REPO)
+    assert expected in str(caught.value)
+
+
+def test_public_project_does_not_hide_that_nobody_is_logged_in(server):
+    public = [json.dumps({"path_with_namespace": REPO}), "", 0]
+    (server.folder / "expired").touch()
+    server.change(lambda state: state["answers"].update({f"GET {PROJECT}": public}))
+    server.fail("GET user", '{"message":"401 Unauthorized"}', "glab: HTTP 401\n")
+    (server.folder / "expired").unlink()
+    with pytest.raises(gitlab.GitLabError, match="401 Unauthorized"):
+        gitlab.check_login(REPO)
+
+
+def test_token_that_may_not_ask_for_its_account_is_a_login(server):
+    server.fail(f"GET {PROJECT}", '{"message":"404 Not found"}', "glab: HTTP 404\n")
+    server.fail("GET user", _lacks("User: Read"), "glab: HTTP 403\n")
+    with pytest.raises(gitlab.GitLabError, match="has no project"):
+        gitlab.check_login(REPO)
+
+
+def test_what_cannot_be_found_out_is_not_called_missing(server):
+    server.fail(_question("Work Item: Update"), "Oh\n", "glab: HTTP 500\n")
+    [unknown] = gitlab.check_permissions(REPO)
+    assert unknown == "Work Item: Update (GitLab: Oh (HTTP 500))"
+
+
+def test_missing_glab_is_named(server, monkeypatch):
+    monkeypatch.setenv("PATH", str(server.folder.parent))
+    with pytest.raises(gitlab.GitLabError, match="couldn't be started.*Install it: https"):
+        gitlab.check_login(REPO)
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Type": "text/html"},
+        {"Content-Type": ""},
+        {"X-Gitlab-Meta": "", "Content-Type": "text/csv"},
+    ],
+)
+@pytest.mark.parametrize("args", [["view", "2", "--json", "title"], ["diff", "2"]])
+def test_answer_of_another_kind_is_an_error(server, capsys, headers, args):
+    """Also if its text looks right."""
+    calls = {
+        f"GET {PROJECT}/merge_requests/2": [json.dumps(_read("mr")), "", 0],
+        f"GET {PROJECT}/merge_requests/2/raw_diffs": ["diff --git a/fox b/fox\n", "", 0],
+    }
+    [call] = [call for call in calls if call.endswith("raw_diffs") is (args[0] == "diff")]
+    server.change(lambda state: state["answers"].update({call: [*calls[call], headers]}))
+    assert gitlab.main(["pr", *args, "--repo", REPO]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "This isn't GitLab's answer" in err
+
+
+@pytest.mark.parametrize("kind", ["application/json", "text/plain"])
+def test_answer_of_another_server_is_an_error(monkeypatch, kind):
+    """glab follows a redirect to it, and doesn't say so."""
+    output = f"HTTP/2.0 200 OK\nContent-Type: {kind}\nServer: fox\n\n[]"
+    result = subprocess.CompletedProcess([], 0, output, "")
+    monkeypatch.setattr(gitlab.subprocess, "run", lambda *args, **kwargs: result)
+    with pytest.raises(gitlab.GitLabError, match="This isn't GitLab's answer"):
+        gitlab._glab("projects/1", kind=kind)
+
+
+@pytest.mark.parametrize("can_push", [True, False])
+def test_login_that_runs_out_during_a_build(server, repo, can_push):
+    """With an SSH key, git can still push then."""
+    (server.folder / "expires").touch()
+    if not can_push:
+        hook = server.folder / "origin.git" / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho 'HTTP Basic: Access denied'\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+    result = _autoloop(repo, "implement", "--max-issues", "2")
+
+    assert result.returncode == 1
+    what = "The pull request couldn't be created" if can_push else "The branch couldn't be pushed"
+    assert f"Run stopped: {what}" in result.stderr
+    assert "Access denied" in result.stderr or NO_LOGIN[:-1] in result.stderr
+    assert len(server.claude()) == 2  # the agent and the reviewer of #2, and nothing for #4
+    assert list(server.state["merge_requests"]) == ["2"]
+    assert "fox2.txt" in _git(repo, "show", "--stat", BRANCH)
+    # GitLab lets nobody change the label now, so a person gets the command.
+    command = f"glab issue update 2 --repo {REPO} --unlabel in-progress --label ready"
+    assert command in result.stdout
+
+    for name in ("expires", "expired"):
+        (server.folder / name).unlink()
+    if not can_push:
+        hook.unlink()
+    server.change(lambda state: state["issues"]["2"].update(labels=["ready"]))
+    result = _autoloop(repo, "implement", "--issue", "2")
+    assert "Kept the earlier build of #2" in result.stdout, result.stdout + result.stderr
+    assert server.state["issues"]["2"]["labels"] == ["in-review"]
+
+
+# --- doctor ---
+
+
+def _has_part_of_token(text: str) -> bool:
+    return any(TOKEN[n : n + 8] in text for n in range(len("glpat-"), len(TOKEN) - 7))
+
+
+def _doctor(repo: Path) -> tuple[int, dict[str, str]]:
+    """Return the exit code, and the line of each check with its mark in front."""
+    result = _autoloop(repo, "doctor")
+    assert result.stderr == ""
+    assert not _has_part_of_token(result.stdout)
+    lines = re.findall(r"^\x1b\[\d+m(.)\x1b\[0m (.+?): (.*)", result.stdout, re.MULTILINE)
+    return result.returncode, {name: f"{mark} {text}" for mark, name, text in lines}
+
+
+@pytest.fixture()
+def ready_repo(server, repo) -> Path:
+    """A repo in which doctor finds nothing wrong."""
+    (repo / ".claude").mkdir()
+    rules = {"permissions": {"allow": ["Bash(git rm *)"]}}
+    (repo / ".claude" / "settings.json").write_text(json.dumps(rules), encoding="utf-8")
+    (repo / ".gitignore").write_text(".autoloop.lock\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "files")
+    _git(repo, "push", "-q")
+    server.change(lambda state: state.update(labels=dict.fromkeys(doctor.GITLAB_LABELS, {})))
+    text = '#!/bin/sh\necho "2.1.358 --settings"\n'
+    (server.folder / "claude").write_text(text, encoding="utf-8")
+    return repo
+
+
+GITLAB_CHECKS = {
+    "settings for GitLab",
+    "glab CLI",
+    "GitLab login and project",
+    "GitLab permissions",
+    "git fetch and push",
+    "GitLab labels",
+}
+
+
+def test_doctor_with_a_working_login(server, ready_repo):
+    branches = _git(server.folder / "origin.git", "for-each-ref")
+    before = _git(ready_repo, "for-each-ref")
+    code, checks = _doctor(ready_repo)
+    assert code == 0, checks
+    assert {name for name, line in checks.items() if line[0] == "✓"} >= GITLAB_CHECKS
+    assert not [name for name in checks if "gh CLI" in name]
+    assert "Not checked: when the login expires" in checks["GitLab permissions"]
+    assert "Not checked: whether rules" in checks["git fetch and push"]
+    assert {"verify_cmd", "default branch", "CLAUDE.md", "Worktree isolation"} <= set(checks)
+    assert _git(server.folder / "origin.git", "for-each-ref") == branches
+    assert _git(ready_repo, "for-each-ref") == before
+    changes = [path for method, path, _ in server.asked() if method != "GET"]
+    assert all("/0" in path or path.endswith("/merge_requests") for path in changes)
+    assert list(server.state["merge_requests"]) == ["2"]
+
+
+@pytest.mark.parametrize("kind", ["no login", "expired", "no network"])
+def test_doctor_names_the_reason_and_what_to_do(server, ready_repo, monkeypatch, kind):
+    if kind == "no login":
+        monkeypatch.delenv("GITLAB_TOKEN")
+    elif kind == "expired":
+        (server.folder / "expired").touch()
+    else:
+        server.change(lambda state: state.update(always=["", NO_NETWORK, 1]))
+    code, checks = _doctor(ready_repo)
+    assert code == 1
+    reason, advice = {
+        "no login": (NO_LOGIN, "Log in with `glab auth login --hostname gitlab.com`"),
+        "expired": (NO_LOGIN, "Put a valid token in the variable GITLAB_TOKEN"),
+        "no network": ("GitLab can't be reached", "Check the network"),
+    }[kind]
+    line = checks["GitLab login and project"]
+    assert line[0] == "✗" and reason in line and advice in line
+    for name in ("GitLab permissions", "GitLab labels"):
+        assert checks[name] == f"! {doctor.NO_LOGIN}"
+    assert checks["git fetch and push"][0] == "✓"  # this one needs no `glab`
+
+
+def test_doctor_names_missing_permissions_and_labels(server, ready_repo):
+    names = "Merge Request: Create", "Work Item: Update"
+    for name in names:
+        server.fail(_question(name), _lacks(name), "glab: HTTP 403\n")
+    server.change(lambda state: state["labels"].pop("in-review"))
+    code, checks = _doctor(ready_repo)
+    assert code == 1
+    assert checks["GitLab permissions"][0] == "✗"
+    assert all(name in checks["GitLab permissions"] for name in names)
+    assert checks["GitLab labels"] == "! missing: in-review"
+
+
+def test_doctor_says_what_it_could_not_check(server, ready_repo):
+    server.fail(_question("Work Item: Update"), "Oh\n", "glab: HTTP 500\n")
+    server.fail(f"GET {PROJECT}/labels", _lacks("Label: Read"), "glab: HTTP 403\n")
+    code, checks = _doctor(ready_repo)
+    assert code == 0
+    assert checks["GitLab permissions"].startswith("! couldn't be checked: Work Item: Update (")
+    assert checks["GitLab labels"].startswith("! couldn't be checked: ")
+    assert "[Label: Read]" in checks["GitLab labels"]
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("glab version 1.33.0", "✓ glab CLI installed (1.33.0)"),
+        ("Current glab version: 1.53.0", "✓ glab CLI installed (1.53.0)"),
+        ("glab 1.32.0 (2024-01-01)", "✗ glab CLI 1.32.0 is too old; 1.33 is needed"),
+        ("glab DEV", "! glab CLI installed, but it doesn't say its version; 1.33 is needed"),
+    ],
+)
+def test_doctor_looks_at_the_version_of_glab(server, version, expected):
+    server.change(lambda state: state.update(version=version))
+    status, text = doctor.check_glab()
+    assert f"{ {True: '✓', False: '✗', doctor.WARN: '!'}[status] } {text}" == expected
+
+
+def test_doctor_without_glab_or_git_access(server, ready_repo, monkeypatch):
+    (server.folder / "glab").unlink()
+    folders = [f for f in os.environ["PATH"].split(os.pathsep) if not (Path(f) / "glab").exists()]
+    monkeypatch.setenv("PATH", os.pathsep.join(folders))
+    url = f"https://fox:{TOKEN}@localhost:1/widget.git"
+    _git(ready_repo, "remote", "set-url", "origin", url)
+    code, checks = _doctor(ready_repo)
+    assert code == 1
+    assert checks["glab CLI"] == "✗ glab CLI not found"
+    assert "Install it: https://" in checks["GitLab login and project"]
+    assert checks["git fetch and push"].startswith("✗ `git fetch` doesn't work: ")
+    assert "Code: Download" in checks["git fetch and push"]
+
+
+def test_doctor_shows_no_part_of_a_token(server, ready_repo):
+    """Only the end of the tests' output is shown, and that can start within a token."""
+    tail = "x" * 480
+    toml = (ready_repo / "autoloop.toml").read_text(encoding="utf-8")
+    command = f'verify_cmd = "echo {TOKEN} {tail}; false"'
+    toml = re.sub("^verify_cmd = .*$", command, toml, flags=re.MULTILINE)
+    _write_toml(ready_repo, toml)
+    code, checks = _doctor(ready_repo)
+    assert code == 1
+    assert f'echo *** {tail}; false" → exit 1)' in checks["verify_cmd"]
+
+
+def test_doctor_names_settings_that_every_build_refuses(server, ready_repo):
+    toml = (ready_repo / "autoloop.toml").read_text(encoding="utf-8")
+    _write_toml(ready_repo, f'pr_reviewer = "fox"\n{toml}')
+    code, checks = _doctor(ready_repo)
+    assert code == 1
+    assert "`pr_reviewer`" in checks["settings for GitLab"]
 
 
 # --- The script for a real round ---

@@ -350,7 +350,8 @@ def main():
         parser.error("--ignore-open-prs requires --issue")
 
     from autoloop.config import RepoContext, load_config
-    from autoloop.gitlab import prepare, refuse_other_settings
+    from autoloop.gitlab import check_before_run, prepare, refuse_other_settings
+    from autoloop.interrupt import exit_on_signals
 
     asks_gitlab = prepare(args.command, Path.cwd())
 
@@ -370,6 +371,8 @@ def main():
     cfg = load_config() if needs_ctx and args.command != "doctor" else None
     if asks_gitlab and args.command in ("implement", "review-pr"):
         refuse_other_settings(cfg, args)
+        with exit_on_signals():
+            check_before_run(args.command, cfg.repo, Path.cwd())
     ctx = RepoContext(repo_dir=Path.cwd()) if needs_ctx else None
 
     if args.command == "init":

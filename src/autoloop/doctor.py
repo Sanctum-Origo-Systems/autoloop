@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import re
 import shutil
 import subprocess
 import tempfile
 import uuid
+from argparse import Namespace
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal
 
+from autoloop import gitlab
 from autoloop.claude_runner import run_claude
 from autoloop.config import (
     AutoLoopConfig,
     RepoContext,
+    SystemicError,
     default_branch_name,
     default_branch_ref,
 )
+from autoloop.redact import clean_output
 
 # A check fn may return WARN instead of True/False: reported, but does not fail doctor.
 WARN: Literal["warn"] = "warn"
@@ -274,6 +280,150 @@ def check_gh_cli_installed() -> tuple[bool, str]:
     return True, "gh CLI installed and authenticated"
 
 
+# --- For a repo on GitLab ---
+
+MIN_GLAB = (1, 33)  # the oldest one that AutoLoop was tried with
+GITLAB_LABELS = ("ready", "in-progress", "in-review", "needs-human", "needs-design")
+NO_LOGIN = "not checked, because the login has to work first"
+
+
+def check_glab() -> tuple[bool | Literal["warn"], str]:
+    """Check that GitLab's command line tool is there, and new enough."""
+    try:
+        result = subprocess.run(["glab", "--version"], capture_output=True, text=True, timeout=10)
+    except FileNotFoundError:
+        return False, "glab CLI not found"
+    if result.returncode != 0:
+        return False, "glab CLI failed to run"
+    version = re.search(r"\b(\d+)\.(\d+)[\w.-]*", result.stdout + result.stderr)
+    oldest = ".".join(map(str, MIN_GLAB))
+    if not version:
+        return WARN, f"glab CLI installed, but it doesn't say its version; {oldest} is needed"
+    if (int(version[1]), int(version[2])) < MIN_GLAB:
+        return False, f"glab CLI {version[0]} is too old; {oldest} is needed"
+    return True, f"glab CLI installed ({version[0]})"
+
+
+def check_gitlab_settings(cfg: AutoLoopConfig) -> tuple[bool, str]:
+    """Check that no setting makes every build stop."""
+    try:
+        gitlab.refuse_other_settings(cfg, Namespace())
+    except SystemicError as exc:
+        return False, str(exc)
+    return True, "autoloop.toml has no setting that doesn't work with GitLab yet"
+
+
+def check_gitlab_permissions(repo: str) -> tuple[bool | Literal["warn"], str]:
+    """Check what the login may do, without changing anything."""
+    unknown = gitlab.check_permissions(repo, for_status=True)
+    if unknown:
+        return WARN, f"couldn't be checked: {', '.join(unknown)}"
+    return True, (
+        "the login may read and change issues and merge requests, and read branches and "
+        "pipelines. Not checked: when the login expires, and in a public project, whether it may "
+        "read what others can't see"
+    )
+
+
+def check_gitlab_git(ctx: RepoContext, cfg: AutoLoopConfig) -> tuple[bool, str]:
+    """Check that git can fetch and push, without changing anything here or on the server."""
+    gitlab.try_git(ctx.repo_dir, "fetch", "--dry-run", "origin", default_branch_name(cfg))
+    gitlab.try_push(ctx.repo_dir)
+    return True, (
+        "git can fetch from origin and push to it (dry run). Not checked: whether rules of the "
+        "project, for example for protected branches, refuse branches named autoloop/..."
+    )
+
+
+def check_gitlab_labels(repo: str) -> tuple[bool | Literal["warn"], str]:
+    """Check that the labels which builds use are there."""
+    try:
+        there = {label["name"] for label in gitlab.ask_all(f"{gitlab._project(repo)}/labels")}
+    except gitlab.GitLabError as exc:
+        return WARN, f"couldn't be checked: {exc}"
+    if missing := [name for name in GITLAB_LABELS if name not in there]:
+        return WARN, f"missing: {', '.join(missing)}"
+    return True, f"found: {', '.join(GITLAB_LABELS)}"
+
+
+def _gitlab_checks(ctx: RepoContext, cfg: AutoLoopConfig) -> list[Check]:
+    """Return the checks that take the place of the one for `gh`."""
+
+    @functools.cache
+    def login_problem() -> str:
+        if not cfg.repo:
+            return "autoloop.toml has no valid `repo`"
+        try:
+            gitlab.check_login(cfg.repo)
+        except gitlab.GitLabError as exc:
+            return str(exc)
+        return ""
+
+    def check_login() -> tuple[bool, str]:
+        works = f"logged in to {gitlab.HOST}, and {cfg.repo} can be reached"
+        return not login_problem(), login_problem() or works
+
+    def with_login(check: Callable[[str], tuple]) -> Callable[[], tuple]:
+        return lambda: (WARN, NO_LOGIN) if login_problem() else check(cfg.repo)
+
+    return [
+        Check(
+            name="settings for GitLab",
+            fn=lambda: check_gitlab_settings(cfg),
+            fix_hint="remove them from autoloop.toml",
+        ),
+        Check(
+            name="glab CLI",
+            fn=check_glab,
+            fix_hint="see https://gitlab.com/gitlab-org/cli#installation",
+        ),
+        Check(
+            name="GitLab login and project",
+            fn=check_login,
+            fix_hint='run "glab auth status" to see which login glab uses',
+        ),
+        Check(
+            name="GitLab permissions",
+            fn=with_login(check_gitlab_permissions),
+            fix_hint=f"a fine-grained token needs {', '.join(gitlab.NEEDED)}",
+        ),
+        Check(
+            name="git fetch and push",
+            fn=lambda: check_gitlab_git(ctx, cfg),
+            fix_hint='run "git fetch origin" by hand, and look at "git remote -v"',
+        ),
+        Check(
+            name="GitLab labels",
+            fn=with_login(check_gitlab_labels),
+            fix_hint=f'create each missing one with "glab label create --repo {cfg.repo} --name '
+            "<name>\"; if they can't be read, look at them in the project, under Manage > Labels",
+        ),
+    ]
+
+
+def _without_secrets(fn: Callable[[], tuple]) -> Callable[[], tuple]:
+    """Return *fn* so that no token can be in its message, wherever it comes from."""
+
+    def check() -> tuple:
+        try:
+            status, message = fn()
+        except Exception as exc:
+            status, message = False, str(exc)
+        return status, clean_output(message)
+
+    return check
+
+
+# `autoloop setup` and `autoloop init` don't work with GitLab yet.
+_GITLAB_HINTS = {
+    "autoloop.toml": "correct it by hand",
+    ".claude/settings.json": "create it by hand, with permissions.allow rules for what the "
+    "agent may run",
+    ".autoloop.lock gitignored": "add .autoloop.lock to .gitignore; "
+    'if tracked, run "git rm --cached .autoloop.lock"',
+}
+
+
 def check_claude_session(ctx: RepoContext) -> tuple[bool, str]:
     """Check if an active Claude Code session is running in the working directory."""
     from autoloop.implement_issue import detect_active_claude_session
@@ -376,6 +526,8 @@ def check_verify_cmd(ctx: RepoContext, cfg: AutoLoopConfig | None = None) -> tup
         return True, f'verify_cmd passes ("{cfg.verify_cmd}" → exit 0)'
 
     combined = (result.stdout + result.stderr).strip()
+    if cfg.forge == "gitlab":
+        combined = clean_output(combined)  # before it is cut, or half a token could stay
     tail = combined[-500:] if len(combined) > 500 else combined
     msg = f'verify_cmd failed ("{cfg.verify_cmd}" → exit {result.returncode})'
     if tail:
@@ -529,6 +681,11 @@ def get_checks(
         ),
     ]
 
+    on_gitlab = gitlab.is_on_gitlab(ctx.repo_dir)
+    if on_gitlab:
+        [place] = [n for n, check in enumerate(checks) if check.fn is check_gh_cli_installed]
+        checks[place : place + 1] = _gitlab_checks(ctx, cfg)
+
     if cfg.implement_isolation == "worktree":
         checks.append(
             Check(
@@ -549,6 +706,11 @@ def get_checks(
                 "and git commit, and denies git push",
             )
         )
+
+    if on_gitlab:
+        for check in checks:
+            check.fn = _without_secrets(check.fn)
+            check.fix_hint = _GITLAB_HINTS.get(check.name, check.fix_hint)
 
     return checks
 
