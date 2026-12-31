@@ -124,7 +124,7 @@ VERDICT:
 
 OPEN QUESTIONS:
 Look for these three gaps, which an implementer would have to fill by guessing:
-1. Does the issue contradict a line under REFERENCED SPEC SECTIONS?
+1. Does the issue contradict a line of a referenced spec section, if any are given at the end?
 2. Does the issue list the files to change, but leave out a file that has to change too?
 3. Does it delete, overwrite, publish or migrate something without saying what happens
    when a step fails?

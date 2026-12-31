@@ -117,7 +117,7 @@ def test_prompt_asks_the_three_questions(world):
 
     (prompt,) = world.prompts
     rules = " ".join(prompt.partition("OPEN QUESTIONS")[2].partition("Respond with")[0].split())
-    assert "contradict a line under REFERENCED SPEC SECTIONS" in rules
+    assert "contradict a line of a referenced spec section" in rules
     assert "leave out a file that has to change too" in rules
     assert "delete, overwrite, publish or migrate" in rules
     assert "when a step fails" in rules
