@@ -17,9 +17,11 @@ The kill rate is `killed / (killed + survived)`. Timed-out mutants are listed se
 
 ## When a result is not scored
 
-The tests first run once on the unmutated code, with the same timeout and memory limit. The result is not scored, and no kill rate is shown, when:
+The tests first run on the unmutated code, with the same timeout and memory limit. If they fail, they run once more, in case a test is flaky. If they pass then, the build goes on, and the log and the pull request name the tests that failed the first time as probably flaky. AutoLoop reads the names from the summary that pytest prints. With another test runner, the log and the pull request only say that the first run failed.
 
-- that first run fails, times out or goes over the memory limit (no mutant runs then), or
+The result is not scored, and no kill rate is shown, when:
+
+- the tests fail twice on the unmutated code, time out or go over the memory limit (no mutant runs then), or
 - at least 2 mutants timed out and they are more than a quarter of the mutants that ran.
 
 With `mutation.threshold` above `0`, a result that is not scored fails the gate. Implement then posts the reason on the issue and labels it `needs-human` without another attempt, because new code can't fix a timeout setting. With `threshold = 0` the build continues, and the PR comment says why the result was not scored. A single timed-out mutant never fails a build.
@@ -32,7 +34,11 @@ The first run differs from the normal test run (`verify_cmd`) in three ways:
 - It uses `mutation.test_cmd`, if you set it.
 - `mutation.timeout` and `mutation.memory_limit` apply instead of `test_timeout`.
 
-The log shows the last 40 lines of the test output, and the comment the last 1,500 characters. If the tests failed, both also give the command that repeats the run with the two variables.
+The log shows the last 40 lines of the test output. The comment gives the reason first, and then up to 1,500 characters from the end of the output. If the tests failed, both also give the command that repeats the run with the two variables.
+
+### When the tests need too much memory
+
+`mutation.memory_limit` is for all processes of the test run together, so the cause is not necessarily the code of the issue. Run fewer test processes in parallel, or raise the limit. When the tests pass but use 90% of the limit or more, the log says how much they used.
 
 ### The default branch is checked first
 

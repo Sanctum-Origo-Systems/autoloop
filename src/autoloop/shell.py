@@ -27,6 +27,16 @@ class CommandStopped(Exception):
     """The caller's `stop` event was set, so the command was killed or never started."""
 
 
+class ShellResult(subprocess.CompletedProcess):
+    """What `run_shell` returns.
+
+    `peak_memory_mb` is the most memory that the process group was seen to use, or 0 if
+    `run_shell` got no memory limit.
+    """
+
+    __slots__ = ("peak_memory_mb",)
+
+
 def _kill_group(proc: subprocess.Popen) -> None:
     """SIGKILL the process group led by `proc`, ignoring a group that already exited."""
     try:
@@ -125,20 +135,21 @@ def _communicate_within_memory(
     timeout: float | None,
     memory_limit: float,
     stop: threading.Event | None,
-) -> tuple[Any, Any]:
+) -> tuple[Any, Any, int]:
     """`_communicate(proc, timeout, stop)` that also polls the group's memory use.
 
-    Raises MemoryLimitExceeded when the group is over `memory_limit` MB. The caller kills
-    the group.
+    Returns the highest use in MB as a third value. Raises MemoryLimitExceeded when the group is
+    over `memory_limit` MB. The caller kills the group.
     """
     deadline = None if timeout is None else time.monotonic() + timeout
+    peak_kb = 0
     while True:
         wait = _MEMORY_POLL_SECONDS
         if deadline is not None:
             wait = max(0, min(wait, deadline - time.monotonic()))
         try:
             # Retrying after a timeout loses no output.
-            return _communicate(proc, wait, stop)
+            return *_communicate(proc, wait, stop), peak_kb // 1024
         except subprocess.TimeoutExpired as exc:
             if deadline is not None and time.monotonic() >= deadline:
                 exc.timeout = timeout  # report the caller's timeout, not the poll interval
@@ -146,6 +157,7 @@ def _communicate_within_memory(
         # A slow or stuck `ps` must not delay the caller's timeout or `stop`.
         remaining = None if deadline is None else max(0, deadline - time.monotonic())
         rss_kb = _group_rss_kb(proc.pid, remaining, stop)
+        peak_kb = max(peak_kb, rss_kb or 0)
         if rss_kb is not None and rss_kb > memory_limit * 1024:
             raise MemoryLimitExceeded(
                 f"Command '{proc.args}' used {rss_kb // 1024} MB, over the {memory_limit} MB limit"
@@ -160,7 +172,7 @@ def run_shell(
     memory_limit: float = 0,
     stop: threading.Event | None = None,
     **kwargs: Any,
-) -> subprocess.CompletedProcess:
+) -> ShellResult:
     """Run `command` with `shell=True` in its own session, like `subprocess.run`.
 
     `subprocess.run` only kills the shell on timeout, leaving its descendants running.
@@ -180,9 +192,12 @@ def run_shell(
     if capture_output:
         kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
     with subprocess.Popen(command, shell=True, start_new_session=True, **kwargs) as proc:
+        peak_memory_mb = 0
         try:
             if memory_limit > 0:
-                stdout, stderr = _communicate_within_memory(proc, timeout, memory_limit, stop)
+                stdout, stderr, peak_memory_mb = _communicate_within_memory(
+                    proc, timeout, memory_limit, stop
+                )
             else:
                 stdout, stderr = _communicate(proc, timeout, stop)
         except subprocess.TimeoutExpired:
@@ -192,4 +207,6 @@ def run_shell(
         except BaseException:
             _kill_group(proc)
             raise
-    return subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+    result = ShellResult(command, proc.returncode, stdout, stderr)
+    result.peak_memory_mb = peak_memory_mb
+    return result

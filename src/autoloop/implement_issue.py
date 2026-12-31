@@ -74,6 +74,7 @@ from autoloop.mutation import (
     run_mutants,
 )
 from autoloop.mutation_copies import remove_temporary_worktree
+from autoloop.phases import PhaseTimes, describe_phases
 from autoloop.private_files import (
     changed_entries,
     files_outside_git,
@@ -328,6 +329,8 @@ def build_pr_body(
     cache_creation_tokens: int = 0,
     cache_read_tokens: int = 0,
     permission_denials: list[str] | None = None,
+    phases: dict[str, float] | None = None,
+    flaky_tests: list[str] | None = None,
 ) -> str:
     """Build the PR description markdown."""
     body = (
@@ -346,7 +349,8 @@ def build_pr_body(
             f"## AutoLoop Run Stats\n"
             f"- Attempts: {attempts}/{cfg.max_retries}\n"
             f"- Duration: {duration:.0f}s\n"
-            f"- Input tokens: {input_tokens:,}\n"
+            + (f"- Phases: {describe_phases(phases)}\n" if phases else "")
+            + f"- Input tokens: {input_tokens:,}\n"
             f"- Cache creation tokens: {cache_creation_tokens:,}\n"
             f"- Cache read tokens: {cache_read_tokens:,}\n"
             f"- Output tokens: {output_tokens:,}\n"
@@ -357,8 +361,25 @@ def build_pr_body(
         body += "## Permission Denials\nThe implement agent was denied these tool calls:\n"
         body += "".join(f"- `{d}`\n" for d in permission_denials)
         body += "\n"
+    if flaky_tests:
+        body += (
+            "## Probably Flaky Tests\n"
+            "Before the mutation check, the tests failed once and then passed on the same code:\n"
+            f"{code_block(describe_flaky_tests(flaky_tests))}\n\n"
+        )
     body += "Automated implementation by AutoLoop."
     return body
+
+
+MAX_FLAKY_TESTS = 10
+
+
+def describe_flaky_tests(names: list[str]) -> str:
+    """Return the first few names, one on each line. Not safe as Markdown without a code block."""
+    lines = names[:MAX_FLAKY_TESTS]
+    if len(names) > MAX_FLAKY_TESTS:
+        lines.append(f"and {len(names) - MAX_FLAKY_TESTS} more")
+    return "\n".join(lines)
 
 
 # <<EOF, <<'EOF', <<"EOF" and <<-EOF, but not a here-string (<<<) or a shift such as 1<<2.
@@ -491,11 +512,13 @@ def log_run(
     auto_merge: dict | None = None,
     impl_cost_usd: float | None = None,
     review_cost_usd: float | None = None,
+    phases: dict[str, float] | None = None,
 ):
     """Append a JSON entry to ctx.data_dir/run_history.jsonl, the file eval reads.
 
     cost_usd is the run total; impl_cost_usd and review_cost_usd record its split when given.
     model is the resolved model id that did the work, after autoloop.toml and env overrides.
+    phases has the seconds of each phase, which add up to duration. Older lines don't have it.
     """
     entry = {
         "timestamp": datetime.now(UTC).isoformat(),
@@ -515,6 +538,8 @@ def log_run(
         entry["impl_cost_usd"] = round(impl_cost_usd, 2)
     if review_cost_usd is not None:
         entry["review_cost_usd"] = round(review_cost_usd, 2)
+    if phases is not None:
+        entry["phases"] = {name: round(seconds) for name, seconds in phases.items()}
     if pr_number is not None:
         entry["pr_number"] = pr_number
     if auto_merge is not None:
@@ -1237,7 +1262,8 @@ def post_timeout_failure(number: int, attempt: int, timeout_seconds: int):
 
 def post_attempt_failure(number: int, attempt: int, errors: str):
     """Post verification failure as a comment on the issue."""
-    comment = f"**AutoLoop Attempt {attempt} failed:**\n\n{code_block(publishable(errors)[-2000:])}"
+    end = publishable(errors)[-MAX_FAILURE_CHARS:]
+    comment = f"**AutoLoop Attempt {attempt} failed:**\n\n{code_block(end)}"
     subprocess.run(
         ["gh", "issue", "comment", str(number), "--repo", cfg.repo, "--body", publishable(comment)],
     )
@@ -1289,6 +1315,8 @@ class MutationReport:
 # The log gets the end of the unmutated tests' output as it is, a comment a shorter, cleaned one.
 LOG_OUTPUT_LINES = 40
 COMMENT_OUTPUT_CHARS = 1500
+# post_attempt_failure cuts the start of a longer text.
+MAX_FAILURE_CHARS = 2000
 
 
 class MutationGateError(RuntimeError):
@@ -1296,15 +1324,23 @@ class MutationGateError(RuntimeError):
 
     def __init__(self, report: MutationReport, threshold: int):
         result = report.result
-        if result.not_scored:
+        unscored = f"mutation.threshold is {threshold}%, but the mutants were not scored."
+        if result.not_scored and result.timed_out:
             # The reason goes last: the issue comment keeps only the end of a long message.
-            lines = [f"mutation.threshold is {threshold}%, but the mutants were not scored."]
+            lines = [unscored]
             lines += [f"- timed out: {describe_mutant(m)}" for m in result.timed_out]
-            if report.test_output:
-                lines += ["End of the test output:", "", report.test_output, ""]
-            if report.hint:
-                lines += [report.hint, ""]
             lines.append(f"Reason: {result.not_scored}")
+        elif result.not_scored:
+            # The unmutated tests didn't pass. The reason goes first, so the rest is cut to fit.
+            lines = [unscored, f"Reason: {result.not_scored}"]
+            if result.advice:
+                lines.append(result.advice)
+            if report.test_output:
+                lines += ["", "End of the test output:", ""]
+            details = "\n\n".join(filter(None, [report.test_output, report.hint]))
+            # 200 is for what the caller puts around this message.
+            room = MAX_FAILURE_CHARS - 200 - len("\n".join(lines))
+            lines.append(details[-room:])
         else:
             lines = [
                 f"mutation kill rate {result.kill_rate:.0%} is below mutation.threshold "
@@ -1354,13 +1390,22 @@ def run_changed_lines_stage(branch: str, repo_dir: Path | None = None) -> Mutati
     print(f"  Changed-lines mutation: {summarize_mutation_result(result)}")
     for mutant in result.timed_out:
         print(f"  Mutant timed out: {describe_mutant(mutant)}")
-    print_unmutated_output(result.test_output, result.hint)
+    print_unmutated_output(result.test_output or result.flaky_output, result.hint)
+    if result.flaky_tests:
+        print("  These tests failed once and then passed. They are probably flaky:")
+        print(describe_flaky_tests(result.flaky_tests))
     return MutationReport(
         result,
         skipped_files,
         test_output=clean_output(result.test_output, base)[-COMMENT_OUTPUT_CHARS:],
         hint=clean_output(result.hint, base),
     )
+
+
+def note_flaky_tests(report: MutationReport | None, known: list[str]) -> None:
+    """Add the flaky tests in *report* to *known*, which holds those of all attempts."""
+    if report is not None:
+        known.extend(name for name in report.result.flaky_tests if name not in known)
 
 
 def build_mutation_review_section(report: MutationReport | None) -> str:
@@ -1381,6 +1426,8 @@ def build_mutation_review_section(report: MutationReport | None) -> str:
     ):
         return ""
     lines = [f"**Changed-lines mutation:** {summarize_mutation_result(result)}"]
+    if result.advice:
+        lines += ["", result.advice]
     if report.test_output:
         lines += ["", "End of the test output:", "", code_block(report.test_output)]
     if report.hint:
@@ -2592,6 +2639,8 @@ def create_pr(
     cache_read_tokens: int = 0,
     repo_dir: Path | None = None,
     permission_denials: list[str] | None = None,
+    phases: dict[str, float] | None = None,
+    flaky_tests: list[str] | None = None,
 ) -> int | None:
     """Create PR with conventional format. Returns its number, or None if `gh` didn't name it.
 
@@ -2610,6 +2659,8 @@ def create_pr(
         cache_creation_tokens=cache_creation_tokens,
         cache_read_tokens=cache_read_tokens,
         permission_denials=permission_denials,
+        phases=phases,
+        flaky_tests=flaky_tests,
     )
     result = subprocess.run(
         [
@@ -3236,7 +3287,7 @@ def implement_single_issue(
             )
             raise
 
-        start_time = time.time()
+        phases = PhaseTimes()
         claude_results: list[ClaudeResult] = []
         review_results: list[ClaudeResult] = []
         final_attempt = 0
@@ -3289,10 +3340,12 @@ def implement_single_issue(
         reviewed_sha = None
         mutation_report = None
         denials: list[str] = []
+        flaky_tests: list[str] = []
         leaked: list[str] = []
         for attempt in range(1, cfg.max_retries + 1):
             print(f"  Attempt {attempt}/{cfg.max_retries}...")
-            result = implement(issue, previous_errors=last_errors, repo_dir=work_dir)
+            with phases.measure("agent"):
+                result = implement(issue, previous_errors=last_errors, repo_dir=work_dir)
             claude_results.append(result)
             final_attempt = attempt
             attempt_denials = format_permission_denials(result.permission_denials)
@@ -3321,12 +3374,13 @@ def implement_single_issue(
             if leaked := find_own_work(branch, work_dir, own_work):
                 break
 
-            valid, errors = verify_implementation(
-                branch,
-                issue_body=issue.get("body", ""),
-                title=issue.get("title", ""),
-                repo_dir=work_dir,
-            )
+            with phases.measure("tests"):
+                valid, errors = verify_implementation(
+                    branch,
+                    issue_body=issue.get("body", ""),
+                    title=issue.get("title", ""),
+                    repo_dir=work_dir,
+                )
             if not valid:
                 print(f"  Verification failed:\n{errors}")
                 last_errors = errors
@@ -3334,14 +3388,16 @@ def implement_single_issue(
                 continue
 
             try:
-                mutation_report = mutation_gate(
-                    branch,
-                    detect_issue_type(issue.get("body", ""), issue.get("title", "")),
-                    work_dir,
-                )
+                with phases.measure("mutation_check"):
+                    mutation_report = mutation_gate(
+                        branch,
+                        detect_issue_type(issue.get("body", ""), issue.get("title", "")),
+                        work_dir,
+                    )
             except (RuntimeError, subprocess.TimeoutExpired, subprocess.CalledProcessError) as e:
                 gate_msg = f"Mutation gate error: {e}"
                 gate_report = getattr(e, "report", None)
+                note_flaky_tests(gate_report, flaky_tests)
                 if gate_report is not None and (gate_report.test_output or gate_report.hint):
                     # run_changed_lines_stage printed the details, with more of the output.
                     print(f"  Mutation gate error: {gate_report.result.not_scored}")
@@ -3360,11 +3416,13 @@ def implement_single_issue(
                     break
                 continue
 
+            note_flaky_tests(mutation_report, flaky_tests)
             print("  Verification passed. Reviewing implementation...")
             reviewed_sha = _get_commit_sha(branch, work_dir)
-            approved, feedback, review_result = review_implementation(
-                issue, branch, repo_dir=work_dir, ctx=ctx
-            )
+            with phases.measure("review"):
+                approved, feedback, review_result = review_implementation(
+                    issue, branch, repo_dir=work_dir, ctx=ctx
+                )
             review_results.append(review_result)
             if stopped := review_result.error:
                 break
@@ -3385,7 +3443,6 @@ def implement_single_issue(
             leaked = find_own_work(branch, work_dir, own_work)
             success = not leaked
 
-        elapsed = time.time() - start_time
         impl_cost = sum(r.cost_usd for r in claude_results)
         review_cost = sum(r.cost_usd for r in review_results)
         total_cost = impl_cost + review_cost
@@ -3400,13 +3457,15 @@ def implement_single_issue(
             integrity = check_test_integrity(branch, work_dir)
             try:
                 push = ["git", "push", "-u", "origin", branch]
-                pushed = subprocess.run(push, cwd=work_dir, capture_output=True, text=True)
+                with phases.measure("push"):
+                    pushed = subprocess.run(push, cwd=work_dir, capture_output=True, text=True)
+                phase_times = phases.so_far()
                 stop_if_failed(pushed, "The branch couldn't be pushed")
                 pr_number = create_pr(
                     issue,
                     branch,
                     attempts=final_attempt,
-                    duration=elapsed,
+                    duration=sum(phase_times.values()),
                     cost_usd=total_cost,
                     input_tokens=total_input,
                     output_tokens=total_output,
@@ -3414,12 +3473,16 @@ def implement_single_issue(
                     cache_read_tokens=total_cache_read,
                     repo_dir=work_dir,
                     permission_denials=denials,
+                    phases=phase_times,
+                    flaky_tests=flaky_tests,
                 )
             except UnclearPRError as exc:
                 # A rebuild would delete the branch of the PR, so it has to look built.
                 pr_number, stopped = None, str(exc)
             except SystemicError as exc:
                 stopped, success = str(exc), False
+        phase_times = phases.so_far()
+        elapsed = sum(phase_times.values())
 
         if not success:
             if stopped:
@@ -3473,7 +3536,9 @@ def implement_single_issue(
                 run_type=STOPPED_RUN_TYPE if stopped else "implement",
                 impl_cost_usd=impl_cost,
                 review_cost_usd=review_cost,
+                phases=phase_times,
             )
+            print(f"  Duration: {elapsed:.0f}s ({describe_phases(phase_times)})")
             if stopped:
                 raise SystemicError(stopped)
             return False
@@ -3637,7 +3702,7 @@ def implement_single_issue(
             leave_build_branch(branch, repo_dir)
 
         print(f"\n--- AutoLoop Run Stats (#{issue['number']}) ---")
-        print(f"  Duration: {elapsed:.0f}s")
+        print(f"  Duration: {elapsed:.0f}s ({describe_phases(phase_times)})")
         print(f"  Claude calls: {len(all_results)}")
         print(f"  Input tokens: {total_input:,}")
         print(f"  Cache creation tokens: {total_cache_creation:,}")
@@ -3659,6 +3724,7 @@ def implement_single_issue(
             model=cfg.impl_model,
             impl_cost_usd=impl_cost,
             review_cost_usd=review_cost,
+            phases=phase_times,
             auto_merge={
                 "decision": auto_merge_decision,
                 "gates": auto_merge_gates,

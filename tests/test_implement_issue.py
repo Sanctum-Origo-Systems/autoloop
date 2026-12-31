@@ -15,6 +15,7 @@ import pytest
 
 import autoloop.claude_runner as claude_runner
 import autoloop.implement_issue as implement_issue
+from autoloop import mutation
 from autoloop.claude_runner import ClaudeResult
 from autoloop.config import AutoLoopConfig, RepoContext
 from autoloop.edits import UnsavedEditsError, stash_edits
@@ -620,6 +621,26 @@ def test_build_pr_body_includes_autoloop_stats(monkeypatch):
     assert "Total tokens: 68,300" in body
     assert "Cost: $3.42" in body
     assert "Automated implementation by AutoLoop" in body
+
+
+def test_build_pr_body_has_the_time_of_each_phase(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    phases = {"agent": 99.6, "mutation_check": 20.0, "other": 0.9}
+
+    body = build_pr_body({"number": 42, "title": "Add flag"}, attempts=1, phases=phases)
+
+    assert "- Phases: agent 100s, mutation check 20s, other 1s\n- Input tokens" in body
+
+
+def test_build_pr_body_names_flaky_tests_as_text(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    names = [f"a.py::test_fox[```@example-user {n}]" for n in range(12)]
+
+    body = build_pr_body({"number": 42, "title": "Add flag"}, flaky_tests=names)
+
+    block = body.split("````\n")[1]
+    assert block.splitlines() == [*names[:10], "and 2 more"]
+    assert "Flaky" not in build_pr_body({"number": 42, "title": "Add flag"})
 
 
 def test_build_pr_body_no_stats_when_zero_calls(monkeypatch):
@@ -1935,6 +1956,20 @@ def test_load_run_history_reads_rows_with_and_without_model(repo_ctx):
     assert [r["issue"] for r in rows] == [1, 2]
     assert "model" not in rows[0]
     assert rows[1]["model"] == "model-a"
+
+
+def test_eval_reads_rows_with_and_without_phases(repo_ctx):
+    """Lines logged before #758 have no phases."""
+    from autoloop.eval import load_run_history
+
+    log_run(1, True, 1, 60.0, 1.50, ctx=repo_ctx, model="model-a")
+    phases = {"agent": 50.4, "other": 9.6}
+    log_run(2, False, 1, 60.0, 1.50, ctx=repo_ctx, model="model-a", phases=phases)
+
+    rows = load_run_history(repo_ctx)
+
+    assert "phases" not in rows[0]
+    assert rows[1]["phases"] == {"agent": 50, "other": 10}
 
 
 # --- create_branch tests ---
@@ -5532,7 +5567,9 @@ def test_unmutated_failure_names_the_test_and_the_variables(monkeypatch, pycache
     _assert_explains_pycache_failure(capsys.readouterr().out)
     comment = _attempt_comment(monkeypatch, excinfo.value)
     _assert_explains_pycache_failure(comment)
-    assert comment.endswith("Reason: the unmutated tests fail\n```")
+    # The reason goes before the output (#758).
+    _, reason, output = comment.partition("Reason: the unmutated tests fail\n")
+    assert reason and "test_bytecode_of_the_quick_fox" in output
 
 
 def test_unmutated_failure_with_zero_threshold_is_explained_on_the_pr(
@@ -5769,6 +5806,39 @@ def test_not_scored_gate_error_keeps_reason_in_a_cut_comment(monkeypatch):
     assert len(str(error)) > 2000
     assert "too many timeouts" in calls[0][-1]
     assert "timed out: `src/calc.py:99` in `add`" in calls[0][-1]
+
+
+@pytest.mark.parametrize("output", ["", "." * 1500], ids=["no-output", "long-output"])
+def test_memory_stop_gives_the_reason_and_the_advice_first(monkeypatch, output):
+    """#758: the reason came after 20 lines of dots, so a person blamed the issue's code."""
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    reason = "the unmutated tests use more than 4096 MB (`mutation.memory_limit`)"
+    report = _report(killed=0, not_scored=reason)
+    result = dataclasses.replace(report.result, advice=mutation.MEMORY_ADVICE)
+    report = dataclasses.replace(report, result=result, test_output=output)
+
+    error = f"Mutation gate error: {implement_issue.MutationGateError(report, 80)}"
+    lines = _attempt_comment(monkeypatch, error).splitlines()
+
+    start = lines.index("```") + 1
+    assert lines[start].startswith("Mutation gate error: mutation.threshold is 80%")
+    assert lines[start + 1] == f"Reason: {reason}"
+    assert "not necessarily the code of this issue" in lines[start + 2]
+    assert ("...." in "".join(lines[start + 3 :])) is bool(output)
+    assert mutation.MEMORY_ADVICE in implement_issue.build_mutation_review_section(report)
+
+
+def test_reason_stays_when_the_details_are_too_long(monkeypatch):
+    monkeypatch.setattr(implement_issue, "cfg", _test_cfg())
+    report = dataclasses.replace(
+        _report(killed=0, not_scored="the unmutated tests fail"),
+        test_output="x" * 1500,
+        hint="To repeat this run:\n" + "y" * 3000,
+    )
+
+    error = f"Mutation gate error: {implement_issue.MutationGateError(report, 80)}"
+
+    assert "Reason: the unmutated tests fail" in _attempt_comment(monkeypatch, error)
 
 
 def test_build_mutation_fix_section():
