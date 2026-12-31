@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -24,7 +25,7 @@ from autoloop.cli import main
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError
 from autoloop.interrupt import exit_on_signals, first_ctrl_c
 from tests.test_failed_calls import APPROVED, REJECTED, World, _commit, _git, fails, works
-from tests.test_interrupted_build import PAUSE, _finish, _wait_for, helpers
+from tests.test_interrupted_build import LONG, PAUSE, _finish, _wait_for, helpers
 
 __all__ = ["helpers"]
 
@@ -61,7 +62,9 @@ def reply():
     if what == "issue list":
         label, wanted = {"name": option("--label")}, option("--state")
         found = [i for i in issues.values() if label in i["labels"] and i["state"] == wanted]
-        print(json.dumps(found))
+        if len(found) > 9:
+            found.reverse()  # newest first
+        print(json.dumps(found[: int(option("--limit", "30"))]))
     elif what == "issue view":
         print(json.dumps({**issues[number], "comments": []}))
     elif what == "issue edit":
@@ -401,6 +404,20 @@ def test_issues_that_wait_for_a_person_are_no_failed_builds(world):
     world.assert_ended(proc, 0, "^nothing left$")
 
 
+@pytest.mark.parametrize("kind", ["protected", "design"])
+def test_put_aside_only_once(world, kind):
+    """Regression: with a label that can't be set, the loop went from one issue to the other
+    without a pause, for as long as it ran."""
+    body = "**Files:** `autoloop/config.toml`" if kind == "protected" else ""
+    world.set_issues(_issue(1, body), _issue(2, body))
+    world.set_down("issue edit 1", "issue edit 2")
+    options = ["--require-design"] if kind == "design" else []
+    proc = world.start(works(), works(), args=options)
+    output = world.assert_ended(proc, 0, "^nothing left. Put aside in this run, .*: #1, #2$")
+    word = "touches protected path" if kind == "protected" else "no design found"
+    assert output.count(word) == 2
+
+
 def test_an_issue_that_stays_ready_is_not_built_again(world):
     """GitHub opens the pull request, but the labels can't be changed at all."""
     world.set_down("issue edit")
@@ -563,6 +580,29 @@ def test_stuck_issues_are_named_at_the_end(world):
     )
 
 
+@pytest.mark.parametrize("label", ["ready", "blocked"])
+def test_oldest_of_many_issues_is_built(world, label):
+    """Regression: `implement` read the newest 100 or 50, so the loop waited for one that it had
+    seen, and that was never picked."""
+    done = _issue(1, state="closed", reason="completed")
+    many = [_issue(n, "Depends on: #2", label) for n in range(3, 123)]
+    world.set_issues(done, _issue(2, "Depends on: #1", label), *many)
+    proc = world.start(*_build())
+    world.wait_labeled(2, "in-review")
+    world.wait_looks()
+    proc.send_signal(signal.SIGTERM)
+    world.assert_ended(proc, 143, "SIGTERM")
+
+
+def test_issue_that_is_not_picked_is_named(world, monkeypatch, capsys):
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr(impl, "cfg", None)
+    monkeypatch.setattr(impl, "run_batch", lambda *args, **kwargs: impl.BatchResult())
+    monkeypatch.setattr(run_loop._Run, "pause", lambda self, seconds: self.on_ctrl_c())
+    assert run_loop.run(RepoContext(world.repo), AutoLoopConfig(repo="acme-corp/widget")) == 0
+    assert "Waiting for #1, which looks ready, but wasn't picked." in capsys.readouterr().out
+
+
 def test_a_long_line_is_cut(looks):
     work = _look(looks, prs=[_pr(100 + n, n) for n in range(1, 13)])
     line = run_loop._join(work.waiting)
@@ -598,6 +638,52 @@ def test_github_cannot_be_reached_for_long(world, call):
     output = world.assert_ended(proc, 1, "couldn't be read from GitHub: error connecting")
     assert output.count("Trying again in") == 3
     assert "nothing left" not in output
+
+
+def test_failed_fetch_is_no_reason_to_build(world):
+    """The issue may depend on one that was merged a moment ago."""
+    world.origin.rename(world.root / "gone.git")
+    proc = world.start(*_build())
+    world.assert_ended(proc, 1, "The default branch couldn't be fetched")
+    assert world.steps_left() == 2  # no agent was started
+    assert world.labels() == {"ready"}
+
+
+HANGING = ["issue list", "pr list", "api repos", "api graphql"]
+
+
+@pytest.mark.parametrize("call", HANGING)
+def test_github_does_not_answer(world, helpers, call):
+    """Regression: the loop waited for ever, also after `--stop`."""
+    closed = _issue(1, state="closed", reason="completed")
+    world.set_issues(closed, _issue(2, "Depends on: #1"))
+    helpers.pause_gh("before", call, once=False)
+    proc = world.start(settings={**SHORT, "GITHUB_SECONDS": 1})
+    output = world.assert_ended(proc, 1, "no answer within 1 second")
+    assert output.count("Trying again in") == 3
+
+
+def test_stop_while_github_does_not_answer(world, helpers):
+    paused = helpers.pause_gh("before", "issue list", once=False)
+    proc = world.start(settings={**STUCK, "GITHUB_SECONDS": 2})
+    helpers.wait_paused(paused)
+    world.autoloop("run", "--stop")
+    world.assert_ended(proc, 0, "stopped by you")
+
+
+@pytest.mark.parametrize("call", ["issue view", "pr list", "issue edit"])
+def test_settling_does_not_hang(world, helpers, monkeypatch, call):
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr(run_loop, "GITHUB_SECONDS", 1)
+    world.set_issues(_issue(1, "", "in-progress"))
+    monkeypatch.setattr(impl, "cfg", AutoLoopConfig(repo="acme-corp/widget"))
+    this = run_loop._Run(RepoContext(world.repo), impl.cfg, {})
+    this.unsettled = 1
+    helpers.pause_gh("before", call)
+    with pytest.raises(SystemicError):
+        this.settle()
+    this.settle()
+    assert world.labels() == {"ready"}
 
 
 def test_github_can_be_reached_again(world):
@@ -806,6 +892,91 @@ def test_second_ctrl_c_ends_the_agent(world, helpers, during):
     assert world.labels() == ({"ready"} if during == "build" else {"in-review"})
 
 
+def _is_tee_running(group: int) -> bool:
+    command = ["ps", "-A", "-o", "pgid=,stat=,comm="]
+    listed = subprocess.run(command, capture_output=True, text=True).stdout
+    rows = [line.split(None, 2) for line in listed.splitlines()]
+    return any(
+        int(row[0]) == group and not row[1].startswith("Z") and row[2].endswith("tee")
+        for row in rows
+        if len(row) == 3
+    )
+
+
+PIPELINE = {"tee": "| tee log.txt", "both": "2>&1 | tee log.txt"}
+
+
+@both
+@pytest.mark.parametrize("pipe", PIPELINE)
+@pytest.mark.parametrize("during", ["agent", "review-pr", "fix-pr"])
+def test_ctrl_c_ends_the_program_that_reads_the_output(world, helpers, during, pipe):
+    """Regression: in `autoloop run | tee log.txt`, Ctrl-C ends `tee`. The next line of output
+    then ended the build, and the issue stayed `in-progress`."""
+    (world.repo / ".git" / "info" / "exclude").write_text("log.txt\n")
+    agent = works(f"{helpers.command('agent')} && {_commit('den.txt')}")
+    first = [works(_commit("fox.txt")), works(result=REJECTED)]
+    steps = {
+        "agent": [agent, works(result=APPROVED)],
+        "review-pr": [*first, works(helpers.command("agent"), result=APPROVED)],
+        "fix-pr": [*first, works(result=REJECTED), agent, works(result=APPROVED)],
+    }[during]
+    world.set_issues(_issue(1), _issue(2))
+    (world.root / "steps.json").write_text(json.dumps(steps))
+    start = [sys.executable, "-c", START, json.dumps([SHORT, "autoloop", "run", "--auto-fix"])]
+    shell_line = f"{shlex.join(start)} {PIPELINE[pipe]}"
+    options = {"cwd": world.repo, "start_new_session": True, "stderr": subprocess.DEVNULL}
+    # `tee` would keep ignoring a signal that was ignored when this test run started.
+    reset = "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL)"
+    reset += "; os.execvp('sh', ['sh', '-c', sys.argv[1]])"
+    proc = subprocess.Popen([sys.executable, "-c", reset, shell_line], **options)
+    world.started.append(proc)
+    helpers.wait_ready("agent")
+
+    assert _is_tee_running(proc.pid)
+    os.killpg(proc.pid, signal.SIGINT)
+    _wait_for(lambda: not _is_tee_running(proc.pid), "The end of tee")
+    helpers.stop()
+    _wait_for(lambda: not (world.repo / ".autoloop.lock").exists(), "The end of the run")
+    end = world.end()
+    assert end["reason"].startswith("stopped by you at"), end
+    assert end["exit_code"] == 0
+    assert world.steps_left() == 0
+    assert world.labels(1) == {"in-review"}
+    assert world.labels(2) == {"ready"}
+    assert len(world.github["prs"]) == 1
+
+
+@both
+def test_output_breaks_and_the_run_goes_on(world, helpers):
+    """As in `autoloop run | head`, without a signal. git writes to the output too."""
+    agent = works(f"{helpers.command('agent')} && {_commit('fox.txt')}")
+    world.set_issues(_issue(1), _issue(2))
+    reader, writer = os.pipe()
+    proc = world.start(agent, works(result=APPROVED), *_build("den.txt"), stdout=writer)
+    os.close(writer)
+    helpers.wait_ready("agent")
+    os.close(reader)
+    helpers.stop()
+    world.wait_labeled(2, "in-review")
+    assert world.labels(1) == {"in-review"}
+    world.merge(1)
+    world.merge(2)
+    assert proc.wait(timeout=LONG) == 0
+    assert world.end()["reason"] == "nothing left"
+
+
+def test_stop_after_a_build_that_broke_off(world, helpers):
+    """Regression: with a request to stop, nothing corrected the label of the issue."""
+    proc = world.start(works(f"{helpers.command('agent')} && {_commit('fox.txt')}"))
+    helpers.wait_ready("agent")
+    [folder] = world.data.glob("worktrees/autoloop/*")
+    world.autoloop("run", "--stop")
+    folder.rename(world.root / "gone")  # an error that `implement` doesn't expect
+    helpers.stop()
+    world.assert_ended(proc, 0, "stopped by you")
+    assert world.labels() == {"ready"}
+
+
 def test_ctrl_c_while_waiting(world):
     world.set_issues(prs=[_pr(7, 1)])
     proc = world.start(settings=STUCK)
@@ -987,6 +1158,76 @@ def test_other_signals_do_not_count_as_ctrl_c(monkeypatch):
     assert interrupt._first_ctrl_c is None
 
 
+def test_signal_while_the_reason_is_written(world, monkeypatch):
+    """The file is written, and nothing of the run is left."""
+    monkeypatch.chdir(world.repo)
+    monkeypatch.setattr(impl, "cfg", None)
+    monkeypatch.setattr(interrupt, "_first_signal_at", None)
+    world.set_issues()
+    write = run_loop._write
+
+    def interrupted_write(path, data):
+        if path.name == "run_end.json":
+            interrupt._on_signal(signal.SIGTERM, None)
+        write(path, data)
+
+    monkeypatch.setattr(run_loop, "_write", interrupted_write)
+    with pytest.raises(interrupt.Interrupted):
+        run_loop.run(RepoContext(world.repo), AutoLoopConfig(repo="acme-corp/widget"))
+    assert world.end()["reason"] == "nothing left"
+    assert list(world.data.glob("run-*")) == []
+    assert not (world.repo / ".autoloop.lock").exists()
+
+
+BREAK_OUTPUT = """\
+import os, subprocess, sys
+from autoloop.shell import safe_output
+with safe_output():
+    print("before", flush=True)
+    sys.stdin.readline()  # nobody reads the output any more
+    done = subprocess.run(["sh", "-c", "echo to stdout; echo to stderr >&2; exit 7"])
+    print("after", done.returncode, flush=True)
+    open(sys.argv[1], "w").write(str(done.returncode))
+"""
+
+
+@pytest.mark.parametrize("lost", ["stdout", "both"])
+def test_lost_output_does_not_end_a_process(tmp_path, lost):
+    """Neither this one nor what it starts, which SIGPIPE would end."""
+    err = subprocess.STDOUT if lost == "both" else subprocess.PIPE
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": err}
+    command = [sys.executable, "-c", BREAK_OUTPUT, str(tmp_path / "code")]
+    with subprocess.Popen(command, **pipes) as proc:
+        assert proc.stdout.readline() == b"before\n"
+        proc.stdout.close()
+        proc.stdin.write(b"go\n")
+        proc.stdin.close()
+        if lost == "stdout":
+            assert proc.stderr.read() == b"to stderr\n"
+        assert proc.wait(timeout=LONG) == 0
+    assert (tmp_path / "code").read_text() == "7"
+
+
+def test_safe_output_loses_nothing():
+    """Also of what comes last, and in the right order."""
+    code = """if True:
+        import subprocess, sys
+        from autoloop.shell import safe_output
+        with safe_output():
+            for number in range(300):
+                print(number, "x" * 1000, flush=True)
+                if number % 50 == 0:
+                    subprocess.run(["sh", "-c", f"echo child {number} >&2"])
+        print("end")
+    """
+    command = [sys.executable, "-c", code]
+    done = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    expected = []
+    for number in range(300):
+        expected += [f"{number} {'x' * 1000}"] + [f"child {number}"] * (number % 50 == 0)
+    assert done.stdout.splitlines() == [*expected, "end"]
+
+
 @pytest.mark.parametrize("content", [None, "", "{", "[]"])
 def test_read_last_end_without_a_readable_file(tmp_path, content):
     ctx = RepoContext.for_data_dir(tmp_path)
@@ -1022,6 +1263,7 @@ def test_waiting_for_a_claude_code_session(world, monkeypatch, capsys):
 
 
 def test_times_of_the_retries():
+    assert run_loop.GITHUB_SECONDS + run_loop.STOP_POLL_SECONDS < 60
     assert run_loop.RETRY_SECONDS == (5 * 60, 15 * 60, 60 * 60)
     assert run_loop.LOOK_AGAIN_SECONDS == 5 * 60
     assert run_loop.STOP_POLL_SECONDS < 60

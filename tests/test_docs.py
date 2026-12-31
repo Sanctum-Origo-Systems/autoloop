@@ -139,6 +139,14 @@ def test_every_command_and_flag_is_documented(monkeypatch, capsys):
     assert sorted(missing) == []
 
 
+def test_example_units_have_no_comment_after_a_value():
+    """Regression: systemd takes it for a part of the value, and refused to load the timers."""
+    text = "\n".join(page.read_text(encoding="utf-8") for page in PAGES)
+    units = "".join(re.findall(r"```ini\n(.*?)```", text, re.S))
+    assert units.count("OnCalendar=") >= 3
+    assert re.findall(r"^\w+=.*#.*$", units, re.M) == []
+
+
 def test_example_timer_for_run_has_no_time_limit():
     page = (ROOT / "docs" / "scheduling.md").read_text(encoding="utf-8")
     [service] = [b for b in re.findall(r"```ini\n(.*?)```", page, re.S) if "autoloop run" in b]
