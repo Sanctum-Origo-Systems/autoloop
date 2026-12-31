@@ -17,6 +17,7 @@ autoloop has to earn it. Three numbers from its past PRs must be good enough:
 Qualifying metrics are not enough on their own. Each PR must also meet these conditions:
 
 - **Its last review passed.** With `--auto-fix`, a PR that fails review and passes after a fix can still merge. One that never passes is not merged (decision `skipped-review` in the run log).
+- **Its attack found nothing,** if `review.depth` is `"attack"` and the change is risky. If the attack found a fault or didn't finish, a person decides, also after a fix that worked (`skipped-attack` in the run log). See [Attack risky changes](pull-requests.md#attack-risky-changes).
 - **No blocking label** is on the issue or the PR. `needs-human` always blocks, and `auto_merge_block_labels` adds more. Labels are read after CI finishes, just before merging, so one added while CI runs still counts. If they can't be read, the PR is not merged. Both cases are logged as `skipped-label`.
 - **Its head is still the reviewed commit.** A commit pushed after the review stops the merge.
 

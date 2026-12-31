@@ -14,6 +14,7 @@ Config-driven AI pipeline for triaging and implementing GitHub issues.
   - `integrity.py` — test guard: compares two versions of a test file and reports weakened checks
   - `triage_issues.py` — triage pipeline (evaluate, decompose, approve/reject)
   - `create_issue.py` — issue template builder and spec parser
+  - `attack.py` — a second review that tries to break risky pull requests; `attack_risks.toml` says what is risky, and what the reviewer is told about it
   - `auto_close_parent.py` — close parent issues when all sub-issues complete
   - `fix_pr.py` — fix broken PRs (rebase, resolve conflicts, fix lint/test failures)
   - `private_files.py` — keep files that git didn't track before a `fix-pr` run out of its commits, and in the folder

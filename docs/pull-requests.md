@@ -38,6 +38,69 @@ The review runs in [a separate folder](how-it-works.md#worktree-isolation) for t
 
 The *mutation gate* asks two things: do your tests and lint pass, and do the tests that came with the change fail without it? A test that passes either way proves nothing. This is separate from the optional [mutation tests](mutation-tests.md).
 
+## Attack risky changes
+
+The normal review reads the change, and passes almost everything. An attack goes further: a second reviewer gets a copy of the repo, writes its own tests, runs the code and tries to break it. It is off by default:
+
+```toml
+[review]
+depth = "attack"        # the default is "basic"
+attack_timeout = 1200   # seconds
+```
+
+It runs after a passed review: in a build as soon as the pull request is open, and in `autoloop review-pr`. For one run, use `autoloop review-pr 42 --depth attack`.
+
+### Which changes are attacked
+
+Only risky ones, because an attack takes about 10 minutes and costs more than a review. A change is risky if a changed line, or one of the 10 lines above and below it, or the name of the file fits one of these:
+
+| Risk | For example |
+|---|---|
+| Deleting or overwriting files | `rmtree(`, `unlink(`, `open(path, "w")`, `rm -rf`, `git reset --hard`, `DELETE FROM` |
+| Permissions and approvals | `chmod`, `approved =`, `has_permission(`, `src/auth/`, `.github/workflows/`, `.claude/settings.json` |
+| Starting or stopping processes | `subprocess`, `os.kill`, `child_process`, `systemctl` |
+| Secrets and private data | `password`, `api_key`, `access_token`, `redact` |
+| Reading foreign input | `os.walk`, `glob(`, `tarfile`, `eval(`, `sys.stdin`, `request.body` |
+| Data formats and migrations | `migrations/`, `.sql`, `ALTER TABLE`, `schema_version` |
+
+Comment lines, documentation, lock files and tests (`test_pattern`) don't count. The full rule is in [attack_risks.toml](../src/autoloop/attack_risks.toml), together with what the reviewer is told about each risk.
+
+It is a search for words, so it is wrong in both directions. A harmless edit next to a deletion is attacked. A risky change isn't recognized if it uses the project's own function for it, such as `clean_up(folder)`, or if the changed check is in another file than the deletion. For those, put the label `attack-review` on the pull request, or on its issue before the build. It does nothing with `depth = "basic"`. Create it once:
+
+```bash
+gh label create attack-review --description "AutoLoop tries to break this change"
+```
+
+### What it reports
+
+A comment on the pull request says what was found, what was tried, what couldn't be checked, and what it cost.
+
+- **A fault** has a way to reproduce it, and names the line of the issue, the spec or the docs that it breaks. Lost work, published private data and a crash in normal use need no such line. A fault fails the review, and the pull request gets `needs-human`.
+- **A question** is everything else. It never fails the review and never starts a fix.
+- **Not finished** means that the reviewer took too long, couldn't run the tests, or gave an answer that can't be read. Then the change is not checked, and the pull request gets `needs-human`. Run `review-pr` again to repeat the attack. If Claude or GitHub can't be reached, the run stops, as for any review.
+
+### One attack, one fix, one check
+
+With `autoloop implement --auto-fix`, a fault starts one fix. Then a new reviewer checks it. It gets the issue, the new change and how to reproduce each fault, but not what the first reviewer thought or proposed. It repeats each reproduction, and looks for new faults around the fix. After that, a person decides: autoloop doesn't fix a second time, and [doesn't merge](auto-merge.md#when-autoloop-may-merge) the pull request.
+
+Without `--auto-fix`, and with `review-pr`, nothing is fixed. After you have fixed the faults, run `review-pr` again: that is the check. For this, the faults are kept in `~/.autoloop/<id>/attack/`. On another machine, the attack starts from the beginning.
+
+The same change isn't attacked twice. The comment starts with a hidden marker with the result, the commit and an ID of the change (`git patch-id --verbatim`). Any edit to the change gives another ID, also one of whitespace. Merging the default branch doesn't, unless it changed lines next to the changed ones. If identical lines are moved to another place with identical lines around them, the ID stays the same too. A marker counts only at the start of a comment by the account that runs autoloop, or by `github-actions[bot]`.
+
+Cost and time are part of the build's numbers, in the phase "review", and `run_history.jsonl` has them separately under `attack`. The numbers in the pull request's description are from before the attack.
+
+It needs git 2.39 or newer.
+
+### What the reviewer can and can't do
+
+What stops it from pushing, merging, commenting or changing the pull request's branch:
+
+- It works in a temporary copy that is a repo of its own, without a remote. It shares no branches with yours.
+- git and `gh` find no login there: the variables for GitHub tokens are removed, `gh` has an empty settings folder, and git's saved logins and SSH are turned off. So packages from a private git repo can't be installed.
+- It has the same permission rules as the agent that builds, from `.claude/settings.json` on the default branch. The ones that `autoloop setup` writes deny `git push` and `gh`.
+
+What does **not** stop it: it is no sandbox. The tests that it writes run as your user, like those of the agent that builds. A program that looks for a login on purpose, for example in `~/.ssh`, `~/.netrc`, `~/.config/gh` or the keychain, can read and use it, and can change files outside the copy. That's one more reason why pull requests [from outside](#pull-requests-from-outside) are refused.
+
 ## Fix one PR
 
 ```bash

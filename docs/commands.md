@@ -11,7 +11,7 @@ Every command explains itself with `--help`, for example `autoloop implement --h
 | `autoloop triage` | Read new issues, label them and split the ones that are too big |
 | `autoloop implement` | Build the top ready issue and open a PR, unless an open PR already closes it (`--issue N --ignore-open-prs` skips that check) |
 | `autoloop fix-pr` | Fix a PR (rebase, resolve conflicts, fix checks). `--findings-file PATH` also has Claude address review findings, even when checks pass. Refuses [PRs from outside](pull-requests.md#pull-requests-from-outside) |
-| `autoloop review-pr` | Review a PR (mutation gate + semantic review, no merge). Refuses [PRs from outside](pull-requests.md#pull-requests-from-outside) |
+| `autoloop review-pr` | Review a PR (mutation gate + semantic review, no merge). `--depth attack` also [tries to break a risky PR](pull-requests.md#attack-risky-changes), and `--depth basic` leaves that out. Refuses [PRs from outside](pull-requests.md#pull-requests-from-outside) |
 | `autoloop status` | Show last run, ready issues, timers |
 | `autoloop auto-close-parent` | Close a parent issue when all its sub-issues are done. The cleanup workflow runs it |
 | `autoloop review-queue` | Rebuild the Review Queue issue from live PR state. Needs only `gh` access, no Claude session. The cleanup workflow runs it when a PR or its CI changes |

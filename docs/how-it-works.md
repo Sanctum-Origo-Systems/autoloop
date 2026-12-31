@@ -49,11 +49,11 @@ At the end of a build, also of a failed one, the log shows how long each phase t
 - **agent:** Claude implements the changes
 - **tests:** your `verify_cmd` and lint checks
 - **mutation check:** the tests run without the implementation, and with [mutants](mutation-tests.md) if you turned them on
-- **review:** Claude reviews the implementation
+- **review:** Claude reviews the implementation, and [attacks it](pull-requests.md#attack-risky-changes) if you turned that on and the change is risky
 - **push:** the branch is pushed
 - **other:** everything else, such as comments on GitHub
 
-Together they are the duration. What happens after the PR is opened, such as `--auto-fix` rounds or waiting for CI, isn't part of it. The PR shows the times up to the push, and `run_history.jsonl` keeps them under `phases`.
+Together they are the duration. What happens after the PR is opened, such as `--auto-fix` rounds or waiting for CI, isn't part of it, except for the attack. The PR shows the times up to the push, and `run_history.jsonl` keeps them under `phases`.
 
 ### If a build fails
 

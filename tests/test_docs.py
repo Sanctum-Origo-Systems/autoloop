@@ -83,7 +83,10 @@ def _setting_names() -> list[str]:
             continue
         if name.startswith("mutation_"):
             name = name.replace("_", ".", 1)
-        elif name in ("implement_isolation", "upgrade_skip"):
+        elif name in (
+            *("implement_isolation", "upgrade_skip"),
+            *("review_depth", "review_attack_timeout"),
+        ):
             name = name.replace("_", ".", 1)
         elif name in ("fixup_window_days", "fixup_ignore", "module_prefixes"):
             name = f"eval.{name}"
