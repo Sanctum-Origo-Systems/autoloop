@@ -8,8 +8,35 @@ import re
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from autoloop.config import REVIEW_QUEUE_LABEL, AutoLoopConfig
+from autoloop.redact import clean_output
+
+_GH_TIMEOUT_SECONDS = 20
+
+
+def run_gh(*args: str) -> subprocess.CompletedProcess:
+    """Ask GitHub, with a time limit. If `gh` can't answer, the result says so as for any error."""
+    command = ["gh", *args]
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=_GH_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        reason = f"no answer from GitHub after {_GH_TIMEOUT_SECONDS} seconds"
+    except (OSError, UnicodeDecodeError) as exc:
+        reason = f"could not run gh: {exc}"
+    return subprocess.CompletedProcess(command, 1, "", reason)
+
+
+def gh_error(result: subprocess.CompletedProcess) -> str:
+    """Return on one line why this `gh` command failed."""
+    reason = " ".join(clean_output(result.stderr or "").split())
+    return reason[:300] or f"gh ended with exit code {result.returncode}"
+
+
+def _is_missing(result: subprocess.CompletedProcess) -> bool:
+    """True if `gh` failed because there is no issue or pull request with this number."""
+    return bool(re.search(r"HTTP 4(04|10)|Could not resolve to an issue", result.stderr or ""))
 
 
 def find_review_queue_issue(cfg: AutoLoopConfig) -> int:
@@ -47,37 +74,75 @@ def find_review_queue_issue(cfg: AutoLoopConfig) -> int:
 REVIEW_QUEUE_CHECK_NAME = "review-queue"
 
 
-def fetch_ci_status(pr_number: int, cfg: AutoLoopConfig) -> str:
-    """Return ``'pass'``, ``'fail'``, or ``'pending'`` by parsing ``gh pr checks``.
+# The job in the link of a check that GitHub Actions ran.
+_JOB_LINK_RE = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
+
+
+def fetch_jobs(run_id: int | str, cfg: AutoLoopConfig) -> list[dict]:
+    """Return the jobs of a workflow run, or [] if GitHub doesn't say.
+
+    In a private repo, a workflow needs `actions: read` for this.
+    """
+    result = run_gh("api", f"repos/{cfg.repo}/actions/runs/{run_id}/jobs?per_page=100")
+    try:
+        return json.loads(result.stdout)["jobs"] if result.returncode == 0 else []
+    except (ValueError, KeyError, TypeError):
+        return []
+
+
+def ran_no_step(job: dict) -> bool:
+    """True if the job ended before its first step, for example because no machine was free."""
+    return job.get("steps") == []
+
+
+def _has_real_failure(checks: list[dict], cfg: AutoLoopConfig) -> bool:
+    """True if one of these failed checks ran, or if GitHub doesn't say whether it did."""
+    not_run: dict[str, set[str]] = {}
+    for check in checks:
+        link = _JOB_LINK_RE.search(check.get("link") or "")
+        if not link:
+            return True
+        run_id, job_id = link.groups()
+        if run_id not in not_run:
+            jobs = fetch_jobs(run_id, cfg)
+            not_run[run_id] = {str(job.get("id")) for job in jobs if ran_no_step(job)}
+        if job_id not in not_run[run_id]:
+            return True
+    return False
+
+
+def fetch_ci_status(pr_number: int, cfg: AutoLoopConfig, problems: list[str] | None = None) -> str:
+    """Return the state of a pull request's checks, as `gh pr checks` lists them.
+
+    It is the first of these that fits: ``fail``, ``not run`` (a job was cancelled, or failed
+    without running a step), ``pending``, ``pass``. ``no checks`` means that there are none, and
+    ``unknown`` that GitHub can't be asked. The reason for that is added to *problems*.
 
     The ``review-queue`` job's own check run is excluded.
     """
-    result = subprocess.run(
-        [
-            "gh",
-            "pr",
-            "checks",
-            str(pr_number),
-            "--repo",
-            cfg.repo,
-            "--json",
-            "bucket,name",
-        ],
-        capture_output=True,
-        text=True,
+    result = run_gh(
+        "pr", "checks", str(pr_number), "--repo", cfg.repo, "--json", "bucket,name,link"
     )
-    if result.returncode != 0:
-        return "pending"
+    if result.returncode != 0 and "no checks reported" in (result.stderr or ""):
+        return "no checks"
     try:
-        checks = json.loads(result.stdout)
+        checks = json.loads(result.stdout) if result.returncode == 0 else None
     except json.JSONDecodeError:
-        return "pending"
+        checks = None
+    if checks is None:
+        if problems is not None:
+            reason = gh_error(result) if result.returncode else "unreadable answer from gh"
+            problems.append(f"CI of PR #{pr_number}: {reason}")
+        return "unknown"
     checks = [c for c in checks if c.get("name") != REVIEW_QUEUE_CHECK_NAME]
     if not checks:
-        return "pass"
-    buckets = {c.get("bucket", "") for c in checks}
-    if "fail" in buckets:
+        return "no checks"
+    failed = [c for c in checks if c.get("bucket") == "fail"]
+    if failed and _has_real_failure(failed, cfg):
         return "fail"
+    buckets = {c.get("bucket", "") for c in checks}
+    if failed or "cancel" in buckets:
+        return "not run"
     if "pending" in buckets:
         return "pending"
     return "pass"
@@ -208,6 +273,7 @@ def parse_dependency_numbers(body: str) -> list[int]:
 _MERGEABLE_RETRIES = 3
 _MERGEABLE_RETRY_DELAY = 2.0
 _CLOSED_FETCH_LIMIT = 50
+_PARALLEL_CALLS = 8
 DONE_LIMIT = 10
 
 STATE_ORDER = ("ready", "needs update", "blocked", "draft")
@@ -254,27 +320,14 @@ def priority_rank(pr_labels: set[str], issue_labels: set[str]) -> int:
     return len(_PRIORITY_LABELS)
 
 
-def _list_open_prs(cfg: AutoLoopConfig) -> list[dict]:
+def list_open_prs(cfg: AutoLoopConfig) -> list[dict]:
     """Return every open PR in the repo, regardless of author."""
-    result = subprocess.run(
-        [
-            "gh",
-            "pr",
-            "list",
-            "--repo",
-            cfg.repo,
-            "--state",
-            "open",
-            "--limit",
-            "500",
-            "--json",
-            "number,title,body,isDraft,mergeable,labels,files",
-        ],
-        capture_output=True,
-        text=True,
+    result = run_gh(
+        *("pr", "list", "--repo", cfg.repo, "--state", "open", "--limit", "500"),
+        *("--json", "number,title,body,url,isDraft,mergeable,labels,files"),
     )
     if result.returncode != 0:
-        raise RuntimeError(f"Failed to list open PRs: {result.stderr.strip()}")
+        raise RuntimeError(f"Failed to list open PRs: {gh_error(result)}")
     return json.loads(result.stdout or "[]")
 
 
@@ -304,14 +357,11 @@ def _list_closed_prs(cfg: AutoLoopConfig) -> list[dict]:
     ]
 
 
-def _fetch_mergeable(pr_number: int, cfg: AutoLoopConfig) -> str:
+def _fetch_mergeable(pr_number: int, cfg: AutoLoopConfig, problems: list[str]) -> str:
     """Return the PR's ``mergeable`` value (``MERGEABLE``/``CONFLICTING``/``UNKNOWN``)."""
-    result = subprocess.run(
-        ["gh", "pr", "view", str(pr_number), "--repo", cfg.repo, "--json", "mergeable"],
-        capture_output=True,
-        text=True,
-    )
+    result = run_gh("pr", "view", str(pr_number), "--repo", cfg.repo, "--json", "mergeable")
     if result.returncode != 0:
+        problems.append(f"merge status of PR #{pr_number}: {gh_error(result)}")
         return "UNKNOWN"
     try:
         return json.loads(result.stdout).get("mergeable") or "UNKNOWN"
@@ -319,50 +369,47 @@ def _fetch_mergeable(pr_number: int, cfg: AutoLoopConfig) -> str:
         return "UNKNOWN"
 
 
-def resolve_mergeable(pr_number: int, initial: str | None, cfg: AutoLoopConfig) -> str:
-    """Re-query an ``UNKNOWN`` mergeable value a few times with a short delay."""
+def resolve_mergeable(
+    pr_number: int, initial: str | None, cfg: AutoLoopConfig, problems: list[str] | None = None
+) -> str:
+    """Re-query an ``UNKNOWN`` mergeable value a few times with a short delay.
+
+    If the last answer couldn't be read, the reason is added to *problems*.
+    """
     mergeable = initial or "UNKNOWN"
+    failed: list[str] = []
     for _ in range(_MERGEABLE_RETRIES):
         if mergeable != "UNKNOWN":
             break
         _sleep(_MERGEABLE_RETRY_DELAY)
-        mergeable = _fetch_mergeable(pr_number, cfg)
+        failed = []
+        mergeable = _fetch_mergeable(pr_number, cfg, failed)
+    if problems is not None:
+        problems += failed
     return mergeable
 
 
-def _fetch_issue_details(issue_number: int, cfg: AutoLoopConfig) -> dict:
+def _fetch_issue_details(issue_number: int, cfg: AutoLoopConfig, problems: list[str]) -> dict:
     """Return ``{"body": str, "labels": set[str]}`` for an issue (empty on failure)."""
-    result = subprocess.run(
-        [
-            "gh",
-            "issue",
-            "view",
-            str(issue_number),
-            "--repo",
-            cfg.repo,
-            "--json",
-            "body,labels",
-        ],
-        capture_output=True,
-        text=True,
-    )
+    result = run_gh("issue", "view", str(issue_number), "--repo", cfg.repo, "--json", "body,labels")
     if result.returncode != 0:
+        if not _is_missing(result):
+            problems.append(f"issue #{issue_number}: {gh_error(result)}")
         return {"body": "", "labels": set()}
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
+        problems.append(f"issue #{issue_number}: unreadable answer from gh")
         return {"body": "", "labels": set()}
     return {"body": data.get("body", "") or "", "labels": _label_names(data.get("labels"))}
 
 
-def _is_open(number: int, cfg: AutoLoopConfig) -> bool:
+def _is_open(number: int, cfg: AutoLoopConfig, problems: list[str]) -> bool:
     """Return True when issue or PR *number* is open. Fails closed (True) on gh errors."""
-    result = subprocess.run(
-        ["gh", "api", f"repos/{cfg.repo}/issues/{number}", "--jq", ".state"],
-        capture_output=True,
-        text=True,
-    )
+    result = run_gh("api", f"repos/{cfg.repo}/issues/{number}", "--jq", ".state")
     if result.returncode != 0:
+        if not _is_missing(result):
+            problems.append(f"#{number}: {gh_error(result)}")
         return True
     return result.stdout.strip().lower() != "closed"
 
@@ -381,42 +428,53 @@ def find_overlaps(prs: list[dict]) -> dict[int, list[int]]:
     return overlaps
 
 
-def build_open_rows(prs: list[dict], cfg: AutoLoopConfig) -> list[dict]:
+def build_open_rows(
+    prs: list[dict], cfg: AutoLoopConfig, open_issues: list[dict] | None = None
+) -> list[dict]:
     """Classify each open PR and return rows ordered by state, priority, then PR number.
 
     State precedence is draft > blocked > needs update > ready. The first ``ready`` row
-    whose CI is not pending gets ``next=True``. A PR sharing a changed file with another
-    open PR gets an ``overlaps #N`` note, which does not affect its state.
+    whose CI is known and not pending gets ``next=True``. A PR sharing a changed file with
+    another open PR gets an ``overlaps #N`` note, which does not affect its state. ``unknown``
+    has the reason for everything that couldn't be read.
+
+    *open_issues*, with body and labels, saves asking GitHub about these again.
     """
     open_pr_numbers = {pr["number"] for pr in prs}
+    known = {
+        issue["number"]: {
+            "body": issue.get("body") or "",
+            "labels": _label_names(issue.get("labels")),
+        }
+        for issue in open_issues or []
+    }
     overlaps = find_overlaps(prs)
     open_cache: dict[int, bool] = {}
 
-    def dep_is_open(number: int) -> bool:
-        if number in open_pr_numbers:
+    def dep_is_open(number: int, unknown: list[str]) -> bool:
+        if number in open_pr_numbers or number in known:
             return True
         if number not in open_cache:
-            open_cache[number] = _is_open(number, cfg)
+            open_cache[number] = _is_open(number, cfg, unknown)
         return open_cache[number]
 
-    rows = []
-    for pr in prs:
+    def build_row(pr: dict) -> dict:
         number = pr["number"]
         pr_body = pr.get("body", "") or ""
+        unknown: list[str] = []
         issue_number = parse_closes_number(pr_body)
-        issue = (
-            _fetch_issue_details(issue_number, cfg)
-            if issue_number is not None
-            else {"body": "", "labels": set()}
-        )
+        if issue_number is None:
+            issue = {"body": "", "labels": set()}
+        else:
+            issue = known.get(issue_number) or _fetch_issue_details(issue_number, cfg, unknown)
 
         deps = []
         for dep in parse_dependency_numbers(pr_body) + parse_dependency_numbers(issue["body"]):
             if dep not in deps and dep not in (number, issue_number):
                 deps.append(dep)
-        blocking = [d for d in deps if dep_is_open(d)]
+        blocking = [d for d in deps if dep_is_open(d, unknown)]
 
-        ci = fetch_ci_status(number, cfg)
+        ci = fetch_ci_status(number, cfg, unknown)
         notes = []
         if pr.get("isDraft"):
             state = "draft"
@@ -424,11 +482,13 @@ def build_open_rows(prs: list[dict], cfg: AutoLoopConfig) -> list[dict]:
             state = "blocked"
             notes.append("blocked by " + ", ".join(f"#{d}" for d in blocking))
         else:
-            mergeable = resolve_mergeable(number, pr.get("mergeable"), cfg)
+            mergeable = resolve_mergeable(number, pr.get("mergeable"), cfg, unknown)
             if mergeable == "CONFLICTING":
                 notes.append("merge conflict")
             if ci == "fail":
                 notes.append("CI failing")
+            elif ci == "not run":
+                notes.append("CI not run")
             if notes:
                 state = "needs update"
             else:
@@ -438,22 +498,24 @@ def build_open_rows(prs: list[dict], cfg: AutoLoopConfig) -> list[dict]:
         if number in overlaps:
             notes.append("overlaps " + ", ".join(f"#{n}" for n in overlaps[number]))
 
-        rows.append(
-            {
-                "pr_number": number,
-                "issue_number": issue_number,
-                "title": pr.get("title", ""),
-                "state": state,
-                "ci": ci,
-                "priority": priority_rank(_label_names(pr.get("labels")), issue["labels"]),
-                "notes": notes,
-                "next": False,
-            }
-        )
+        return {
+            "pr_number": number,
+            "issue_number": issue_number,
+            "title": pr.get("title", ""),
+            "url": pr.get("url", ""),
+            "state": state,
+            "ci": ci,
+            "priority": priority_rank(_label_names(pr.get("labels")), issue["labels"]),
+            "notes": notes,
+            "next": False,
+            "unknown": unknown,
+        }
 
+    with ThreadPoolExecutor(_PARALLEL_CALLS) as pool:
+        rows = list(pool.map(build_row, prs))
     rows.sort(key=lambda r: (STATE_ORDER.index(r["state"]), r["priority"], r["pr_number"]))
     for row in rows:
-        if row["state"] == "ready" and row["ci"] != "pending":
+        if row["state"] == "ready" and row["ci"] not in ("pending", "unknown"):
             row["next"] = True
             break
     return rows
@@ -538,7 +600,7 @@ def refresh_review_queue(cfg: AutoLoopConfig) -> None:
     except RuntimeError:
         return None
 
-    rows = build_open_rows(_list_open_prs(cfg), cfg)
+    rows = build_open_rows(list_open_prs(cfg), cfg)
     done = format_done_table(_list_closed_prs(cfg))
     body = build_queue_body(format_open_table(rows), done)
 
