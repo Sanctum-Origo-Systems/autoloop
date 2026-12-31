@@ -106,11 +106,6 @@ on:
       - edited
       - ready_for_review
       - converted_to_draft
-  pull_request_target:
-    # Only for cleanup and auto-close-parent. GitHub gives pull_request runs from forks a
-    # read-only token, but this event can write. That is safe only as long as no job here checks
-    # out the pull request's code, or puts its title, body or branch name into a script.
-    types: [closed]
   # Refresh the review queue when CI finishes. Uncomment and replace "CI" with
   # the name of this repo's CI workflow.
   # workflow_run:
@@ -122,7 +117,8 @@ permissions: {}  # each job asks for what it needs
 
 jobs:
   cleanup:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    # Skip pull requests from forks: their token is read-only, so the job would fail.
+    if: github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -167,7 +163,8 @@ jobs:
             }
 
   auto-close-parent:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    # Skip pull requests from forks: their token is read-only, so the job would fail.
+    if: github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -193,7 +190,7 @@ jobs:
 
   review-queue:
     # Skip pull requests from forks: their token is read-only, so the refresh would fail.
-    if: github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     concurrency:
       group: review-queue

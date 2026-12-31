@@ -1,16 +1,14 @@
 name: Autoloop Cleanup
 on:
-  pull_request_target:
-    # Only for cleanup and auto-close-parent. GitHub gives pull_request runs from forks a
-    # read-only token, but this event can write. That is safe only as long as no job here checks
-    # out the pull request's code, or puts its title, body or branch name into a script.
+  pull_request:
     types: [closed]
 
 permissions: {}  # each job asks for what it needs
 
 jobs:
   cleanup:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    # Skip pull requests from forks: their token is read-only, so the job would fail.
+    if: github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -55,7 +53,8 @@ jobs:
             }
 
   auto-close-parent:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    # Skip pull requests from forks: their token is read-only, so the job would fail.
+    if: github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read

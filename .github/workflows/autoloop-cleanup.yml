@@ -9,11 +9,6 @@ on:
       - edited
       - ready_for_review
       - converted_to_draft
-  pull_request_target:
-    # Only for cleanup and auto-close-parent. GitHub gives pull_request runs from forks a
-    # read-only token, but this event can write. That is safe only as long as no job here checks
-    # out the pull request's code, or puts its title, body or branch name into a script.
-    types: [closed]
   # Refresh the review queue when CI finishes.
   workflow_run:
     workflows: ["CI"]
@@ -24,7 +19,8 @@ permissions: {}  # each job asks for what it needs
 
 jobs:
   cleanup:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    # Skip pull requests from forks: their token is read-only, so the job would fail.
+    if: github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -69,7 +65,8 @@ jobs:
             }
 
   auto-close-parent:
-    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    # Skip pull requests from forks: their token is read-only, so the job would fail.
+    if: github.event.action == 'closed' && github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -94,10 +91,10 @@ jobs:
         run: autoloop auto-close-parent "$PR_NUMBER"
 
   # Rebuilds the Review Queue issue from live PR state on every PR change and CI run.
-  # The other jobs only run on pull_request_target, so the extra triggers don't start them.
+  # The other jobs only run when a PR is merged, so the extra triggers don't start them.
   review-queue:
     # Skip pull requests from forks: their token is read-only, so the refresh would fail.
-    if: github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     concurrency:
       group: review-queue
