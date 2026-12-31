@@ -2734,7 +2734,7 @@ def settle_interrupted_build(
         print(f"  The pull request of #{number} is open. What comes after that wasn't finished.")
     else:
         print(f"  The unfinished work is on the branch {branch} in {work_dir or Path.cwd()}")
-        print("  The next build of the issue saves it before it starts.")
+        print("  The next build of the issue doesn't delete it.")
 
 
 def find_unblocked_issues() -> Iterator[dict]:

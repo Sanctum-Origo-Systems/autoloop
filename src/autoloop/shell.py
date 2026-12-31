@@ -87,14 +87,30 @@ def _end_tree(proc: subprocess.Popen, grace: float) -> None:
     if its start time is the same, because it may belong to another process by now. A process
     that has lost its parent and left the group before the first round isn't found.
     """
+    is_done = False
+    try:
+        is_done = _end_found(proc, grace)
+    finally:
+        # Without `ps`, or if something can't be ended, do what is possible. The PID of a process
+        # that we waited for may belong to another one.
+        if not is_done and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                if os.getpgid(proc.pid) == proc.pid:
+                    _kill_group(proc)
+                else:
+                    proc.kill()  # It is in the group of autoloop itself.
+
+
+def _end_found(proc: subprocess.Popen, grace: float) -> bool:
+    """Do the work of `_end_tree`. Returns whether `ps` says that all of them have ended."""
     kill_at = time.monotonic() + grace
     give_up_at = kill_at + _KILL_SECONDS
     found: dict[int, int] = {}
     asked: set[int] = set()
     while (left := give_up_at - time.monotonic()) > 0:
-        processes = _list_processes(min(left, _KILL_SECONDS))
+        processes = _list_processes(left / 2)  # a stuck `ps` leaves time for what comes after
         if not processes:
-            break
+            return False
         # Until we wait for `proc`, no other process can get its PID.
         is_reused = proc.returncode is not None and proc.pid in processes
         new = [] if is_reused else [proc.pid]
@@ -120,7 +136,7 @@ def _end_tree(proc: subprocess.Popen, grace: float) -> None:
             if pid in processes and processes[pid].is_running and pid not in (0, 1, os.getpid())
         ]
         if not running:
-            return
+            return True
         is_kill = time.monotonic() >= kill_at
         for pid in running:
             if is_kill or pid not in asked:
@@ -128,12 +144,7 @@ def _end_tree(proc: subprocess.Popen, grace: float) -> None:
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.kill(pid, signal.SIGKILL if is_kill else signal.SIGTERM)
         time.sleep(0.05)
-    # Without `ps`, or if something can't be ended, do what is possible.
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        if proc.returncode is None and os.getpgid(proc.pid) != proc.pid:
-            proc.kill()  # It is in the group of autoloop itself.
-        else:
-            _kill_group(proc)
+    return False
 
 
 def _warn_memory_unreadable(reason: str) -> None:
