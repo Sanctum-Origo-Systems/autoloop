@@ -342,6 +342,56 @@ def own_sessions() -> Iterator[None]:
         subprocess.Popen = start
 
 
+def _pump(source: int, target: int) -> None:
+    """Copy *source* to *target* up to its end, and drop what can't be written."""
+    # Signals have to interrupt what the main thread waits for.
+    signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+    is_lost = False
+    while data := os.read(source, 65536):
+        while data and not is_lost:
+            try:
+                data = data[os.write(target, data) :]
+            except OSError:
+                is_lost = True
+    os.close(source)
+
+
+@contextmanager
+def safe_output() -> Iterator[None]:
+    """Go on without output if nobody reads stdout or stderr any more, as after `tee` has ended.
+
+    Meanwhile, this process and all that it starts write to pipes that stay open. A thread copies
+    them to the real output. Otherwise a `print` would raise an exception, and a `git` that writes
+    a line would be ended by SIGPIPE.
+    """
+    sys.stdout.flush()
+    sys.stderr.flush()
+    is_same = os.path.sameopenfile(1, 2)  # then one pipe keeps the order
+    kept = []
+    for numbers in [(1, 2)] if is_same else [(1,), (2,)]:
+        real = [(number, os.dup(number)) for number in numbers]
+        source, sink = os.pipe()
+        for number in numbers:
+            os.dup2(sink, number)
+        os.close(sink)
+        thread = threading.Thread(target=_pump, args=(source, real[0][1]), daemon=True)
+        thread.start()
+        kept.append((real, thread))
+    try:
+        yield
+    finally:
+        for stream in (sys.stdout, sys.stderr):
+            stream.flush()
+        for real, _ in kept:
+            for number, copy in real:
+                os.dup2(copy, number)
+        for real, thread in kept:
+            thread.join(timeout=2)  # a process in the background may still hold the pipe
+            if not thread.is_alive():
+                for _, copy in real:
+                    os.close(copy)
+
+
 def run_command(
     command: list[str],
     *,

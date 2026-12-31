@@ -788,6 +788,9 @@ def stop_if_failed(result: subprocess.CompletedProcess, what: str) -> None:
 # contributor is working on it.
 PARKED_LABELS = frozenset({"needs-human", "needs-design", "external"})
 
+# GitHub lists the newest issues first, so with a low limit the oldest ones are never seen.
+QUEUE_LIMIT = 1000
+
 
 def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dict | None:
     """Pick the top ready issue, grouping sub-issues by parent.
@@ -808,8 +811,7 @@ def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dic
             "--json",
             "number,title,body,labels",
             "--limit",
-            # Room for parked and already-tried issues, which are filtered out below.
-            "100",
+            str(QUEUE_LIMIT),
         ],
         capture_output=True,
         text=True,
@@ -913,16 +915,18 @@ def is_own_pr(pr: dict, number: int, repo_name: str | None) -> bool:
     )
 
 
-def fetch_blocking_prs(number: int) -> list[dict]:
+def fetch_blocking_prs(number: int, timeout: float | None = None) -> list[dict]:
     """Return the open PRs that close issue *number*, except autoloop's own.
 
-    Raises OpenPRLookupError if the answer can't be read.
+    Raises OpenPRLookupError if the answer can't be read, or takes longer than *timeout* seconds.
     """
     owner, _, name = cfg.repo.partition("/")
     cmd = ["gh", "api", "graphql", "-f", f"query={CLOSING_PRS_QUERY}"]
     cmd += ["-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"]
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise OpenPRLookupError(f"no answer within {timeout} seconds") from exc
     except OSError as exc:
         raise OpenPRLookupError(f"could not run gh: {exc}") from exc
     if result.returncode != 0:
@@ -949,13 +953,13 @@ def fetch_blocking_prs(number: int) -> list[dict]:
         raise OpenPRLookupError("no readable issue in GitHub's reply") from exc
 
 
-def open_pr_block_reason(number: int) -> str | None:
+def open_pr_block_reason(number: int, timeout: float | None = None) -> str | None:
     """Say why open PRs keep issue *number* from being built, or None if nothing does.
 
     A failed lookup is a reason too: without an answer, someone may be fixing the issue.
     """
     try:
-        prs = fetch_blocking_prs(number)
+        prs = fetch_blocking_prs(number, timeout)
     except OpenPRLookupError as exc:
         return f"{LOOKUP_FAILED} ({exc})"
     if not prs:
@@ -2861,7 +2865,7 @@ def find_unblocked_issues() -> Iterator[dict]:
             "--json",
             "number,title,body,labels",
             "--limit",
-            "50",
+            str(QUEUE_LIMIT),
         ],
         capture_output=True,
         text=True,

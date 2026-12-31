@@ -28,11 +28,12 @@ from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_
 from autoloop.interrupt import Interrupted, exit_on_signals, first_ctrl_c, signals_held
 from autoloop.redact import clean_output
 from autoloop.review_queue import parse_dependency_numbers
-from autoloop.shell import own_sessions, run_command
+from autoloop.shell import own_sessions, run_command, safe_output
 
 LOOK_AGAIN_SECONDS = 5 * 60
 RETRY_SECONDS = (5 * 60, 15 * 60, 60 * 60)  # after a failed call of Claude or GitHub
 STOP_POLL_SECONDS = 1
+GITHUB_SECONDS = 30  # for one call. `--stop` promises an end within a minute
 MAX_FAILED_BUILDS = 2  # in a row
 MAX_NAMED = 10  # in one line
 
@@ -142,12 +143,22 @@ class Work:
     can_build: bool = False
     waiting: list[str] = field(default_factory=list)  # what the loop waits for
     stuck: list[str] = field(default_factory=list)  # issues that no merge can unblock
+    put_aside: list[int] = field(default_factory=list)  # still `ready`, but not built by this run
     exclude: set[int] = field(default_factory=set)
+
+
+def _gh(what: str, *args: str) -> subprocess.CompletedProcess:
+    """Run a `gh` command that reads *what*. Raises SystemicError if it hangs."""
+    try:
+        return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=GITHUB_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        problem = f"no answer within {GITHUB_SECONDS} seconds"
+        raise SystemicError(f"{what} couldn't be read from GitHub: {problem}") from exc
 
 
 def _gh_json(what: str, *args: str) -> list | dict:
     """Return the answer of a `gh` command. Raises SystemicError if there is none."""
-    result = subprocess.run(["gh", *args], capture_output=True, text=True)
+    result = _gh(what, *args)
     impl.stop_if_failed(result, f"{what} couldn't be read from GitHub")
     try:
         return json.loads(result.stdout)
@@ -181,8 +192,8 @@ def _list_queue(cfg: AutoLoopConfig) -> dict[int, dict]:
     """Return the open issues that `implement` builds now or once their dependencies are closed."""
     queue = {}
     for label in ("ready", "blocked"):
-        options = ["--repo", cfg.repo, "--label", label, "--state", "open", "--limit", "500"]
-        options += ["--json", "number,title,body,labels"]
+        options = ["--repo", cfg.repo, "--label", label, "--state", "open"]
+        options += ["--limit", str(impl.QUEUE_LIMIT), "--json", "number,title,body,labels"]
         for issue in _gh_json(f"The issues labeled `{label}`", "issue", "list", *options):
             if not impl.PARKED_LABELS & _names(issue):
                 queue[issue["number"]] = issue
@@ -191,8 +202,7 @@ def _list_queue(cfg: AutoLoopConfig) -> dict[int, dict]:
 
 def _read_dependency(number: int, cfg: AutoLoopConfig) -> tuple[str, str]:
     """Return "met", "open" or "dead" (nothing but an edit can help), and words for the message."""
-    command = ["gh", "api", f"repos/{cfg.repo}/issues/{number}"]
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = _gh(f"Issue #{number}", "api", f"repos/{cfg.repo}/issues/{number}")
     if result.returncode != 0 and re.search(r"HTTP 4(04|10)", result.stderr or ""):
         return "dead", f"#{number}, which doesn't exist"
     impl.stop_if_failed(result, f"Issue #{number} couldn't be read from GitHub")
@@ -205,7 +215,10 @@ def _read_dependency(number: int, cfg: AutoLoopConfig) -> tuple[str, str]:
 
 
 def look_for_work(
-    cfg: AutoLoopConfig, built: Set[int] = frozenset(), latest: Mapping[int, bool | None] = {}
+    cfg: AutoLoopConfig,
+    built: Set[int] = frozenset(),
+    latest: Mapping[int, bool | None] = {},
+    put_aside: Set[int] = frozenset(),
 ) -> Work:
     """Ask GitHub whether an issue can be built, and if not, what is waited for.
 
@@ -213,11 +226,13 @@ def look_for_work(
     isn't built again, even if it is still `ready` because the label couldn't be changed.
     *latest* is what the last build did, a moment ago. GitHub may not show its label and its pull
     request yet, so the issue isn't built again now, and a missing pull request is waited for.
+    An issue in *put_aside* needed a person before a build. This run doesn't look at it again.
     Changes nothing, and raises an exception if any answer is missing.
     """
     queue = _list_queue(cfg)
     own_prs = _list_own_prs(cfg)
-    work = Work(exclude=(built & own_prs.keys()) | latest.keys())
+    work = Work(exclude=(built & own_prs.keys()) | latest.keys() | put_aside)
+    work.put_aside = sorted(put_aside & queue.keys())
     queue = {number: issue for number, issue in queue.items() if number not in work.exclude}
     for number, pr in sorted(own_prs.items()):
         note = _person_note(_names(pr))
@@ -237,9 +252,10 @@ def look_for_work(
                 unmet[number][dependency] = known[dependency]
         if unmet[number]:
             continue
-        reason = impl.open_pr_block_reason(number)
+        reason = impl.open_pr_block_reason(number, GITHUB_SECONDS)
         if reason is None:
             work.can_build = True
+            work.waiting = [f"#{number}, which looks ready, but wasn't picked"]  # if so
             return work
         if reason.startswith(impl.LOOKUP_FAILED):
             raise SystemicError(f"#{number}: {reason}")
@@ -277,12 +293,16 @@ def _join(items: list[str]) -> str:
     return "; ".join(items[:MAX_NAMED] + more)
 
 
-def _describe_stuck(stuck: list[str]) -> str:
-    return (
-        f"Some issues can't be built until you change what they depend on: {_join(stuck)}"
-        if stuck
-        else ""
-    )
+def _describe_rest(work: Work) -> str:
+    """Name the issues that are neither built nor waited for."""
+    parts = []
+    if work.put_aside:
+        numbers = ", ".join(f"#{number}" for number in work.put_aside)
+        parts.append(f"Put aside in this run, and still `ready` or `blocked`: {numbers}")
+    if work.stuck:
+        words = "Some issues can't be built until you change what they depend on"
+        parts.append(f"{words}: {_join(work.stuck)}")
+    return ". ".join(parts)
 
 
 # --- The loop ---
@@ -296,6 +316,7 @@ class _Run:
         self.stop_time = ""
         self.built: set[int] = set()  # the issues that got a pull request
         self.latest: dict[int, bool | None] = {}  # the outcome of the last build
+        self.put_aside: set[int] = set()  # the issues that need a person before a build
         self.unsettled: int | None = None
 
     def set_issue(self, number: int | None) -> None:
@@ -329,10 +350,13 @@ class _Run:
         if self.unsettled is None:
             return
         number = self.unsettled
-        if "in-progress" in _names(impl.get_issue_by_number(number)):
+        fields = ["--repo", self.cfg.repo, "--json", "labels"]
+        issue = _gh_json(f"Issue #{number}", "issue", "view", str(number), *fields)
+        if "in-progress" in _names(issue):
             has_pr = number in _list_own_prs(self.cfg)
             labels = ("--remove-label", "in-progress", "--add-label", "in-review")
-            if not impl.change_labels(number, *(labels if has_pr else impl.BACK_TO_READY)):
+            labels = labels if has_pr else impl.BACK_TO_READY
+            if not impl.change_labels(number, *labels, timeout=GITHUB_SECONDS):
                 raise SystemicError(f"The labels of #{number} couldn't be changed")
         self.unsettled = None
 
@@ -362,6 +386,8 @@ class _Run:
                 self.built.add(number)
             else:
                 self.built.discard(number)
+            if is_built is None:
+                self.put_aside.add(number)
             if result.stopped:
                 self.unsettled = number
         return result
@@ -375,17 +401,16 @@ class _Run:
     def work(self) -> tuple[int, str]:
         """Build and wait until the run has to end. Returns the exit code and the reason."""
         failed: list[int] = []  # the latest builds, if they have no pull request
-        unbuilt = None  # the last issue, if it was put aside without a build
         retries = 0
         said = ""
         while not self.is_stopped():
             try:
                 self.settle()
-                work = look_for_work(self.cfg, self.built, self.latest)
+                work = look_for_work(self.cfg, self.built, self.latest, self.put_aside)
                 if not work.can_build:
                     if not work.waiting:
-                        stuck = _describe_stuck(work.stuck)
-                        return 0, f"nothing left. {stuck}" if stuck else "nothing left"
+                        rest = _describe_rest(work)
+                        return 0, f"nothing left. {rest}" if rest else "nothing left"
                 elif self.is_session_open():
                     work.waiting = [f"the Claude Code session in {self.ctx.repo_dir} to be closed"]
                 else:
@@ -394,22 +419,19 @@ class _Run:
                         failed = []
                     if result.stopped:
                         raise result.stopped
-                    for number, is_built in result.outcomes.items():
-                        # Twice the same one means that its label couldn't be changed.
-                        if is_built is False or (is_built is None and number == unbuilt):
-                            failed.append(number)
-                        unbuilt = number if is_built is None else None
+                    failed += [n for n, is_built in result.outcomes.items() if is_built is False]
                     if len(failed) >= MAX_FAILED_BUILDS:
                         numbers = " and ".join(f"#{number}" for number in failed)
                         return 1, f"two builds in a row without a pull request: {numbers}"
                     if result.outcomes:
                         retries, said = 0, ""
                         continue
-                    work.waiting = ["an issue that looked ready, but couldn't be picked"]
             except Exception as exc:
                 if not isinstance(exc, SystemicError):
                     logging.exception("autoloop run: unexpected error")
                 reason = clean_output(str(exc)).strip()
+                with contextlib.suppress(Exception):  # the next pass tries it again
+                    self.settle()
                 if self.is_stopped():
                     break
                 if retries == len(RETRY_SECONDS):
@@ -422,8 +444,8 @@ class _Run:
                 continue
             retries, self.latest = 0, {}
             text = f"Waiting for {_join(work.waiting)}. Looking again every 5 minutes."
-            if stuck := _describe_stuck(work.stuck):
-                text += f" {stuck}."
+            if rest := _describe_rest(work):
+                text += f" {rest}."
             if text != said and not self.is_stopped():
                 print(text)
                 said = text
@@ -450,7 +472,7 @@ def run(
     impl.cfg = cfg
     sys.stdout.reconfigure(line_buffering=True)  # the output may be a log that someone reads
     this = _Run(ctx, cfg, {"require_design": require_design, "auto_fix": auto_fix})
-    with exit_on_signals(), first_ctrl_c(this.on_ctrl_c), own_sessions():
+    with safe_output(), exit_on_signals(), first_ctrl_c(this.on_ctrl_c), own_sessions():
         try:
             if not impl.acquire_lock(ctx.repo_dir):
                 print("`autoloop run` was not started: only one run or build at a time.")
