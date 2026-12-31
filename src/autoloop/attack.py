@@ -66,7 +66,7 @@ is a question too. Report at most 8 findings, the worst first.
 in normal use
 - "none": none of these. Then "breaks" is empty
 
-Answer with one JSON object, and nothing after it:
+Answer with exactly one JSON object, and nothing after it:
 {{
   "finished": true if you could run the tests and your own tests, otherwise false,
   "tried": ["what you tried, also if it found nothing"],{reproductions}
@@ -486,9 +486,11 @@ def _separate_copy(
 
 
 def _find_answer(text: str) -> dict | None:
-    """Return the last JSON object with the reviewer's result, or None if it can't be read."""
+    """Return the reviewer's report, or None if there isn't exactly one, at the end of *text*.
+
+    With a second one, also if it is cut off, or with text behind it, it isn't clear what counts.
+    """
     decoder = json.JSONDecoder(strict=False)  # line breaks in a string are fine
-    answer, end = None, 0
     start = text.find("{")
     while start != -1:
         try:
@@ -497,10 +499,11 @@ def _find_answer(text: str) -> dict | None:
             after = start + 1
         else:
             if "tried" in found and "findings" in found:
-                answer, end = found, after
+                is_second = '"tried"' in text[:start] or '"findings"' in text[:start]
+                is_last = not text[after:].strip("` \n\r\t")  # the end of a code block is fine
+                return found if is_last and not is_second else None
         start = text.find("{", after)
-    # What follows is a second answer that was cut off.
-    return None if '"findings"' in text[end:] else answer
+    return None
 
 
 def _place_harm(harm: object, breaks: str) -> str:
@@ -531,7 +534,10 @@ def _read_report(text: str, earlier: list[Finding], copy: Path) -> Report:
 
     answer = _find_answer(text)
     if answer is None or not isinstance(answer["findings"], list):
-        return Report(problem="The reviewer's answer can't be read.", excerpt=clean(text))
+        return Report(
+            problem="The reviewer's answer isn't exactly one report that can be read.",
+            excerpt=clean(text),
+        )
     report = Report(
         questions=clean_list(answer.get("questions")),
         tried=clean_list(answer["tried"]),
@@ -564,7 +570,7 @@ def _read_report(text: str, earlier: list[Finding], copy: Path) -> Report:
         )
         kind = _place_harm(item.get("harm"), breaks)
         if not what and not reproduction:
-            continue
+            what, kind, reproduction = clean(item), "", "-"
         if not reproduction:
             report.questions.append(f"{what}\n(No reproduction.)")
         elif kind == NO_HARM:
@@ -719,7 +725,7 @@ def _build_comment(
     if report.problem:
         parts.append(report.problem)
         if report.excerpt:
-            parts.append(_show(report.excerpt[-2000:], 2000))
+            parts.append(_show(report.excerpt[-20_000:], 20_000))
     for number, finding in enumerate(report.findings[:_MAX_SHOWN_FINDINGS], 1):
         parts += [
             f"**Fault {number}**\n{_show(finding.what, 1000)}",

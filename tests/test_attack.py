@@ -581,6 +581,14 @@ NO_RESULT = {
     "nothing tried": answer(tried=[]),
     "not finished": answer(finished=False),
     "not said": answer(finished="yes"),
+    "fault, then an empty report": f"{answer(finding())}\nCorrected:\n{answer()}",
+    "empty report, then a fault": f"{answer()}\n{answer(finding())}",
+    "the same report twice": f"{answer()}\n{answer()}",
+    "report, then text": f"{answer()}\nCorrection: it deletes the folder of another run.",
+    "report, then a cut-off one": f'{answer()}\n{{"finished": true, "tried": ["it dele',
+    "cut-off report, then an empty one": f"{answer(finding())[:-20]}\n{answer()}",
+    "finding with other names": answer({"title": "it deletes the folder of another run"}),
+    "empty finding": answer({}),
     "deep": '{"tried": ' + "[" * 100_000,
 }
 
@@ -629,13 +637,19 @@ def test_unknown_cost_is_not_zero(world):
     assert attack.describe_attack(["incomplete"], [call, said()], 9)["cost_usd"] is None
 
 
+def test_unclear_answer_is_shown(world):
+    """So that a person sees the fault that it may contain."""
+    world.attack(f"{answer(finding())}\n{answer(tried=['word ' * 1000])}")
+    assert "REASONING" in world.comments[0]["body"]
+
+
 def test_fault_counts_even_if_the_reviewer_did_not_finish(world):
     assert world.attack(answer(finding(), finished=False)).result == attack.FAULTS
 
 
 def test_answer_after_prose_and_with_line_breaks(world):
     text = answer(finding(what="first\nsecond")).replace("\\n", "\n")
-    assert world.attack(f"Done. {{x}}\n```json\n{text}\n```\nBye").result == attack.FAULTS
+    assert world.attack(f"Done. {{x}}\n```json\n{text}\n```\n").result == attack.FAULTS
 
 
 def test_the_same_change_with_faults_is_not_attacked_again(world):

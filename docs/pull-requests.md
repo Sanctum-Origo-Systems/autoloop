@@ -77,7 +77,7 @@ A comment on the pull request says what was found, what was tried, what couldn't
 
 - **A fault** has a way to reproduce it, and names the line of the issue, the spec or the docs that it breaks. Lost work, published private data and a crash in normal use need no such line. A fault fails the review, and the pull request gets `needs-human`.
 - **A question** is everything else. It never fails the review and never starts a fix.
-- **Not finished** means that the reviewer took too long, crashed, couldn't run the tests, or gave an answer that can't be read. The same goes if it isn't clear whether something is a fault; then the comment shows it. The change is not checked in these cases, and the pull request gets `needs-human`. Run `review-pr` again to repeat the attack.
+- **Not finished** means that the reviewer took too long, crashed, couldn't run the tests, or gave an answer that isn't exactly one readable report. The same goes if it isn't clear whether something is a fault; then the comment shows it. The change is not checked in these cases, and the pull request gets `needs-human`. Run `review-pr` again to repeat the attack.
 
 If git or GitHub can't say what the pull request changes, the run stops with the reason, and there is no comment about an attack.
 

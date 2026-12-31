@@ -135,6 +135,45 @@ def test_without_a_passed_attack_nothing_is_merged(risky, merges, answers):
     assert "needs-human" in risky.labels
 
 
+def _with_ci(world, monkeypatch, bucket: str) -> list:
+    """Let CI end with *bucket*, for a repo with a record that is good enough to merge."""
+    gh, asked = world.gh, []
+
+    def answer_gh(cmd):
+        done = gh(cmd)
+        if cmd[1:3] == ["pr", "checks"]:
+            asked.append(cmd)
+            done.stdout = json.dumps([{"bucket": bucket, "name": "test"}])
+        elif cmd[-2:] == ["--json", "labels"]:
+            done.stdout = '{"labels": []}'
+        return done
+
+    world.gh = answer_gh
+    world.cfg.auto_merge = True
+    world.cfg.protected_paths = []
+    monkeypatch.setattr("autoloop.eval.fetch_pr_data", lambda repo: [])
+    monkeypatch.setattr("autoloop.eval.is_auto_merge_ready", lambda *args, **kwargs: "Yes")
+    return asked
+
+
+@pytest.mark.parametrize(
+    ("text", "bucket", "decision", "asks_ci"),
+    [
+        (answer(), "pass", "merged", True),
+        (answer(), "cancel", "skipped-ci-failed", True),
+        (answer(finding()), "pass", "skipped-attack", False),
+        ("unreadable", "pass", "skipped-attack", False),
+    ],
+)
+def test_merge_needs_a_passed_attack_and_all_of_ci(
+    risky, monkeypatch, text, bucket, decision, asks_ci
+):
+    asked = _with_ci(risky, monkeypatch, bucket)
+    _build(risky, text)
+    assert (_decision(risky), bool(asked)) == (decision, asks_ci)
+    assert any(cmd[1:3] == ["pr", "merge"] for cmd in risky.gh_calls) is (decision == "merged")
+
+
 def test_build_fixes_once_and_checks_once(risky, merges):
     _build(risky, answer(finding()), _check(False), _check(False), auto_fix=True)
 
