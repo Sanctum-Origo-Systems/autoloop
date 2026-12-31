@@ -50,7 +50,12 @@ _MARKER_RE = re.compile(
     )
 )
 _ACCEPT_RE = re.compile(r"autoloop accept `?([0-9a-f]{12})`?:?\s+(\S.*)", re.IGNORECASE)
-_CODE_BLOCK_RE = re.compile(r"^(`{3,})\n.*?\n\1$", re.MULTILINE | re.DOTALL)
+# A fault in AutoLoop's comment: its ID, its harm, what happens, and the reproduction.
+_FAULT_RE = re.compile(
+    r"^\*\*Fault \d+\*\*, ID `([0-9a-f]{12})`, harm `([a-z, -]+)`[^\n]*\n(`{3,})\n.*?\n\3\n\n"
+    r"Reproduction:\n(`{3,})\n(.*?)\n\4$",
+    re.MULTILINE | re.DOTALL,
+)
 
 RULES = """\
 You work in a separate copy of the repo, made only for you. The pull request is checked out. The \
@@ -174,7 +179,7 @@ uses them. Write and run your own tests for that.
 ACCEPTED = """\
 The maintainer knows these faults and has accepted them. Don't report them again, also not with \
 another reproduction. A fault that is only similar counts, and so does one of these if it does \
-more harm now than is shown here:
+other harm than is named here:
 {reproductions}
 
 """
@@ -182,8 +187,7 @@ more harm now than is shown here:
 COMMANDS = """
 
 These commands may run, `*` stands for any text: {allowed}.{denied}
-Most others are denied, for example `.venv/bin/python script.py`, and often a redirect into a \
-file. So create files with the Write tool, and run your own scripts through the test command, \
+If none of them runs a script of yours, run your own scripts through the test command, \
 `{verify_cmd}`, for example as a test."""
 
 REPRODUCTIONS_ANSWER = """
@@ -245,15 +249,22 @@ class Finding:
     breaks: str
     fix: str = ""
     note: str = ""  # shown behind its number
+    harm: str = "unknown"  # the fixed words. v0.34.0 didn't save them
 
     @property
     def shown(self) -> str:
-        """Return the reproduction as the comment shows it."""
+        """Return the reproduction as the comment shows it, without the end of a long one."""
         return publishable(_show(self.reproduction, 3000, wrap=False))
 
     @property
+    def full(self) -> str:
+        """Return the same with all of the reproduction."""
+        return publishable(_show(self.reproduction, sys.maxsize, wrap=False))
+
+    @property
     def id(self) -> str:
-        return _identify(self.shown)
+        """Return an ID that only this harm with exactly this reproduction has."""
+        return hashlib.sha256(f"{self.harm}\n{self.full}".encode()).hexdigest()[:12]
 
     def __str__(self) -> str:
         parts = [self.what, f"Reproduction:\n{self.reproduction}", f"It breaks: {self.breaks}"]
@@ -262,15 +273,10 @@ class Finding:
         return "\n\n".join(parts)
 
 
-def _identify(shown: str) -> str:
-    """Return the ID of a fault, from its reproduction as the comment shows it."""
-    return hashlib.sha256(shown.encode()).hexdigest()[:12]
-
-
 @dataclass(frozen=True)
 class Accepted:
     reason: str
-    reproduction: str  # as the comment shows it
+    fault: Finding  # maybe only with its harm and its reproduction
 
 
 @dataclass(frozen=True)
@@ -493,16 +499,20 @@ def _read_pr(pr_number: int, cfg: AutoLoopConfig) -> dict:
 
 
 def read_results(
-    comments: list[dict], account: str
+    comments: list[dict], account: str, saved: list[Finding] | None = None
 ) -> tuple[dict[str, LastResult], dict[str, Accepted]]:
     """Return {ID of a change: its last result} and {ID of a fault: how it was accepted}.
 
     Only comments of *account*, which runs AutoLoop, and of GitHub's workflows count, and only their
     first line: AutoLoop's comments can quote what somebody else wrote. Workflows can't accept a
-    fault, because one of the pull request could do that. The reproduction of an accepted fault
-    comes from AutoLoop's own comment, where only the right text gives the ID.
+    fault, because one of the pull request could do that.
+
+    A fault can be accepted only if all of its reproduction is known, from AutoLoop's own comment or
+    from the findings *saved* on this machine: other faults can start in the same way. In a comment,
+    a text that is cut or belongs to another fault doesn't give the ID.
     """
-    markers, shown, reasons = {}, {}, {}
+    markers, reasons = {}, {}
+    faults = {fault.id: fault for fault in saved or []}
     for comment in comments:
         login = (comment["login"] or "").casefold()
         if login not in {GITHUB_BOT, account.casefold()} - {""}:
@@ -511,15 +521,18 @@ def read_results(
         line = body.split("\n", 1)[0].rstrip()
         if marker := _MARKER_RE.fullmatch(line):
             markers[marker[2]] = marker
-            shown |= {_identify(block[0]): block[0] for block in _CODE_BLOCK_RE.finditer(body)}
+            for name, harm, _, _, text in _FAULT_RE.findall(body):
+                fault = Finding("", text, "", harm=harm)
+                if fault.id == name:
+                    faults[name] = fault
         elif login != GITHUB_BOT and (said := _ACCEPT_RE.fullmatch(line)):
             reasons[said[1].lower()] = said[2]
     accepted = {
-        name: Accepted(reason, shown[name]) for name, reason in reasons.items() if name in shown
+        name: Accepted(reason, faults[name]) for name, reason in reasons.items() if name in faults
     }
     results = {}
-    for change, (result, _, faults, limits) in ((c, m.groups()) for c, m in markers.items()):
-        names = faults.split(",") if faults else []
+    for change, (result, _, known, limits) in ((c, m.groups()) for c, m in markers.items()):
+        names = known.split(",") if known else []
         if names and result != INCOMPLETE:
             result = PASSED if all(name in accepted for name in names) else FAULTS
         number = len(names) if result == PASSED else 0
@@ -528,7 +541,7 @@ def read_results(
 
 
 def _read_results(
-    pr_number: int, cfg: AutoLoopConfig
+    pr_number: int, cfg: AutoLoopConfig, saved: list[Finding] | None = None
 ) -> tuple[dict[str, LastResult], dict[str, Accepted]]:
     """Return what the comments of a pull request say. See `read_results`."""
     # The REST API, because in the other one a person's login could look like the bot's.
@@ -545,7 +558,7 @@ def _read_results(
             comments.append({"login": comment["login"], "body": comment["body"]})
         except (ValueError, KeyError, TypeError):
             continue
-    return read_results(comments, account)
+    return read_results(comments, account, saved)
 
 
 def was_checked(pr_number: int, cfg: AutoLoopConfig, repo_dir: Path) -> bool:
@@ -711,8 +724,10 @@ def _read_report(text: str, earlier: list[Finding], copy: Path) -> Report:
                 "The reviewer didn't say clearly whether a finding is a fault, or who meets it."
             )
         else:
+            harm = item["harm"] if isinstance(item["harm"], list) else [item["harm"]]
+            words, fix = ", ".join(sorted(set(harm))), clean(item.get("fix"))
             found = report.limits if is_rare else report.findings
-            found.append(Finding(what, reproduction, kind, clean(item.get("fix"))))
+            found.append(Finding(what, reproduction, kind, fix, harm=words))
     return report
 
 
@@ -770,7 +785,8 @@ def _build_prompt(
         issue_section = impl.format_issue_section(number, data["title"], data["body"])
     else:
         issue_section = impl.format_missing_issue_section("there is none, or it can't be read")
-    known = "\n\n".join(fault.reproduction for fault in accepted.values())
+    faults = (entry.fault for entry in accepted.values())
+    known = "\n\n".join(f"Harm: {fault.harm}\n{fault.full}" for fault in faults)
     values = {
         "rules": RULES + _describe_commands(repo_dir, cfg),
         "accepted": ACCEPTED.format(reproductions=known) if known else "",
@@ -881,10 +897,24 @@ def _build_comment(
         text = "\n".join(f"- {item}" for item in items)
         return [f"**{title}**\n{_show(text, limit)}"] if items else []
 
+    def identify(finding: Finding) -> str:
+        """Return the ID and the harm as `_FAULT_RE` reads them, and what to know for accepting."""
+        text = f", ID `{finding.id}`, harm `{finding.harm}`"
+        similar = (
+            f"`{name}`, harm `{entry.fault.harm}`"
+            for name, entry in report.accepted.items()
+            if entry.fault.shown == finding.shown
+        )
+        if found := "; ".join(similar):
+            text += f". A similar one was accepted before: {found}"
+        if finding.shown != finding.full:
+            text += ". Its reproduction is cut here, so it can't be accepted on another machine"
+        return text
+
     def describe(name: str, findings: list[Finding], *, with_id: bool = False) -> list[str]:
         texts = []
         for number, finding in enumerate(findings[:_MAX_SHOWN_FINDINGS], 1):
-            fault_id = f", ID `{finding.id}`" if with_id else ""
+            fault_id = identify(finding) if with_id else ""
             texts += [
                 f"**{name} {number}**{fault_id}{finding.note}\n{_show(finding.what, 1000)}",
                 f"Reproduction:\n{finding.shown}",
@@ -1004,8 +1034,8 @@ def attack_pr(
     if commits is not None:
         commits.append(change.commit)
     diffs = _read_diffs(repo_dir, change)
-    results, accepted = _read_results(pr_number, cfg)
     earlier_change, known, limits = _load_findings(ctx, pr_number, repo_dir)
+    results, accepted = _read_results(pr_number, cfg, known)
     earlier = [finding for finding in known if finding.id not in accepted]
     if not earlier:  # nothing to check again
         earlier_change, limits = None, []
@@ -1053,7 +1083,7 @@ def attack_pr(
     kept = [finding for finding in known + report.findings if finding.id in accepted]
     report.findings = [finding for finding in report.findings if finding.id not in accepted]
     report.accepted = accepted
-    seen = {found.id for found in report.limits + report.findings} | set(accepted)
+    seen = {found.id for found in report.limits + report.findings}
     report.limits += [limit for limit in limits if limit.id not in seen]
 
     if report.result != INCOMPLETE:  # otherwise the next try is a check of the fix again

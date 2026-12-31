@@ -93,12 +93,12 @@ gh pr comment 42 --body "autoloop accept 3f9c0a71be24: nobody has that many fold
 The ID is next to the fault in the attack's comment. The reason is required. Then remove the label `needs-human`, or run `review-pr` again: that repeats the normal review, but not the attack.
 
 - **Who can do it:** only the account that runs autoloop. Comments by others, and by `github-actions[bot]`, do nothing. Neither does this text in the pull request's description, or anywhere but at the start of a comment. If autoloop runs with an account of its own, comment with `gh` on that machine.
-- **What is accepted:** the fault with exactly this reproduction, on this pull request. The ID is calculated from the reproduction, so the fault keeps it if its number changes, and another reproduction has another ID.
+- **What is accepted:** the fault with exactly this harm and this reproduction, on this pull request. The ID is calculated from both, so the fault keeps it if its number changes. If the same reproduction does other harm later, for example loses work instead of only crashing, that is a new fault. The comment then says that a similar one was accepted before.
 - **After a change of the pull request,** the fault isn't checked again, and the attack's comment lists it as accepted with your reason. The reviewer gets its reproduction, and is told not to report it again. If it still does, with another reproduction, that is a new fault, and you decide again.
 - **What it doesn't do:** other faults still fail the review. If the attack didn't finish, or something in it was unclear, `review-pr` attacks again.
 - **To take it back,** delete your comment.
 
-This also works on another machine, because all of it is in the comments. Faults that v0.34.0 reported have no ID. They get one in the next comment, after a change of the pull request.
+This also works on another machine, because all of it is in the comments. The exception is a reproduction of more than 3,000 bytes: the comment has only its start, so the fault can be accepted only on the machine that found it. [`would merge`](auto-merge.md#which-pull-requests-could-be-merged-without-you) looks only at the comments, so it leaves such a pull request to you. Faults that v0.34.0 reported have no ID. They get one in the next comment, after a change of the pull request.
 
 ### One attack, one fix, one check
 

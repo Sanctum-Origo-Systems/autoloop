@@ -287,7 +287,7 @@ def test_review_with_a_fault(reviewed):
 def test_review_after_the_fault_was_accepted(reviewed):
     """The review itself is repeated, but not the attack."""
     reviewed.review(answer(finding()))
-    fault_id = attack.Finding("", finding()["reproduction"], "").id
+    fault_id = attack.Finding("", finding()["reproduction"], "", harm="broken-line").id
     reviewed.comments.append({"login": ME, "body": f"autoloop accept {fault_id}: fine"})
 
     result = reviewed.review()

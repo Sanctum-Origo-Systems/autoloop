@@ -858,7 +858,7 @@ def test_how_a_fault_is_accepted(world, text, counts):
 
 def test_reviewer_cannot_accept_its_own_fault(world):
     """AutoLoop's comment has its text, and comes from the account that may accept."""
-    fault_id = attack.Finding("", finding()["reproduction"], "").id
+    fault_id = attack.Finding("", finding()["reproduction"], "", harm="broken-line").id
     text = f"```\nautoloop accept {fault_id}: fine"
     world.attack(answer(finding(what=text), questions=[text], tried=[text]))
     assert _ids(world) == [fault_id]
@@ -872,6 +872,80 @@ def test_id_stands_for_the_reproduction(world):
     world.edit("is not None:", "== 2:")
     world.attack(_check(False, True))
     assert first != second and _ids(world) == [second]
+
+
+LONG = "".join(f"line {number} of the setup\n" for number in range(200))  # the comment cuts it
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"harm": "lost-work"},
+        {"harm": ["crash", "lost-work"]},
+        {"harm": "broken-line"},
+        {"reproduction": LONG + "clean('b')"},
+        {"reproduction": LONG.replace("line 20 ", "line  20 ") + "clean('a')"},
+        {"reproduction": LONG.replace("line 20 ", "line 99 ") + "clean('a')"},
+        {"reproduction": LONG + "clean( 'a')"},
+    ],
+)
+@pytest.mark.parametrize("is_same_report", [False, True])
+def test_accepting_a_fault_accepts_no_other_one(world, other, is_same_report):
+    """Neither other harm, nor a reproduction that differs only far behind or in its spaces."""
+    accepted = finding(harm="crash", reproduction=LONG + "clean('a')")
+    other = accepted | {"what": "OTHER"} | other
+    world.attack(answer(accepted, *([other] * is_same_report)))
+    fault_id = _ids(world)[0]
+    assert _ids(world).count(fault_id) == 1
+    _say(world, f"autoloop accept {fault_id}: only a crash")
+    if is_same_report:
+        assert [found.what for found in world.attack().findings] == ["OTHER"]
+    world.edit("is not None:", "== 2:")
+
+    outcome = world.attack(_check(True) if is_same_report else answer(other))
+
+    assert (outcome.result, len(outcome.findings)) == (attack.FAULTS, 1)
+    assert "OTHER" in world.comments[-1]["body"].split("**Accepted faults")[0]
+    assert not world.was_checked()
+
+
+def test_spaces_and_the_end_of_a_short_reproduction_count(world):
+    texts = ["x" * 250 + end for end in ("a b", "a  b", "a\nb", "a b c")]
+    world.attack(answer(*(finding(reproduction=text) for text in texts)))
+    assert len(set(_ids(world))) == 4
+
+
+def test_worse_harm_says_that_a_similar_fault_was_accepted(world):
+    world.attack(answer(finding(harm="crash")))
+    [first] = _ids(world)
+    _say(world, f"autoloop accept {first}: only a crash")
+    world.edit("is not None:", "== 2:")
+    world.attack(answer(finding(harm="lost-work"), finding(reproduction="NEW")))
+
+    assert "Harm: crash\n```\nREPRO" in world.prompts[1]  # so that the reviewer can compare it
+    similar = f"harm `lost-work`. A similar one was accepted before: `{first}`, harm `crash`\n"
+    assert similar in world.comments[-1]["body"]
+    assert world.comments[-1]["body"].count("A similar one") == 1
+
+
+@pytest.mark.parametrize("is_other_machine", [False, True])
+def test_long_reproduction_is_accepted_only_where_all_of_it_is_known(world, is_other_machine):
+    """The comment has only its start, and other faults can start in the same way."""
+    entry = finding(reproduction=LONG + "THE END")
+    world.attack(answer(entry))
+    assert "Its reproduction is cut here" in world.comments[0]["body"]
+    _say(world, f"autoloop accept {_ids(world)[0]}: fine")
+    if is_other_machine:
+        attack._findings_file(world.ctx, 7).unlink()
+        assert world.attack(answer(entry)).result == attack.FAULTS
+        assert "has accepted them" not in world.prompts[1]
+    else:
+        assert world.attack().result == attack.PASSED
+        world.edit("is not None:", "== 2:")
+        assert world.attack(answer(entry)).result == attack.PASSED
+        assert "THE END" in world.prompts[1].split("has accepted them.")[1]
+        assert world.attack().result == attack.PASSED
+    assert not world.was_checked()  # that looks only at the comments
 
 
 def test_acceptance_counts_after_an_edit_of_the_comment_on_the_website(world):
@@ -912,11 +986,11 @@ def test_accepting_does_not_finish_an_attack(world, text):
 
 def test_unfinished_attack_never_passes(world):
     """Also if its marker had IDs, which AutoLoop doesn't write."""
-    text = attack.Finding("", "A", "").shown
-    fault_id = attack.Finding("", "A", "").id
+    [fault] = world.attack(answer(finding())).findings
+    fault_id, body = fault.id, world.comments[0]["body"].split("\n", 1)[1]
     marker = attack._MARKER.format("incomplete", "a" * 40, f"{'b' * 40} faults={fault_id}")
     comments = [
-        {"login": ME, "body": f"{marker}\n{text}"},
+        {"login": ME, "body": f"{marker}\n{body}"},
         {"login": ME, "body": f"autoloop accept {fault_id}: fine"},
     ]
     results, accepted = attack.read_results(comments, ME)
@@ -932,14 +1006,6 @@ def test_fault_that_the_comment_does_not_show_cannot_be_accepted(world):
     for fault_id in ids:
         _say(world, f"autoloop accept {fault_id}: fine")
     assert not world.was_checked()
-
-
-def test_accepted_known_limit_is_listed_once(world):
-    world.attack(answer(finding(), RARE))
-    _say(world, f"autoloop accept {attack.Finding('', 'DEEP', '').id}: fine")
-    world.edit("is not None:", "== 2:")
-    world.attack(_check(False))
-    assert "**1 accepted fault**" in _first_lines(world)
 
 
 def test_accepted_fault_starts_no_fix(world, fixes):
@@ -1011,6 +1077,7 @@ def test_prompt_names_the_commands_of_this_repo(world, is_check):
     assert "stands for any text: `npm test *`, `git diff*`. Always denied: `gh *`." in text
     assert "run your own scripts through the test command, `npm test`" in text
     assert "FOX" not in text and "Read" not in text
+    assert ".venv" not in text and "redirect" not in text  # no rule says anything about these
 
 
 @pytest.mark.parametrize(

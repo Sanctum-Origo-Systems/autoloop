@@ -310,7 +310,7 @@ def test_reason_names_accepted_faults_and_known_limits(fox, is_low):
     [body] = [cmd[-1] for cmd in world.gh_calls if cmd[1:3] == ["pr", "comment"]]
     fox.comment(body)
     fox.pr["labels"] = []
-    ids = [attack.Finding("", text["reproduction"], "").id for text in texts[:2]]
+    ids = [attack.Finding("", text["reproduction"], "", harm=text["harm"]).id for text in texts[:2]]
     level = "low" if is_low else "medium"
     found = f"{level}, for the owner: the attack review found faults"
     assert fox.says() == found
