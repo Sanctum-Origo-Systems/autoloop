@@ -20,6 +20,7 @@ from typing import Protocol
 
 from autoloop import __version__
 from autoloop.config import (
+    QUESTION_LABEL,
     AutoLoopConfig,
     default_branch_name,
     default_branch_ref,
@@ -445,6 +446,13 @@ def external_label(state: RepoState) -> list[Result]:
     return results
 
 
+def question_label(state: RepoState) -> list[Result]:
+    """Create the label that triage puts on an issue with open questions."""
+    if repo_problem(state.cfg.repo):
+        return []
+    return [label for label in missing_labels(state.cfg) if label.name == QUESTION_LABEL]
+
+
 def _workflow(state: RepoState) -> str | None:
     """Return the cleanup workflow, or None if it is missing."""
     content = state.read(WORKFLOW_PATH)
@@ -544,6 +552,7 @@ STEPS: dict[str, Callable[[RepoState], Result | list[Result]]] = {
     "merged-pr-jobs": merged_pr_jobs,
     "workflow-pins": workflow_pins,
     "review-queue-job": review_queue_job,
+    "question-label": question_label,
 }
 
 

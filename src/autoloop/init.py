@@ -23,6 +23,8 @@ LABELS = [
     ("needs-design", "C2E0C6", "Requires design review before implementation"),
     ("design-required", "C2E0C6", "Issue requires a design doc"),
     ("external", "1D76DB", "External contribution"),
+    # As GitHub creates it in each new repo.
+    ("question", "D876E3", "Further information is requested"),
     ("review-queue", "0075CA", "Review queue tracking issue"),
     ("p0", "B60205", "Critical priority"),
     ("p1", "D93F0B", "High priority"),
@@ -200,6 +202,7 @@ jobs:
       issues: write
       pull-requests: read
       checks: read
+      actions: read  # tells a job that failed from one that never ran
     steps:
       # Read autoloop.toml from the default branch, never from the PR under review.
       - name: Check out default branch

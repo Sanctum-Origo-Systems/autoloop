@@ -118,24 +118,24 @@ def test_fetch_ci_status_pending(monkeypatch):
     assert fetch_ci_status(10, cfg) == "pending"
 
 
-def test_fetch_ci_status_no_checks_returns_pass(monkeypatch):
+def test_fetch_ci_status_empty_list_is_no_checks(monkeypatch):
     cfg = _test_cfg()
 
     def fake_run(cmd, **kw):
         return _make_result(stdout="[]")
 
     monkeypatch.setattr(review_queue.subprocess, "run", fake_run)
-    assert fetch_ci_status(10, cfg) == "pass"
+    assert fetch_ci_status(10, cfg) == "no checks"
 
 
-def test_fetch_ci_status_gh_failure_returns_pending(monkeypatch):
+def test_fetch_ci_status_gh_failure_returns_unknown(monkeypatch):
     cfg = _test_cfg()
 
     def fake_run(cmd, **kw):
         return _make_result(returncode=1)
 
     monkeypatch.setattr(review_queue.subprocess, "run", fake_run)
-    assert fetch_ci_status(10, cfg) == "pending"
+    assert fetch_ci_status(10, cfg) == "unknown"
 
 
 def test_fetch_ci_status_ignores_review_queue_check(monkeypatch):
@@ -152,14 +152,14 @@ def test_fetch_ci_status_ignores_review_queue_check(monkeypatch):
     assert fetch_ci_status(10, cfg) == "pass"
 
 
-def test_fetch_ci_status_only_review_queue_check_returns_pass(monkeypatch):
+def test_fetch_ci_status_only_review_queue_check_is_no_checks(monkeypatch):
     cfg = _test_cfg()
 
     def fake_run(cmd, **kw):
         return _make_result(stdout=json.dumps([{"name": "review-queue", "bucket": "pending"}]))
 
     monkeypatch.setattr(review_queue.subprocess, "run", fake_run)
-    assert fetch_ci_status(10, cfg) == "pass"
+    assert fetch_ci_status(10, cfg) == "no checks"
 
 
 def test_fetch_ci_status_requests_check_names(monkeypatch):

@@ -48,6 +48,9 @@ WORKFLOWS = {
 # v0.32.0 writes the same new file as v0.31.0, and turns the one of v0.30.2 into that, too.
 RELEASED = {path.stem: path.read_text() for path in (ROOT / "tests/data/workflows").glob("*.yml")}
 OLD = RELEASED["v0.31.0"]
+# `autoloop upgrade` doesn't add the permission that the review-queue job got after v0.33.0.
+ACTIONS_LINE = re.search(r"      actions: read.*\n", WORKFLOW_TEMPLATE)[0]
+WITHOUT_ACTIONS = WORKFLOW_TEMPLATE.replace(ACTIONS_LINE, "")
 ON_TARGET = ["v0.31.0", "v0.1.0-upgraded-by-v0.32.0", "v0.21.0-upgraded-by-v0.32.0"]
 BEFORE = ["v0.1.0", "v0.21.0", "v0.30.2"]
 TARGET = "pull_request_target"
@@ -138,6 +141,14 @@ def test_each_job_only_has_the_permissions_it_needs(text):
         "issues": "write",
         "pull-requests": "read",
     }
+
+
+def test_only_the_review_queue_job_may_read_jobs():
+    for text in WORKFLOWS.values():
+        jobs = _load(text)["jobs"]
+        may = [name for name, job in jobs.items() if "actions" in job["permissions"]]
+        assert may == (["review-queue"] if "review-queue" in jobs else [])
+        assert all(jobs[name]["permissions"]["actions"] == "read" for name in may)
 
 
 def test_every_copy_has_the_same_jobs():
@@ -290,7 +301,7 @@ def _pinned(text: str) -> str:
 def test_v0_31_0_becomes_the_current_template():
     assert merged_pr_jobs(FakeState(OLD)) == MergedPRJobs()
     after = move_merged_pr_jobs(OLD)
-    assert after == WORKFLOW_TEMPLATE
+    assert after == WITHOUT_ACTIONS
     assert merged_pr_jobs(FakeState(after)) is None
     assert move_merged_pr_jobs(after) == after
 
@@ -299,8 +310,8 @@ def test_upgraded_v0_21_0_becomes_the_current_template():
     after = move_merged_pr_jobs(RELEASED["v0.21.0-upgraded-by-v0.32.0"])
     # That upgrade added the condition without the comment.
     comment = "    # Skip pull requests from forks: their token is read-only, so the refresh"
-    template = re.sub(rf"{comment}.*\n", "", WORKFLOW_TEMPLATE)
-    assert after == template != WORKFLOW_TEMPLATE
+    template = re.sub(rf"{comment}.*\n", "", WITHOUT_ACTIONS)
+    assert after == template != WITHOUT_ACTIONS
 
 
 def test_upgraded_v0_1_0_becomes_the_template_file():
@@ -313,7 +324,17 @@ def test_upgraded_v0_1_0_becomes_the_template_file():
 @pytest.mark.parametrize("ref", ["v0.31.0", "v0.32.0", "my-branch"])
 def test_the_installed_version_is_kept(ref):
     after = move_merged_pr_jobs(OLD.replace("autoloop@main", f"autoloop@{ref}"))
-    assert after == WORKFLOW_TEMPLATE.replace("autoloop@main", f"autoloop@{ref}")
+    assert after == WITHOUT_ACTIONS.replace("autoloop@main", f"autoloop@{ref}")
+
+
+def test_workflow_without_the_permission_needs_nothing():
+    """What `autoloop init` of v0.33.0 wrote is still recognized."""
+    state = FakeState(WITHOUT_ACTIONS)
+    assert WITHOUT_ACTIONS != WORKFLOW_TEMPLATE
+    assert [step(state) for step in (merged_pr_jobs, fork_condition, review_queue_job)] == [
+        None
+    ] * 3
+    assert move_merged_pr_jobs(WITHOUT_ACTIONS) == WITHOUT_ACTIONS
 
 
 @pytest.mark.parametrize("version", BEFORE)
@@ -336,12 +357,12 @@ def test_condition_from_the_upgrade_without_the_fork_step_is_removed():
 def test_jobs_are_moved_if_somebody_removed_the_trigger():
     """Without it, they would never run."""
     trigger = OLD[OLD.index(f"  {TARGET}:\n") : OLD.index("  # Refresh the review queue when")]
-    assert move_merged_pr_jobs(OLD.replace(trigger, "")) == WORKFLOW_TEMPLATE
+    assert move_merged_pr_jobs(OLD.replace(trigger, "")) == WITHOUT_ACTIONS
 
 
 def test_windows_line_endings_are_kept():
     after = move_merged_pr_jobs(OLD.replace("\n", "\r\n"))
-    assert after == WORKFLOW_TEMPLATE.replace("\n", "\r\n")
+    assert after == WITHOUT_ACTIONS.replace("\n", "\r\n")
 
 
 def test_other_triggers_and_comments_are_kept():
@@ -350,7 +371,7 @@ def test_other_triggers_and_comments_are_kept():
         text = text.replace("  workflow_dispatch:\n", f"{run}  workflow_dispatch:\n")
         return text.replace("  review-queue:\n", "  # Our queue\n  review-queue:\n")
 
-    assert move_merged_pr_jobs(edited(OLD)) == edited(WORKFLOW_TEMPLATE)
+    assert move_merged_pr_jobs(edited(OLD)) == edited(WITHOUT_ACTIONS)
 
 
 DEPLOY = "\n  deploy:\n{}    runs-on: ubuntu-latest\n    steps:\n      - run: make deploy\n"
@@ -390,7 +411,7 @@ def test_own_job_that_is_off_the_event_stays_as_it_is(condition):
     job = DEPLOY.format(condition)
     assert merged_pr_jobs(FakeState(OLD + job)) == MergedPRJobs()
     after = move_merged_pr_jobs(OLD + job)
-    assert after == WORKFLOW_TEMPLATE + job
+    assert after == WITHOUT_ACTIONS + job
     assert merged_pr_jobs(FakeState(after)) is None
 
 
@@ -424,7 +445,7 @@ def test_edited_workflow_needs_a_person(before, after, reason):
     assert reason in message.text
     assert f"Remove the `{TARGET}` trigger" in message.text
     pasted = _load(message.paste)
-    template = _load(WORKFLOW_TEMPLATE)
+    template = _load(WITHOUT_ACTIONS)
     assert pasted["on"] == {"pull_request": {"types": ["closed"]}}
     assert pasted["jobs"] == {name: template["jobs"][name] for name in MERGED_PR_JOBS}
     with pytest.raises(ValueError):
@@ -445,7 +466,7 @@ def test_following_the_advice_settles_it():
     done = f"{text[:start]}{jobs}\n{text[end:]}"
     # The trigger and the condition of review-queue are left, which autoloop can do itself.
     assert merged_pr_jobs(FakeState(done)) == MergedPRJobs()
-    assert move_merged_pr_jobs(done) == WORKFLOW_TEMPLATE
+    assert move_merged_pr_jobs(done) == WITHOUT_ACTIONS
 
 
 def test_paste_is_pinned_like_the_file():
@@ -473,7 +494,7 @@ def test_upgrade_of_a_workflow_on_the_blocked_event(repo, commands, monkeypatch,
     assert _run_cli(monkeypatch, "--yes") == 0
     assert f"    {MergedPRJobs().summary[0]}\n" in capsys.readouterr().out
     after = _committed(repo, WORKFLOW_PATH)
-    current = WORKFLOWS["template"] if "v0.1.0" in version else WORKFLOW_TEMPLATE
+    current = WORKFLOWS["template"] if "v0.1.0" in version else WITHOUT_ACTIONS
     assert _load(after) == _load(re.sub(r"autoloop@v[\d.]+", "autoloop@v0.33.0", current))
     assert TARGET not in after
 

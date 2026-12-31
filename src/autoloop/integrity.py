@@ -1336,11 +1336,11 @@ def is_collected_file(path: str) -> bool:
 _MAX_LISTED = 40
 
 
-def _span(text: str) -> str:
+def _span(text: str, limit: int = 160) -> str:
     """Return *text* as inline code, so nothing in it is a mention, a link or formatting."""
     text = " ".join(text.split())
-    if len(text) > 160:
-        text = text[:159] + "…"
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
     fence = "`" * (max((len(run) for run in re.findall(r"`+", text)), default=0) + 1)
     pad = " " if text.startswith("`") or text.endswith("`") else ""
     return f"{fence}{pad}{text}{pad}{fence}"
