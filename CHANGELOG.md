@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.33.0
+
+Builds cope better with trouble that isn't their fault. If you stop a build, its issue goes back to `ready`, and nothing keeps running. A flaky test no longer throws away a finished build. In public repos, labels and parent issues are cleaned up after a merge again, which v0.31.0 had broken. New: the mutation check can run the changed tests first, which saves time, and each build shows where its time went.
+
+### Implement
+- fix: Ctrl-C, SIGTERM and SIGHUP during a build end the agent and the tests, put the issue back to `ready`, remove the lock and say where the unfinished work is; a timeout of the agent also ends what it started (#768, PR #789) (written by hand)
+- feat: if the tests fail on the unmutated code, they run once more; if they pass then, the build goes on, and the pull request names the tests that are probably flaky (#758, PR #787) (written by hand)
+- feat: each build shows the time of its phases, in the log, in the pull request and in `run_history.jsonl` (#758, PR #787)
+- feat: `mutation.targeted_cmd` runs the changed tests first for each mutant; only the full command decides that a mutant survived (#759, PR #790) (written by hand)
+- fix: if the unmutated tests stop the mutation check, the comment on the issue starts with the reason, and explains a memory stop (#758, PR #787)
+
+### Triage and pull requests
+- fix: `triage`, `fix-pr` and `review-pr` also end their agent on Ctrl-C, SIGTERM and SIGHUP (#768, PR #789)
+
+### CI
+- fix: the cleanup jobs run on `pull_request` again, so that they start in public repos; `autoloop upgrade` repairs workflows from v0.31.0 and v0.32.0 (#786, PR #788) (written by hand)
+- chore: AutoLoop's own cleanup workflow uses v0.32.0 (PR #784) (made by `autoloop upgrade`)
+
+### Docs
+- docs: interrupted builds, flaky tests, the changed tests first, and what to clean up after a merge from a fork
+- docs: install examples and the `templates/autoloop-cleanup.yml` pin point at v0.33.0.
+
+Total: 5 PRs, $0.00 (4 written by hand, 1 made by `autoloop upgrade`)
+
 ## v0.32.0
 
 Your own files stay out of AutoLoop's way. Builds now run in a separate folder by default, so an agent can't put a private file that was lying in your checkout into a pull request. `review-pr` and `fix-pr` refuse pull requests from outside, because they would run a stranger's code on your machine. And if Claude or GitHub can't be reached, a run stops and says why, instead of marking one issue after another as `needs-human`.

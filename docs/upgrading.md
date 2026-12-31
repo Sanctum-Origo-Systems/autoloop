@@ -84,6 +84,15 @@ The command exits 0 whether or not there is anything to do. It exits non-zero if
 
 The notes below explain what changed in each release. `autoloop upgrade` does the manual steps from v0.21.0 to v0.26.0, except adding a missing `review-queue` job.
 
+### v0.33.0
+
+Install it, then run `autoloop upgrade` in each repo. It raises the version pins, and repairs `autoloop-cleanup.yml` if v0.31.0 or v0.32.0 wrote it.
+
+- **Labels and parent issues are cleaned up after a merge again, also in public repos.** v0.31.0 moved these jobs to `pull_request_target`, which GitHub blocks in public repos by default, so they never started there. They run on `pull_request` again. Don't allow the other event with an Actions policy for this. Issues closed in the meantime can still have labels such as `in-progress`: take them off by hand. After a merge from a fork, the jobs are skipped: see [After a merge from a fork](pull-requests.md#after-a-merge-from-a-fork).
+- **You can stop a build at any time.** Its issue goes back to `ready`, and the agent and the tests end with it. An issue that an earlier version left `in-progress` stays so until you label it `ready`. Ctrl-Z no longer pauses the agent. See [If you stop a build](how-it-works.md#if-you-stop-a-build).
+- **A flaky test no longer stops a finished build.** The tests run once more, and the pull request names the ones that failed the first time. A build whose tests really fail therefore takes one test run longer.
+- **To make the mutation check faster,** set `mutation.targeted_cmd`. Without it, nothing changes. See [Running the changed tests first](mutation-tests.md#running-the-changed-tests-first).
+
 ### v0.32.0
 
 Install it, then run `autoloop upgrade` in each repo. It raises the version pins.
