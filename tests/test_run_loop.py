@@ -925,7 +925,10 @@ def test_ctrl_c_ends_the_program_that_reads_the_output(world, helpers, during, p
     start = [sys.executable, "-c", START, json.dumps([SHORT, "autoloop", "run", "--auto-fix"])]
     shell_line = f"{shlex.join(start)} {PIPELINE[pipe]}"
     options = {"cwd": world.repo, "start_new_session": True, "stderr": subprocess.DEVNULL}
-    proc = subprocess.Popen(shell_line, shell=True, **options)
+    # `tee` would keep ignoring a signal that was ignored when this test run started.
+    reset = "import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL)"
+    reset += "; os.execvp('sh', ['sh', '-c', sys.argv[1]])"
+    proc = subprocess.Popen([sys.executable, "-c", reset, shell_line], **options)
     world.started.append(proc)
     helpers.wait_ready("agent")
 
