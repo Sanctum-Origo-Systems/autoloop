@@ -92,7 +92,9 @@ def test_no_hint_installs_autoloop_without_a_source():
     folders = [ROOT / name for name in ("src", "docs", "templates", ".github")]
     files = [*ROOT.glob("*.md"), *ROOT.glob("*.toml")]
     files += [p for folder in folders for p in folder.rglob("*") if p.is_file()]
-    texts = {p: p.read_text(encoding="utf-8") for p in files if p.suffix != ".pyc"}
+    texts = {
+        p: p.read_text(encoding="utf-8", errors="replace") for p in files if p.suffix != ".pyc"
+    }
     assert len(texts) > 50
     found = {
         str(p): hints for p, text in texts.items() if (hints := _installs_without_source(text))
