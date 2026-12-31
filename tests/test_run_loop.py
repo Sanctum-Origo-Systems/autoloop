@@ -443,10 +443,10 @@ def test_checkout_that_cannot_be_used(world):
 # --- What is waited for ---
 
 
-def _look(world, *issues, built=(), **github) -> run_loop.Work:
+def _look(world, *issues, latest=None, **github) -> run_loop.Work:
     world.set_issues(*issues, **github)
     impl.cfg = cfg = AutoLoopConfig(repo="acme-corp/widget")
-    return run_loop.look_for_work(cfg, set(built))
+    return run_loop.look_for_work(cfg, latest=latest or {})
 
 
 @pytest.fixture()
@@ -525,6 +525,19 @@ def test_pull_request_of_a_person_is_waited_for(looks):
     ]
 
 
+def test_github_does_not_show_the_last_build_yet(looks):
+    """A second build would delete the branch of the pull request."""
+    work = _look(looks, _issue(1), _issue(2, "Depends on: #1"), latest={1: True})
+    assert not work.can_build
+    assert work.waiting == [
+        "GitHub to list the pull request for issue #1",
+        "#2, which depends on #1",
+    ]
+    work = _look(looks, _issue(1), latest={1: False})  # it failed, so there is none
+    assert (work.can_build, work.waiting) == (False, [])
+    assert _look(looks, _issue(1), _issue(2), latest={1: False}).can_build
+
+
 def test_dependencies_are_read_as_implement_does(looks):
     """Otherwise the loop would start batch runs that build nothing."""
     met = _issue(1, state="closed", reason="completed")
@@ -566,7 +579,7 @@ def test_failed_call_of_github_is_not_nothing_left(looks, call):
     looks.set_down(call)
     impl.cfg = cfg = AutoLoopConfig(repo="acme-corp/widget")
     with pytest.raises(SystemicError, match="error connecting"):
-        run_loop.look_for_work(cfg, set())
+        run_loop.look_for_work(cfg)
 
 
 def test_unreadable_answer_is_not_nothing_left(looks):
@@ -574,7 +587,7 @@ def test_unreadable_answer_is_not_nothing_left(looks):
     gh.write_text("#!/bin/sh\necho '<html>'\n")
     impl.cfg = cfg = AutoLoopConfig(repo="acme-corp/widget")
     with pytest.raises(SystemicError, match="couldn't be read"):
-        run_loop.look_for_work(cfg, set())
+        run_loop.look_for_work(cfg)
 
 
 @pytest.mark.parametrize("call", ["issue list", "pr list"])

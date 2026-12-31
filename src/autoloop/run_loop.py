@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Mapping, Set
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,7 +27,6 @@ import autoloop.implement_issue as impl
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_branch_name
 from autoloop.interrupt import Interrupted, exit_on_signals, first_ctrl_c, signals_held
 from autoloop.redact import clean_output
-from autoloop.repo_pr import _find_open_pr
 from autoloop.review_queue import parse_dependency_numbers
 from autoloop.shell import own_sessions, run_command
 
@@ -204,20 +204,27 @@ def _read_dependency(number: int, cfg: AutoLoopConfig) -> tuple[str, str]:
     return "dead", f"#{number}, which is closed, but not as completed"
 
 
-def look_for_work(cfg: AutoLoopConfig, built: set[int]) -> Work:
+def look_for_work(
+    cfg: AutoLoopConfig, built: Set[int] = frozenset(), latest: Mapping[int, bool | None] = {}
+) -> Work:
     """Ask GitHub whether an issue can be built, and if not, what is waited for.
 
     An issue in *built* had its pull request opened by this run. While that is open, the issue
     isn't built again, even if it is still `ready` because the label couldn't be changed.
+    *latest* is what the last build did, a moment ago. GitHub may not show its label and its pull
+    request yet, so the issue isn't built again now, and a missing pull request is waited for.
     Changes nothing, and raises an exception if any answer is missing.
     """
     queue = _list_queue(cfg)
     own_prs = _list_own_prs(cfg)
-    work = Work(exclude=built & own_prs.keys())
+    work = Work(exclude=(built & own_prs.keys()) | latest.keys())
     queue = {number: issue for number, issue in queue.items() if number not in work.exclude}
     for number, pr in sorted(own_prs.items()):
         note = _person_note(_names(pr))
         work.waiting.append(f"pull request #{pr['number']} for issue #{number}{note}")
+
+    for number in [n for n, is_built in latest.items() if is_built and n not in own_prs]:
+        work.waiting.append(f"GitHub to list the pull request for issue #{number}")
 
     unmet: dict[int, dict[int, tuple[str, str]]] = {}
     known: dict[int, tuple[str, str]] = {number: ("open", f"#{number}") for number in queue}
@@ -287,7 +294,8 @@ class _Run:
         self.id = uuid.uuid4().hex
         self.issue: int | None = None  # the one that is being built
         self.stop_time = ""
-        self.built: set[int] = set()
+        self.built: set[int] = set()  # the issues that got a pull request
+        self.latest: dict[int, bool | None] = {}  # the outcome of the last build
         self.unsettled: int | None = None
 
     def set_issue(self, number: int | None) -> None:
@@ -320,12 +328,12 @@ class _Run:
         """Label the issue of a stopped build, in case GitHub couldn't be reached right then."""
         if self.unsettled is None:
             return
-        issue = impl.get_issue_by_number(self.unsettled)
-        if "in-progress" in _names(issue):
-            has_pr = _find_open_pr(self.cfg, impl.build_branch_name(issue), self.ctx.repo_dir)
+        number = self.unsettled
+        if "in-progress" in _names(impl.get_issue_by_number(number)):
+            has_pr = number in _list_own_prs(self.cfg)
             labels = ("--remove-label", "in-progress", "--add-label", "in-review")
-            if not impl.change_labels(issue["number"], *(labels if has_pr else impl.BACK_TO_READY)):
-                raise SystemicError(f"The labels of #{issue['number']} couldn't be changed")
+            if not impl.change_labels(number, *(labels if has_pr else impl.BACK_TO_READY)):
+                raise SystemicError(f"The labels of #{number} couldn't be changed")
         self.unsettled = None
 
     def before_build(self, number: int) -> bool:
@@ -348,6 +356,7 @@ class _Run:
             )
         finally:
             self.set_issue(None)
+        self.latest = {} if result.stopped else result.outcomes
         for number, is_built in result.outcomes.items():
             if is_built or isinstance(result.stopped, impl.ReviewUnfinishedError):
                 self.built.add(number)
@@ -372,7 +381,7 @@ class _Run:
         while not self.is_stopped():
             try:
                 self.settle()
-                work = look_for_work(self.cfg, self.built)
+                work = look_for_work(self.cfg, self.built, self.latest)
                 if not work.can_build:
                     if not work.waiting:
                         stuck = _describe_stuck(work.stuck)
@@ -411,7 +420,7 @@ class _Run:
                 said = ""
                 self.pause(seconds)
                 continue
-            retries = 0
+            retries, self.latest = 0, {}
             text = f"Waiting for {_join(work.waiting)}. Looking again every 5 minutes."
             if stuck := _describe_stuck(work.stuck):
                 text += f" {stuck}."
