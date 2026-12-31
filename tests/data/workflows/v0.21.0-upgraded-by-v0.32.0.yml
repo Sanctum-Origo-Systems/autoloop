@@ -1,0 +1,123 @@
+name: Autoloop Cleanup
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - closed
+      - synchronize
+      - edited
+      - ready_for_review
+      - converted_to_draft
+  pull_request_target:
+    # Only for cleanup and auto-close-parent. GitHub gives pull_request runs from forks a
+    # read-only token, but this event can write. That is safe only as long as no job here checks
+    # out the pull request's code, or puts its title, body or branch name into a script.
+    types: [closed]
+  # Refresh the review queue when CI finishes. Uncomment and replace "CI" with
+  # the name of this repo's CI workflow.
+  # workflow_run:
+  #   workflows: ["CI"]
+  #   types: [completed]
+  workflow_dispatch:
+
+permissions: {}  # each job asks for what it needs
+
+jobs:
+  cleanup:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Remove autoloop labels from linked issues
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const labels = [
+              'ready', 'rejected', 'needs-decomposition',
+              'in-progress', 'in-review', 'needs-human',
+              'p0', 'p1', 'p2'
+            ];
+            const { owner, repo } = context.repo;
+            // GitHub knows which issues the pull request closes, whatever its wording.
+            const { repository } = await github.graphql(
+              `query($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  nameWithOwner
+                  pullRequest(number: $number) {
+                    closingIssuesReferences(first: 100) {
+                      nodes { number repository { nameWithOwner } }
+                    }
+                  }
+                }
+              }`,
+              { owner, repo, number: context.payload.pull_request.number }
+            );
+            for (const issue of repository.pullRequest.closingIssuesReferences.nodes) {
+              if (issue.repository.nameWithOwner !== repository.nameWithOwner) continue;
+              for (const name of labels) {
+                try {
+                  await github.rest.issues.removeLabel({
+                    owner, repo, issue_number: issue.number, name
+                  });
+                } catch (error) {
+                  // 404: the issue doesn't have this label.
+                  if (error.status !== 404) throw error;
+                }
+              }
+            }
+
+  auto-close-parent:
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      # Read autoloop.toml from the default branch, never from the pull request.
+      - name: Check out default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install autoloop
+        run: pip install git+https://github.com/Sanctum-Origo-Systems/autoloop@main
+      - name: Auto-close parent issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: autoloop auto-close-parent "$PR_NUMBER"
+
+  review-queue:
+    if: github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: review-queue
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: read
+      checks: read
+    steps:
+      # Read autoloop.toml from the default branch, never from the PR under review.
+      - name: Check out default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install autoloop
+        run: pip install git+https://github.com/Sanctum-Origo-Systems/autoloop@main
+      - name: Refresh review queue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: autoloop review-queue

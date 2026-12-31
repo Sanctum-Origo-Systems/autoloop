@@ -501,7 +501,8 @@ def test_repo_from_v0_21_0_end_to_end(repo, commands, monkeypatch, capsys):
     )
     after = _origin_file(repo, WORKFLOW_PATH) + "\n"
     assert _diff(workflow, after)[-1].startswith("+") and after.count("@v0.27.0") == 2
-    assert yaml.safe_load(after) == yaml.safe_load(WORKFLOW_TEMPLATE.replace("@main", "@v0.27.0"))
+    expected = workflow.replace("@v0.21.0", "@v0.27.0").replace("@v0.1.0", "@v0.27.0")
+    assert after == expected.replace("  review-queue:\n", f"  review-queue:\n{CONDITION_LINE}")
 
     commands.calls.clear()
     assert _run_cli(monkeypatch, "--yes") == 0

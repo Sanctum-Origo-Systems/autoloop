@@ -1,4 +1,4 @@
-"""The jobs that run after a merge, also of a pull request from a fork (#730)."""
+"""The jobs that run after a merge (#730, #786)."""
 
 # `commands` and `repo` are fixtures, which ruff takes for unused and redefined names.
 # ruff: noqa: F401, F811
@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+from autoloop import upgrade
 from autoloop.init import WORKFLOW_TEMPLATE
 from autoloop.upgrade import (
     Message,
@@ -24,13 +25,11 @@ from autoloop.upgrade import (
     workflow_pins,
 )
 from autoloop.upgrade_workflow import (
-    FORK_CONDITION,
     MERGED_PR_JOBS,
     NOT_ON_TARGET,
     WORKFLOW_PATH,
     MergedPRJobs,
     add_fork_condition,
-    handles_merged_prs,
     merged_pr_jobs_paste,
     move_merged_pr_jobs,
     review_queue_paste,
@@ -45,9 +44,12 @@ WORKFLOWS = {
     "template": (ROOT / "templates" / "autoloop-cleanup.yml").read_text(),
     "own": (ROOT / WORKFLOW_PATH).read_text(),
 }
-# What earlier releases wrote.
+# What `autoloop init` of earlier releases wrote, and what `autoloop upgrade` of v0.32.0 made of it.
+# v0.32.0 writes the same new file as v0.31.0, and turns the one of v0.30.2 into that, too.
 RELEASED = {path.stem: path.read_text() for path in (ROOT / "tests/data/workflows").glob("*.yml")}
-OLD = RELEASED["v0.30.2"]
+OLD = RELEASED["v0.31.0"]
+ON_TARGET = ["v0.31.0", "v0.1.0-upgraded-by-v0.32.0", "v0.21.0-upgraded-by-v0.32.0"]
+BEFORE = ["v0.1.0", "v0.21.0", "v0.30.2"]
 TARGET = "pull_request_target"
 DEFAULT_BRANCH = "${{ github.event.repository.default_branch }}"
 
@@ -64,7 +66,9 @@ def _load(text: str) -> dict:
 # --- What starts the jobs ---
 
 
-def _runs(job: dict, event: str, *, merged: bool = False, fork: bool = False) -> bool:
+def _runs(
+    job: dict, event: str, action: str = "", *, merged: bool = False, fork: bool = False
+) -> bool:
     """Evaluate the job's `if:` the way GitHub does for one event."""
     head = SimpleNamespace(
         repo=SimpleNamespace(full_name="someone/widget" if fork else "acme/widget")
@@ -72,7 +76,9 @@ def _runs(job: dict, event: str, *, merged: bool = False, fork: bool = False) ->
     github = SimpleNamespace(
         event_name=event,
         repository="acme/widget",
-        event=SimpleNamespace(pull_request=SimpleNamespace(merged=merged, head=head)),
+        event=SimpleNamespace(
+            action=action, pull_request=SimpleNamespace(merged=merged, head=head)
+        ),
     )
     code = job["if"].replace("&&", "and").replace("||", "or").replace("== true", "== True")
     return eval(code, {"github": github})
@@ -80,28 +86,46 @@ def _runs(job: dict, event: str, *, merged: bool = False, fork: bool = False) ->
 
 @every_workflow
 def test_events(text):
-    events = _load(text)["on"]
-    assert events[TARGET] == {"types": ["closed"]}
+    assert TARGET not in text
+    assert "closed" in _load(text)["on"]["pull_request"]["types"]
+
+
+@every_workflow
+def test_no_braces_are_doubled(text):
+    assert "{{{" not in text and "}}}" not in text
+
+
+def test_no_workflow_of_this_repo_uses_the_blocked_event():
+    for path in (ROOT / ".github" / "workflows").glob("*.yml"):
+        assert TARGET not in _load(path.read_text())["on"], path.name
 
 
 @every_workflow
 @pytest.mark.parametrize("name", MERGED_PR_JOBS)
-@pytest.mark.parametrize("fork", [False, True])
-def test_jobs_run_once_for_a_merged_pull_request(text, name, fork):
+def test_jobs_run_once_for_a_merged_pull_request(text, name):
     job = _load(text)["jobs"][name]
-    assert _runs(job, TARGET, merged=True, fork=fork)
-    assert not _runs(job, TARGET, merged=False, fork=fork)
-    assert not _runs(job, "pull_request", merged=True, fork=fork)
-    assert not _runs(job, "workflow_run") and not _runs(job, "workflow_dispatch")
+    assert _runs(job, "pull_request", "closed", merged=True)
+    assert not _runs(job, "pull_request", "closed", merged=False)
+    # Somebody edits the description after the merge.
+    assert not _runs(job, "pull_request", "edited", merged=True)
+    assert not _runs(job, "workflow_run", "completed") and not _runs(job, "workflow_dispatch")
 
 
 @every_workflow
-def test_no_other_job_reacts_to_the_new_event(text):
-    others = {k: v for k, v in _load(text)["jobs"].items() if k not in MERGED_PR_JOBS}
-    for job in others.values():
-        assert not any(_runs(job, TARGET, merged=True, fork=fork) for fork in (False, True))
-        assert _runs(job, "pull_request") and not _runs(job, "pull_request", fork=True)
-        assert _runs(job, "workflow_run") and _runs(job, "workflow_dispatch")
+@pytest.mark.parametrize("name", MERGED_PR_JOBS)
+@pytest.mark.parametrize("merged", [False, True])
+def test_jobs_are_skipped_for_a_fork(text, name, merged):
+    job = _load(text)["jobs"][name]
+    assert not _runs(job, "pull_request", "closed", merged=merged, fork=True)
+
+
+@every_workflow
+def test_review_queue_runs_on_every_event_but_not_for_forks(text):
+    if job := _load(text)["jobs"].get("review-queue"):
+        for action in ("opened", "synchronize", "closed"):
+            assert _runs(job, "pull_request", action)
+            assert not _runs(job, "pull_request", action, fork=True)
+        assert _runs(job, "workflow_run", "completed") and _runs(job, "workflow_dispatch")
 
 
 @every_workflow
@@ -130,12 +154,9 @@ def test_every_copy_has_the_same_jobs():
 
 
 def _unsafe_parts(text: str) -> list[str]:
-    """Return what could run a pull request's code or text in a workflow on pull_request_target."""
-    data = _load(text)
-    if TARGET not in data["on"]:
-        return []
+    """Return what could run a pull request's code or text in the cleanup workflow."""
     found = []
-    for name, job in data["jobs"].items():
+    for name, job in _load(text)["jobs"].items():
         for step in job.get("steps", []):
             options = step.get("with", {})
             script = f"{step.get('run', '')}\n{options.get('script', '')}"
@@ -150,17 +171,9 @@ def _unsafe_parts(text: str) -> list[str]:
     return found
 
 
-@pytest.mark.parametrize(
-    "path",
-    [*(ROOT / ".github" / "workflows").glob("*.yml"), *(ROOT / "templates").glob("*.yml")],
-    ids=lambda path: f"{path.parent.name}-{path.stem}",
-)
-def test_no_workflow_file_runs_code_of_a_pull_request(path):
-    assert _unsafe_parts(path.read_text()) == []
-
-
-def test_new_repos_never_run_code_of_a_pull_request():
-    assert _unsafe_parts(WORKFLOW_TEMPLATE) == []
+@every_workflow
+def test_no_job_runs_code_of_a_pull_request(text):
+    assert _unsafe_parts(text) == []
 
 
 @pytest.mark.parametrize(
@@ -274,7 +287,7 @@ def _pinned(text: str) -> str:
     return re.sub(r"autoloop@(main|v[\d.]+)\b", f"autoloop@v{VERSION}", text)
 
 
-def test_v0_30_2_becomes_the_current_template():
+def test_v0_31_0_becomes_the_current_template():
     assert merged_pr_jobs(FakeState(OLD)) == MergedPRJobs()
     after = move_merged_pr_jobs(OLD)
     assert after == WORKFLOW_TEMPLATE
@@ -282,27 +295,48 @@ def test_v0_30_2_becomes_the_current_template():
     assert move_merged_pr_jobs(after) == after
 
 
-def test_v0_21_0_gets_the_fork_condition_from_the_other_step():
-    text = RELEASED["v0.21.0"]
-    assert merged_pr_jobs(FakeState(text)) == MergedPRJobs()
-    after = move_merged_pr_jobs(add_fork_condition(text))
-    assert _load(after) == _load(WORKFLOW_TEMPLATE)
+def test_upgraded_v0_21_0_becomes_the_current_template():
+    after = move_merged_pr_jobs(RELEASED["v0.21.0-upgraded-by-v0.32.0"])
+    # That upgrade added the condition without the comment.
+    comment = "    # Skip pull requests from forks: their token is read-only, so the refresh"
+    template = re.sub(rf"{comment}.*\n", "", WORKFLOW_TEMPLATE)
+    assert after == template != WORKFLOW_TEMPLATE
 
 
-def test_review_queue_stays_off_the_event_if_the_fork_step_is_skipped():
-    after = move_merged_pr_jobs(RELEASED["v0.21.0"])
-    condition = _load(after)["jobs"]["review-queue"]["if"]
-    assert condition == NOT_ON_TARGET.removeprefix("if: ")
-    assert merged_pr_jobs(FakeState(after)) is None
+def test_upgraded_v0_1_0_becomes_the_template_file():
+    """That workflow had only pull_request_target, so it gets pull_request instead."""
+    after = move_merged_pr_jobs(RELEASED["v0.1.0-upgraded-by-v0.32.0"])
+    assert after == WORKFLOWS["template"]
+    assert "autoloop@v0.32.0" in after
 
 
-def test_v0_1_0_becomes_the_template_file():
-    text = RELEASED["v0.1.0"]
-    assert merged_pr_jobs(FakeState(text)) == MergedPRJobs()
+@pytest.mark.parametrize("ref", ["v0.31.0", "v0.32.0", "my-branch"])
+def test_the_installed_version_is_kept(ref):
+    after = move_merged_pr_jobs(OLD.replace("autoloop@main", f"autoloop@{ref}"))
+    assert after == WORKFLOW_TEMPLATE.replace("autoloop@main", f"autoloop@{ref}")
+
+
+@pytest.mark.parametrize("version", BEFORE)
+def test_workflow_from_before_v0_31_0_needs_nothing(version):
+    assert merged_pr_jobs(FakeState(RELEASED[version])) is None
+    assert move_merged_pr_jobs(RELEASED[version]) == RELEASED[version]
+
+
+def test_condition_from_the_upgrade_without_the_fork_step_is_removed():
+    """v0.32.0 added it to a workflow like v0.21.0's if `fork-condition` was turned off."""
+    new = f"  review-queue:\n    {NOT_ON_TARGET}\n"
+    text = re.sub(r"  review-queue:\n.*\n    if: .*\n", new, OLD)
+    assert new in text
     after = move_merged_pr_jobs(text)
-    assert "autoloop@v0.1.0" in after
-    assert _pinned(after) == _pinned(WORKFLOWS["template"])
+    assert TARGET not in after
+    assert "if" not in _load(after)["jobs"]["review-queue"]
     assert merged_pr_jobs(FakeState(after)) is None
+
+
+def test_jobs_are_moved_if_somebody_removed_the_trigger():
+    """Without it, they would never run."""
+    trigger = OLD[OLD.index(f"  {TARGET}:\n") : OLD.index("  # Refresh the review queue when")]
+    assert move_merged_pr_jobs(OLD.replace(trigger, "")) == WORKFLOW_TEMPLATE
 
 
 def test_windows_line_endings_are_kept():
@@ -311,31 +345,60 @@ def test_windows_line_endings_are_kept():
 
 
 def test_other_triggers_and_comments_are_kept():
-    run = '  workflow_run:\n    workflows: ["Tests"]  # ours\n    types: [completed]\n'
-    text = OLD.replace("  workflow_dispatch:\n", f"{run}  workflow_dispatch:\n")
-    text = text.replace("  review-queue:\n", "  # Our queue\n  review-queue:\n")
-    after = move_merged_pr_jobs(text)
-    assert run in after and "\n\n  # Our queue\n  review-queue:\n" in after
-    assert _unsafe_parts(after) == []
+    def edited(text: str) -> str:
+        run = '  workflow_run:\n    workflows: ["Tests"]  # ours\n    types: [completed]\n'
+        text = text.replace("  workflow_dispatch:\n", f"{run}  workflow_dispatch:\n")
+        return text.replace("  review-queue:\n", "  # Our queue\n  review-queue:\n")
+
+    assert move_merged_pr_jobs(edited(OLD)) == edited(WORKFLOW_TEMPLATE)
 
 
-def test_a_job_of_the_repo_blocks_the_move_until_it_is_kept_off_the_event():
-    job = "\n  deploy:\n{}    runs-on: ubuntu-latest\n    steps:\n      - run: make deploy\n"
-    message = merged_pr_jobs(FakeState(OLD + job.format("")))
+DEPLOY = "\n  deploy:\n{}    runs-on: ubuntu-latest\n    steps:\n      - run: make deploy\n"
+
+
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "",
+        f"    if: github.event_name == '{TARGET}'\n",
+        f"    if: github.event_name != '{TARGET}' || always()\n",
+        f"    if: always() && !(github.actor == 'me' && github.event_name != '{TARGET}')\n",
+        f"    if: always()\n    # github.event_name != '{TARGET}'\n",
+    ],
+)
+def test_own_job_that_may_need_the_event_blocks_the_change(condition):
+    text = OLD + DEPLOY.format(condition)
+    message = merged_pr_jobs(FakeState(text))
     assert isinstance(message, Message)
     assert "has a `deploy` job that could also run on `pull_request_target`" in message.text
-    assert f"Add `{NOT_ON_TARGET}` to every other job" in message.text
+    assert "belongs in another workflow file" in message.text
+    with pytest.raises(ValueError):
+        move_merged_pr_jobs(text)
 
-    # A comment is not a condition.
-    commented = OLD + job.format("    if: always()\n    # not on pull_request_target\n")
-    assert isinstance(merged_pr_jobs(FakeState(commented)), Message)
 
-    text = OLD + job.format(f"    {NOT_ON_TARGET}\n")
-    assert merged_pr_jobs(FakeState(text)) == MergedPRJobs()
-    after = move_merged_pr_jobs(text)
+@pytest.mark.parametrize(
+    "condition",
+    [
+        f"    {NOT_ON_TARGET}\n",
+        f"    if: github.event_name != '{TARGET}' && (always() || failure())  # ours\n",
+        f"    if: >-\n      github.event.pull_request.merged &&\n"
+        f"      github.event_name != '{TARGET}'\n",
+    ],
+)
+def test_own_job_that_is_off_the_event_stays_as_it_is(condition):
+    """The advice for v0.31.0 was to add that condition."""
+    job = DEPLOY.format(condition)
+    assert merged_pr_jobs(FakeState(OLD + job)) == MergedPRJobs()
+    after = move_merged_pr_jobs(OLD + job)
+    assert after == WORKFLOW_TEMPLATE + job
     assert merged_pr_jobs(FakeState(after)) is None
-    # That job has no permissions of its own, so the ones at the top stay.
-    assert _load(after)["permissions"] == _load(OLD)["permissions"]
+
+
+def test_own_trigger_in_an_older_workflow_is_left_alone():
+    """The jobs of v0.30.2 don't need the event, so there is nothing to do."""
+    text = RELEASED["v0.30.2"].replace("on:\n", f"on:\n  {TARGET}:\n    types: [labeled]\n", 1)
+    text += DEPLOY.format(f"    if: github.event_name == '{TARGET}'\n")
+    assert merged_pr_jobs(FakeState(text)) is None
 
 
 @pytest.mark.parametrize(
@@ -343,13 +406,13 @@ def test_a_job_of_the_repo_blocks_the_move_until_it_is_kept_off_the_event():
     [
         ("'p0', 'p1', 'p2'", "'p0', 'p1', 'p2', 'mine'", "`cleanup` job that was edited"),
         ('python-version: "3.13"', 'python-version: "3.14"', "`auto-close-parent` job that was"),
+        ("merged == true", "merged", "`cleanup` job that was edited"),
         ("  cleanup:\n", "  labels:\n", "has a `labels` job that could also run on"),
-        ("github.event_name != 'pull_request' ||", "always() ||", "has a `review-queue` job that"),
+        ("&& (github.event_name", "|| (github.event_name", "has a `review-queue` job that could"),
         ("      - converted_to_draft\n", "    branches: [main]\n", "has a `pull_request` trigger"),
         ("      - closed\n", "", "has a `pull_request` trigger"),
-        ("  pull_request:\n", "  pull_request_review:\n", "has a `pull_request` trigger"),
+        ("    types: [closed]\n", "    types: [closed, labeled]\n", f"has a `{TARGET}` trigger"),
         ("\non:\n", "\ntrue:\n", "has no `on:` section"),
-        ("  workflow_dispatch:\n", f"  {TARGET}:\n", "but not when a pull request is closed"),
         ("jobs:\n", "jobs: &jobs\n", "has no `jobs:` section"),
     ],
 )
@@ -359,26 +422,30 @@ def test_edited_workflow_needs_a_person(before, after, reason):
     message = merged_pr_jobs(FakeState(text))
     assert isinstance(message, Message)
     assert reason in message.text
+    assert f"Remove the `{TARGET}` trigger" in message.text
     pasted = _load(message.paste)
     template = _load(WORKFLOW_TEMPLATE)
-    assert pasted["on"] == {TARGET: {"types": ["closed"]}}
+    assert pasted["on"] == {"pull_request": {"types": ["closed"]}}
     assert pasted["jobs"] == {name: template["jobs"][name] for name in MERGED_PR_JOBS}
     with pytest.raises(ValueError):
         move_merged_pr_jobs(text)
 
 
+@pytest.mark.parametrize("events", [f"[pull_request, {TARGET}]", f"\n  - {TARGET}", TARGET])
+def test_events_in_another_layout_need_a_person(events):
+    text = re.sub(r"\non:\n.*?\n\n", f"\non: {events}\n\n", OLD, count=1, flags=re.DOTALL)
+    message = merged_pr_jobs(FakeState(text))
+    assert "has no `on:` section that autoloop recognises" in message.text
+
+
 def test_following_the_advice_settles_it():
     text = OLD.replace("'p2'", "'p2', 'mine'")
-    paste = merged_pr_jobs(FakeState(text)).paste
-    trigger = paste.partition("on:\n")[2].partition("\n\njobs:")[0]
-    jobs = paste.partition("jobs:\n")[2]
+    jobs = merged_pr_jobs(FakeState(text)).paste.partition("jobs:\n")[2]
     start, end = text.index("  cleanup:\n"), text.index("\n  review-queue:\n")
-    done = f"{text[:start]}{jobs}\n{text[end:]}".replace("on:\n", f"on:\n{trigger}\n", 1)
-    # The review-queue job is still the old one, and that is all that is left to do.
+    done = f"{text[:start]}{jobs}\n{text[end:]}"
+    # The trigger and the condition of review-queue are left, which autoloop can do itself.
     assert merged_pr_jobs(FakeState(done)) == MergedPRJobs()
-    done = move_merged_pr_jobs(done)
-    assert handles_merged_prs(done)
-    assert f"    {FORK_CONDITION}\n" in done
+    assert move_merged_pr_jobs(done) == WORKFLOW_TEMPLATE
 
 
 def test_paste_is_pinned_like_the_file():
@@ -394,24 +461,40 @@ def test_workflow_without_these_jobs_needs_nothing():
 
 
 def test_review_queue_paste_leaves_the_event_out():
-    """The old jobs in the file would run on both events."""
-    assert TARGET not in _load(review_queue_paste("", VERSION))["on"]
+    assert TARGET not in review_queue_paste("", VERSION)
 
 
-@pytest.mark.parametrize("version", RELEASED)
-def test_upgrade_of_a_released_workflow(repo, commands, monkeypatch, capsys, version):
+@pytest.mark.parametrize("version", ON_TARGET)
+def test_upgrade_of_a_workflow_on_the_blocked_event(repo, commands, monkeypatch, capsys, version):
     """One run brings it up to date, and the next one has nothing to change."""
+    monkeypatch.setattr(upgrade, "__version__", "0.33.0")
+    monkeypatch.setattr(upgrade, "_release_exists", lambda repo_dir, version: True)
     _publish(repo, UP_TO_DATE, workflow=RELEASED[version])
     assert _run_cli(monkeypatch, "--yes") == 0
     assert f"    {MergedPRJobs().summary[0]}\n" in capsys.readouterr().out
     after = _committed(repo, WORKFLOW_PATH)
-    current = WORKFLOWS["template"] if version == "v0.1.0" else WORKFLOW_TEMPLATE
-    jobs = _load(_pinned(after))["jobs"]
-    assert (_load(after)["on"], jobs) == (_load(current)["on"], _load(_pinned(current))["jobs"])
-    assert _unsafe_parts(after) == []
+    current = WORKFLOWS["template"] if "v0.1.0" in version else WORKFLOW_TEMPLATE
+    assert _load(after) == _load(current.replace("autoloop@v0.32.0", "autoloop@v0.33.0"))
+    assert TARGET not in after
 
     state = FakeState(after)
     assert [fork_condition(state), merged_pr_jobs(state), workflow_pins(state)] == [None, None, []]
+
+
+@pytest.mark.parametrize("version", BEFORE)
+def test_upgrade_of_an_older_workflow(repo, commands, monkeypatch, capsys, version):
+    """It keeps its jobs and never gets the blocked event."""
+    _publish(repo, UP_TO_DATE, workflow=RELEASED[version])
+    assert _run_cli(monkeypatch, "--yes") == 0
+    out = capsys.readouterr().out
+    assert TARGET not in out
+    if "Will change" in out:
+        before, after = _load(RELEASED[version]), _load(_committed(repo, WORKFLOW_PATH))
+        assert TARGET not in after["on"] and after["on"] == before["on"]
+        for name in MERGED_PR_JOBS:
+            old = json.loads(_pinned(json.dumps(before["jobs"][name])))
+            assert json.loads(_pinned(json.dumps(after["jobs"][name]))) == old
+            assert _runs(after["jobs"][name], "pull_request", "closed", merged=True)
 
 
 def test_edited_workflow_is_not_changed(repo, commands, monkeypatch, capsys):
