@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from autoloop.config import default_branch_name, default_branch_ref
+from autoloop.shell import wait_for_git_lock
 from autoloop.unfinished import (
     KEEP_FAILED_DAYS,
     clear_unfinished,
@@ -80,7 +81,7 @@ class PruneResult:
 
 
 def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
-    return subprocess.run(["git", *args], capture_output=True, text=True, cwd=cwd)
+    return wait_for_git_lock(subprocess.run, ["git", *args], capture_output=True, cwd=cwd)
 
 
 def list_worktrees(ctx: RepoContext) -> list[tuple[Path, str | None]]:

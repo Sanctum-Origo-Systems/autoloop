@@ -678,7 +678,7 @@ def test_settling_does_not_hang(world, helpers, monkeypatch, call):
     world.set_issues(_issue(1, "", "in-progress"))
     monkeypatch.setattr(impl, "cfg", AutoLoopConfig(repo="acme-corp/widget"))
     this = run_loop._Run(RepoContext(world.repo), impl.cfg, {})
-    this.unsettled = 1
+    this.unsettled = {1}
     helpers.pause_gh("before", call)
     with pytest.raises(SystemicError):
         this.settle()

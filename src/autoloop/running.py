@@ -8,14 +8,28 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from pathlib import Path
 
 from autoloop.config import RepoContext
 
 RUNNING_DIR = "running"
+
+# The PID of the run that this process builds an issue for, if that is another process.
+run_pid: int | None = None
+
+
+def checkout_id(repo_dir: Path) -> str:
+    """Tell apart the clones of one repo, which share the data folder."""
+    return hashlib.sha256(os.fsencode(repo_dir)).hexdigest()[:8]
+
+
+def name_issues(numbers: Iterable[int]) -> str:
+    return " and ".join(f"#{number}" for number in numbers)
 
 
 class RunningBuild:
@@ -25,6 +39,8 @@ class RunningBuild:
         self._path = ctx.data_dir / RUNNING_DIR / f"{os.getpid()}.json"
         self._file = None
         note = {"issue": issue_number, "pid": os.getpid(), "since": datetime.now(UTC).isoformat()}
+        if run_pid:
+            note["run"] = run_pid
         with contextlib.suppress(OSError):
             self._path.parent.mkdir(parents=True, exist_ok=True)
             self._file = open(self._path, "w")  # noqa: SIM115 - locked until the end of the build
@@ -67,4 +83,5 @@ def find_run_without_issue(repo_dir: Path, builds: list[dict]) -> int | None:
         pass  # the process belongs to another user
     except (OSError, OverflowError):
         return None
-    return None if pid in {build["pid"] for build in builds} else pid
+    busy = {build["pid"] for build in builds} | {build.get("run") for build in builds}
+    return None if pid in busy else pid

@@ -46,6 +46,14 @@ def _add_build_options(parser: argparse.ArgumentParser) -> None:
         help="Max fixes with --auto-fix, each after a failed review; the last fix is reviewed "
         "too (at least 1; default: 3, from config)",
     )
+    parser.add_argument(
+        "--max-parallel",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="Build up to N independent issues at the same time, with worktree isolation "
+        "(default: 1)",
+    )
 
 
 def build_parser():
@@ -137,8 +145,7 @@ def build_parser():
     impl_parser.add_argument(
         "--max-issues",
         type=int,
-        default=1,
-        help="Max issues to attempt, each once per run (default: 1)",
+        help="Max issues to attempt, each once per run (default: 1, or N with --max-parallel N)",
     )
     _add_build_options(impl_parser)
     impl_parser.add_argument(
@@ -370,10 +377,11 @@ def main():
         impl.main(
             ctx,
             issue=args.issue,
-            max_issues=args.max_issues,
+            max_issues=args.max_parallel if args.max_issues is None else args.max_issues,
             require_design=args.require_design,
             auto_fix=args.auto_fix,
             ignore_open_prs=args.ignore_open_prs,
+            max_parallel=args.max_parallel,
         )
 
     elif args.command == "run":
@@ -381,7 +389,8 @@ def main():
 
         if args.max_pr_review_rounds is not None:
             cfg.max_pr_review_rounds = args.max_pr_review_rounds
-        sys.exit(run(ctx, cfg, require_design=args.require_design, auto_fix=args.auto_fix))
+        options = {"require_design": args.require_design, "auto_fix": args.auto_fix}
+        sys.exit(run(ctx, cfg, max_parallel=args.max_parallel, **options))
 
     elif args.command == "status":
         sys.exit(_show_status(args.json))
@@ -647,6 +656,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
     from autoloop.claude_runner import run_claude
     from autoloop.config import RepoContext, SystemicError
     from autoloop.redact import clean_output, code_block, publishable
+    from autoloop.shell import wait_for_git_lock
 
     cwd = repo_dir or Path.cwd()
     if ctx is None:
@@ -703,10 +713,10 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             pass
     subprocess.run(["git", "fetch", "origin"], capture_output=True, cwd=cwd)
 
-    checkout = subprocess.run(
+    checkout = wait_for_git_lock(
+        subprocess.run,
         ["gh", "pr", "checkout", str(pr_number), "--repo", cfg.repo],
         capture_output=True,
-        text=True,
         cwd=cwd,
     )
     if checkout.returncode != 0:

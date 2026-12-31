@@ -9,7 +9,6 @@ Files in autoloop's data folder:
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import logging
 import os
@@ -28,6 +27,7 @@ from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_
 from autoloop.interrupt import Interrupted, exit_on_signals, first_ctrl_c, signals_held
 from autoloop.redact import clean_output
 from autoloop.review_queue import parse_dependency_numbers
+from autoloop.running import checkout_id, name_issues
 from autoloop.shell import own_sessions, run_command, safe_output
 
 LOOK_AGAIN_SECONDS = 5 * 60
@@ -48,8 +48,7 @@ TIMER_HINT = (
 
 def _run_file(ctx: RepoContext, suffix: str = "") -> Path:
     # Clones of one repo share the data folder.
-    checkout = hashlib.sha256(os.fsencode(ctx.repo_dir)).hexdigest()[:8]
-    return ctx.data_dir / f"run-{checkout}{suffix}.json"
+    return ctx.data_dir / f"run-{checkout_id(ctx.repo_dir)}{suffix}.json"
 
 
 def _end_file(ctx: RepoContext) -> Path:
@@ -121,7 +120,10 @@ def request_stop(ctx: RepoContext) -> None:
     if not run:
         print(f"Nothing to stop: no `autoloop run` is running in {ctx.repo_dir}.")
         return
-    if run["issue"]:
+    if len(run.get("issues", [])) > 1:  # an older version has only `issue`
+        print(f"Finishing the builds of {name_issues(run['issues'])} first.")
+        print("Then `autoloop run` ends.")
+    elif run["issue"]:
         print(
             f"Finishing the build of #{run['issue']} first, which has been running since "
             f"{_clock(run['since'])}. Then `autoloop run` ends."
@@ -309,25 +311,28 @@ def _describe_rest(work: Work) -> str:
 
 
 class _Run:
-    def __init__(self, ctx: RepoContext, cfg: AutoLoopConfig, options: dict):
+    def __init__(self, ctx: RepoContext, cfg: AutoLoopConfig, options: dict, max_parallel: int = 1):
         self.ctx, self.cfg, self.options = ctx, cfg, options
+        self.max_parallel = max_parallel
         self.id = uuid.uuid4().hex
-        self.issue: int | None = None  # the one that is being built
+        self.issues: list[int] = []  # the ones that are being built
         self.stop_time = ""
         self.built: set[int] = set()  # the issues that got a pull request
         self.latest: dict[int, bool | None] = {}  # the outcome of the last build
         self.put_aside: set[int] = set()  # the issues that need a person before a build
-        self.unsettled: int | None = None
+        self.unsettled: set[int] = set()
 
-    def set_issue(self, number: int | None) -> None:
+    def set_issues(self, numbers: list[int]) -> None:
         """Remember what is being built, also for `--stop` in another terminal."""
-        self.issue = number
-        state = {"id": self.id, "pid": os.getpid(), "issue": number, "since": _now()}
-        _write(_run_file(self.ctx), state)
+        self.issues = numbers
+        state = {"id": self.id, "pid": os.getpid(), "issues": numbers, "since": _now()}
+        _write(_run_file(self.ctx), {**state, "issue": numbers[0] if numbers else None})
 
     def on_ctrl_c(self) -> None:
         self.stop_time = _now()
-        first = f"Finishing the build of #{self.issue} first." if self.issue else "Ending."
+        what = "builds" if len(self.issues) > 1 else "build"
+        names = name_issues(self.issues)
+        first = f"Finishing the {what} of {names} first." if names else "Ending."
         text = f"\n{first} Press Ctrl-C again to stop now.\n"
         with contextlib.suppress(OSError):
             os.write(1, text.encode())  # `print` can fail in a signal handler
@@ -346,50 +351,60 @@ class _Run:
             time.sleep(min(left, STOP_POLL_SECONDS))
 
     def settle(self) -> None:
-        """Label the issue of a stopped build, in case GitHub couldn't be reached right then."""
-        if self.unsettled is None:
-            return
-        number = self.unsettled
-        fields = ["--repo", self.cfg.repo, "--json", "labels"]
-        issue = _gh_json(f"Issue #{number}", "issue", "view", str(number), *fields)
-        if "in-progress" in _names(issue):
-            has_pr = number in _list_own_prs(self.cfg)
-            labels = ("--remove-label", "in-progress", "--add-label", "in-review")
-            labels = labels if has_pr else impl.BACK_TO_READY
-            if not impl.change_labels(number, *labels, timeout=GITHUB_SECONDS):
-                raise SystemicError(f"The labels of #{number} couldn't be changed")
-        self.unsettled = None
+        """Label the issues of stopped builds, in case GitHub couldn't be reached right then."""
+        for number in sorted(self.unsettled):
+            fields = ["--repo", self.cfg.repo, "--json", "labels"]
+            issue = _gh_json(f"Issue #{number}", "issue", "view", str(number), *fields)
+            if "in-progress" in _names(issue):
+                has_pr = number in _list_own_prs(self.cfg)
+                labels = ("--remove-label", "in-progress", "--add-label", "in-review")
+                labels = labels if has_pr else impl.BACK_TO_READY
+                if not impl.change_labels(number, *labels, timeout=GITHUB_SECONDS):
+                    raise SystemicError(f"The labels of #{number} couldn't be changed")
+            self.unsettled.remove(number)
 
     def before_build(self, number: int) -> bool:
-        self.set_issue(number)  # first: see `request_stop`
-        return not self.is_stopped()
+        self.set_issues([*self.issues, number])  # first: see `request_stop`
+        if self.is_stopped():
+            self.after_build(number)
+            return False
+        return True
+
+    def after_build(self, number: int) -> None:
+        self.set_issues([n for n in self.issues if n != number])
 
     def build(self, exclude: set[int], is_retry: bool) -> impl.BatchResult:
-        """Build one issue, from the newest default branch."""
+        """Build one issue, or up to `max_parallel` at the same time, from the newest default branch.
+
+        With several, it waits for all of them, so that nothing is tidied up during a build.
+        """
         fetch = ["git", "fetch", "origin", default_branch_name(self.cfg)]
         fetched = run_command(fetch, cwd=self.ctx.repo_dir, capture_output=True, text=True)
         impl.stop_if_failed(fetched, "The default branch couldn't be fetched")
         try:
             result = impl.run_batch(
                 self.ctx,
-                max_issues=1,
+                max_issues=self.max_parallel,
+                max_parallel=self.max_parallel,
                 exclude=exclude,
                 before_build=self.before_build,
+                after_build=self.after_build,
                 is_retry=is_retry,
                 **self.options,
             )
         finally:
-            self.set_issue(None)
+            self.set_issues([])
         self.latest = {} if result.stopped else result.outcomes
         for number, is_built in result.outcomes.items():
-            if is_built or isinstance(result.stopped, impl.ReviewUnfinishedError):
+            stop = result.stops.get(number)
+            if is_built or isinstance(stop, impl.ReviewUnfinishedError):
                 self.built.add(number)
             else:
                 self.built.discard(number)
             if is_built is None:
                 self.put_aside.add(number)
-            if result.stopped:
-                self.unsettled = number
+            if stop:
+                self.unsettled.add(number)
         return result
 
     def is_session_open(self) -> bool:
@@ -400,7 +415,7 @@ class _Run:
 
     def work(self) -> tuple[int, str]:
         """Build and wait until the run has to end. Returns the exit code and the reason."""
-        failed: list[int] = []  # the latest builds, if they have no pull request
+        failed: list[int] = []  # the latest builds to end, if they have no pull request
         retries = 0
         said = ""
         while not self.is_stopped():
@@ -415,13 +430,15 @@ class _Run:
                     work.waiting = [f"the Claude Code session in {self.ctx.repo_dir} to be closed"]
                 else:
                     result = self.build(work.exclude, is_retry=retries > 0)
-                    if self.built & result.outcomes.keys():
-                        failed = []
+                    for number, is_built in result.outcomes.items():
+                        if number in self.built:
+                            failed = []
+                        elif is_built is False and number not in result.stops:
+                            failed.append(number)
                     if result.stopped:
                         raise result.stopped
-                    failed += [n for n, is_built in result.outcomes.items() if is_built is False]
                     if len(failed) >= MAX_FAILED_BUILDS:
-                        numbers = " and ".join(f"#{number}" for number in failed)
+                        numbers = name_issues(failed[-MAX_FAILED_BUILDS:])
                         return 1, f"two builds in a row without a pull request: {numbers}"
                     if result.outcomes:
                         retries, said = 0, ""
@@ -466,21 +483,29 @@ class _Run:
 
 
 def run(
-    ctx: RepoContext, cfg: AutoLoopConfig, require_design: bool = False, auto_fix: bool = False
+    ctx: RepoContext,
+    cfg: AutoLoopConfig,
+    require_design: bool = False,
+    auto_fix: bool = False,
+    max_parallel: int = 1,
 ) -> int:
     """Build issues until nothing is left, and return the exit code."""
     impl.cfg = cfg
     sys.stdout.reconfigure(line_buffering=True)  # the output may be a log that someone reads
-    this = _Run(ctx, cfg, {"require_design": require_design, "auto_fix": auto_fix})
+    options = {"require_design": require_design, "auto_fix": auto_fix}
+    this = _Run(ctx, cfg, options, impl.limit_parallel(max_parallel))
     with safe_output(), exit_on_signals(), first_ctrl_c(this.on_ctrl_c), own_sessions():
         try:
             if not impl.acquire_lock(ctx.repo_dir):
                 print("`autoloop run` was not started: only one run or build at a time.")
                 return 1
+            if impl.has_living_builds(ctx):
+                print("`autoloop run` was not started.")
+                return 1
             code, reason = 1, "an unknown error"
             try:
                 _end_file(ctx).unlink(missing_ok=True)
-                this.set_issue(None)
+                this.set_issues([])
                 code, reason = this.work()
             except Interrupted as exc:
                 code, reason = exc.code, f"stopped at once by {exc.signal_name}"
