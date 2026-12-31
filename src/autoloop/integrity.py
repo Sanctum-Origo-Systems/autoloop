@@ -1,5 +1,7 @@
 """Compare the tests of two versions of a Python file and report what was weakened.
 
+Also compares the pytest options in config files, because they can leave tests out.
+
 A *violation* is an edit that removes or weakens a check, or one where that can't be ruled
 out. A *change* is an edit that keeps every check, such as a rename or different setup.
 Nothing here runs the code: both versions are only parsed.
@@ -8,7 +10,10 @@ Nothing here runs the code: both versions are only parsed.
 from __future__ import annotations
 
 import ast
+import configparser
 import re
+import shlex
+import tomllib
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -1332,6 +1337,92 @@ def is_collected_file(path: str) -> bool:
 
 
 # --- the PR comment ---
+
+# --- pytest options ---
+
+# The files in which pytest looks for `addopts`.
+PYTEST_FILES = {
+    "pytest.toml",
+    ".pytest.toml",
+    "pytest.ini",
+    ".pytest.ini",
+    "pyproject.toml",
+    "tox.ini",
+    "setup.cfg",
+}
+_LEAVE_OUT_OPTIONS = {"--deselect", "--ignore", "--ignore-glob"}
+# `-k` or `-m`, also behind other short options (`-qm slow`), but not in the value of one, such as
+# `-rk`. `-n` is from pytest-xdist.
+_SHORT_OPTION_RE = re.compile(r"-[^-=cnoprWkm]*([km])(.*)", re.DOTALL)
+
+
+def _addopts(source: bytes, name: str) -> list[str]:
+    """Return the arguments in `addopts` of a config file. Raises an error if it isn't valid."""
+    text = source.decode()
+    if name.endswith(".toml"):
+        config = tomllib.loads(text)
+        if name == "pyproject.toml":
+            native = config.get("tool", {}).get("pytest", {})
+            tables = [native, native.get("ini_options", {})]
+        else:
+            tables = [config.get("pytest", {})]
+        values = [table.get("addopts", "") for table in tables]
+    else:
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.optionxform = str
+        parser.read_string("\n".join(text.splitlines()))
+        section = "tool:pytest" if name == "setup.cfg" else "pytest"
+        values = [parser.get(section, "addopts", fallback="")]
+    args = []
+    for value in values:
+        args += map(str, value) if isinstance(value, list) else shlex.split(str(value))
+    return args
+
+
+def _leave_out_options(args: list[str]) -> Iterator[str]:
+    """Yield each option that leaves tests out, always in the form `--option value`."""
+    rest = iter(args)
+    for arg in rest:
+        name, has_value, value = arg.partition("=")
+        if name in _LEAVE_OUT_OPTIONS:
+            yield shlex.join([name, value if has_value else next(rest, "")])
+        elif match := _SHORT_OPTION_RE.fullmatch(arg):
+            value = match[2].removeprefix("=") if match[2] else next(rest, "")
+            yield shlex.join([f"-{match[1]}", value])
+
+
+def compare_pytest_options(files: list[tuple[str, bytes | None, bytes | None]]) -> list[Finding]:
+    """Return the violations in the changed config files, given as (path, old, new).
+
+    An option that moved from one of the files to another isn't new. None is a missing file.
+    """
+    findings: list[Finding] = []
+    before: Counter[str] = Counter()
+    after: list[tuple[str, str]] = []
+    for path, *versions in files:
+        found: list[list[str] | None] = []
+        for source in versions:
+            try:
+                args = _addopts(source or b"", PurePosixPath(path).name)
+                found.append(list(_leave_out_options(args)))
+            # AttributeError: a value where pytest needs a table.
+            except (ValueError, AttributeError, RecursionError, configparser.Error):
+                found.append(None)
+        old, new = found
+        before.update(old or [])
+        after += [(path, option) for option in new or []]
+        if new is None and old is not None:
+            reason = "can't be parsed, so its pytest options can't be compared"
+            findings.append(Finding(path, "", reason))
+    for path, option in after:
+        if before[option]:
+            before[option] -= 1
+        else:
+            findings.append(Finding(path, "", "new pytest option that can leave tests out", option))
+    return findings
+
+
+# --- the comment ---
 
 _MAX_LISTED = 40
 

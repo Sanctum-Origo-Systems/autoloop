@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import fnmatch
+import functools
 import hashlib
 import json
 import logging
@@ -20,6 +21,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Set
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -56,9 +58,11 @@ from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
 from autoloop.fix_pr import _describe_commits
 from autoloop.init import install_commands
 from autoloop.integrity import (
+    PYTEST_FILES,
     Finding,
     IntegrityReport,
     build_integrity_comment,
+    compare_pytest_options,
     compare_test_files,
     is_collected_file,
     tests_in,
@@ -2027,12 +2031,48 @@ def _compare_test_file(old: str, new: str, base: str, branch: str, cwd: Path | N
     return report
 
 
+def _changed_pytest_files(diff_range: str, repo_dir: Path | None) -> list[tuple[str, str]] | None:
+    """Return ``(status, path)`` of each changed file that can hold pytest options.
+
+    Returns None if git can't list the files.
+    """
+    listing = subprocess.run(
+        ["git", "diff", "--name-status", "--no-renames", "-z", diff_range],
+        capture_output=True,
+        text=True,
+        cwd=repo_dir,
+    )
+    if listing.returncode != 0:
+        return None
+    parts = listing.stdout.split("\0")
+    changed = zip(parts[::2], parts[1::2], strict=False)
+    return [(status, path) for status, path in changed if Path(path).name in PYTEST_FILES]
+
+
+def _compare_pytest_files(
+    files: list[tuple[str, str]], base: str, branch: str, cwd: Path | None
+) -> list[Finding]:
+    """Compare the pytest options in *files* between the merge base and the branch."""
+    findings, versions = [], []
+    for status, path in files:
+        sources = []
+        for ref, is_missing in ((base, status == "A"), (branch, status == "D")):
+            shown = subprocess.run(["git", "show", f"{ref}:{path}"], capture_output=True, cwd=cwd)
+            if shown.returncode != 0 and not is_missing:
+                findings.append(Finding(path, "", "git can't show one version of this file"))
+                break
+            sources.append(None if is_missing else shown.stdout)
+        else:
+            versions.append((path, *sources))
+    return findings + compare_pytest_options(versions)
+
+
 def check_test_integrity(branch: str, repo_dir: Path | None = None) -> IntegrityReport:
-    """Run the test-integrity guard on the test files that *branch* changes.
+    """Run the test-integrity guard on the test files and pytest options that *branch* changes.
 
     Python files are compared between the merge base and the branch. Other files, and ones
-    that can't be parsed, get a line-based scan of their diff. The report is empty if the
-    guard is disabled or nothing was found.
+    that can't be parsed, get a line-based scan of their diff. *branch* can also be a commit.
+    The report is empty if the guard is disabled or nothing was found.
     """
     report = IntegrityReport()
     if not cfg.test_integrity_guard or not cfg.test_pattern:
@@ -2040,19 +2080,21 @@ def check_test_integrity(branch: str, repo_dir: Path | None = None) -> Integrity
 
     base_ref = default_branch_ref(cfg)
     files = _changed_test_files(f"{base_ref}...{branch}", repo_dir)
-    if files == []:
+    pytest_files = _changed_pytest_files(f"{base_ref}...{branch}", repo_dir)
+    if files == [] and pytest_files == []:
         return report
     merge_base = subprocess.run(
         ["git", "merge-base", base_ref, branch], capture_output=True, text=True, cwd=repo_dir
     )
     base = merge_base.stdout.strip()
-    if files is None or merge_base.returncode != 0 or not base:
+    if files is None or pytest_files is None or merge_base.returncode != 0 or not base:
         report.violations.append(Finding("tests", "", "git can't compare the branch with its base"))
         return report
     for old, new in files:
         found = _compare_test_file(old, new, base, branch, repo_dir)
         report.violations += found.violations
         report.changes += found.changes
+    report.violations += _compare_pytest_files(pytest_files, base, branch, repo_dir)
     return report
 
 
@@ -2078,6 +2120,99 @@ def build_protected_changes_comment(files: list[str]) -> str:
         "that the issue did not name. A human must review these changes before merge; "
         f"auto-merge is skipped.\n\n{listing}"
     )
+
+
+def _comment_on_pr(pr_number: int, body: str) -> None:
+    subprocess.run(
+        ["gh", "pr", "comment", str(pr_number), "--repo", cfg.repo, "--body", publishable(body)]
+    )
+
+
+def _add_needs_human(kind: str, number: int) -> None:
+    """Label an issue or a PR (*kind* is "issue" or "pr")."""
+    subprocess.run(
+        ["gh", kind, "edit", str(number), "--repo", cfg.repo, "--add-label", "needs-human"]
+    )
+
+
+def report_integrity(
+    report: IntegrityReport, issue_number: int, pr_number: int | None, intro: str = ""
+) -> None:
+    """Comment what the test guard found on the PR, and add `needs-human` for violations."""
+    if pr_number is not None and (report.violations or report.changes):
+        _comment_on_pr(pr_number, intro + build_integrity_comment(report))
+    for change in report.changes:
+        print(f"  Test guard, changed: {change}")
+    if report.violations:
+        logging.warning(
+            "Test-integrity guard found %d violation(s) in #%s:\n%s",
+            len(report.violations),
+            issue_number,
+            "\n".join(f"  - {v}" for v in report.violations),
+        )
+        _add_needs_human("issue", issue_number)
+        if pr_number is not None:
+            _add_needs_human("pr", pr_number)
+
+
+def report_protected_changes(files: list[str], issue_number: int, pr_number: int | None) -> None:
+    """Comment the changed protected files on the PR, and add `needs-human` to the issue."""
+    if not files:
+        return
+    print(f"  Protected paths changed: {', '.join(files)}")
+    _add_needs_human("issue", issue_number)
+    if pr_number is not None:
+        _comment_on_pr(pr_number, build_protected_changes_comment(files))
+
+
+def _only_new(found: list[Finding], known: list[Finding]) -> list[Finding]:
+    """Return what is in *found* more often than in *known*."""
+    left = Counter(known)
+    new = []
+    for finding in found:
+        if left[finding]:
+            left[finding] -= 1
+        else:
+            new.append(finding)
+    return new
+
+
+def check_automatic_fix(
+    commit: str | None,
+    known: IntegrityReport,
+    known_protected: list[str],
+    *,
+    branch: str,
+    issue_number: int,
+    pr_number: int,
+    repo_dir: Path | None = None,
+) -> None:
+    """Run the test guard on *commit*, the head of a PR after an automatic fix.
+
+    What isn't in *known* and *known_protected* yet is reported, and added to them. The commit may
+    be missing in the local repo. If it is None or can't be fetched, that is a violation.
+    """
+    if commit and _get_commit_sha(commit, repo_dir) is None:
+        fetch = ["git", "fetch", "--quiet", "origin", branch]
+        run_command(fetch, own_session=False, cwd=repo_dir, capture_output=True)
+    if commit:
+        found = check_test_integrity(commit, repo_dir)
+        protected = find_protected_changes(commit, repo_dir)
+    else:
+        reason = "the commit after the automatic fix is unknown, so it can't be compared"
+        found, protected = IntegrityReport([Finding("tests", "", reason)]), []
+
+    new = IntegrityReport(
+        _only_new(found.violations, known.violations), _only_new(found.changes, known.changes)
+    )
+    intro = "This is new after an automatic fix. Earlier findings are not repeated.\n\n"
+    report_integrity(new, issue_number, pr_number, intro)
+    known.violations += new.violations
+    known.changes += new.changes
+
+    new_protected = [f for f in protected if f not in known_protected]
+    report_protected_changes(new_protected, issue_number, pr_number)
+    known_protected += new_protected
 
 
 def verify_implementation(
@@ -3706,82 +3841,19 @@ def implement_single_issue(
         if not stopped:
             print(f"  PR created for #{issue['number']}.")
 
-        if pr_number is not None and (integrity.violations or integrity.changes):
-            subprocess.run(
-                [
-                    "gh",
-                    "pr",
-                    "comment",
-                    str(pr_number),
-                    "--repo",
-                    cfg.repo,
-                    "--body",
-                    publishable(build_integrity_comment(integrity)),
-                ],
-            )
-        for change in integrity.changes:
-            print(f"  Test guard, changed: {change}")
-        if integrity.violations:
-            logging.warning(
-                "Test-integrity guard found %d violation(s) in #%s:\n%s",
-                len(integrity.violations),
-                issue["number"],
-                "\n".join(f"  - {v}" for v in integrity.violations),
-            )
-            subprocess.run(
-                [
-                    "gh",
-                    "issue",
-                    "edit",
-                    str(issue["number"]),
-                    "--repo",
-                    cfg.repo,
-                    "--add-label",
-                    "needs-human",
-                ],
-            )
-            if pr_number is not None:
-                subprocess.run(
-                    [
-                        "gh",
-                        "pr",
-                        "edit",
-                        str(pr_number),
-                        "--repo",
-                        cfg.repo,
-                        "--add-label",
-                        "needs-human",
-                    ],
-                )
-
+        report_integrity(integrity, issue["number"], pr_number)
         protected_changes = find_protected_changes(branch, work_dir)
-        if protected_changes:
-            print(f"  Protected paths changed: {', '.join(protected_changes)}")
-            subprocess.run(
-                [
-                    "gh",
-                    "issue",
-                    "edit",
-                    str(issue["number"]),
-                    "--repo",
-                    cfg.repo,
-                    "--add-label",
-                    "needs-human",
-                ],
-            )
-            if pr_number is not None:
-                subprocess.run(
-                    [
-                        "gh",
-                        "pr",
-                        "comment",
-                        str(pr_number),
-                        "--repo",
-                        cfg.repo,
-                        "--body",
-                        publishable(build_protected_changes_comment(protected_changes)),
-                    ],
-                )
+        report_protected_changes(protected_changes, issue["number"], pr_number)
+        check_fix = functools.partial(
+            check_automatic_fix,
+            known=integrity,
+            known_protected=protected_changes,
+            branch=branch,
+            issue_number=issue["number"],
+            pr_number=pr_number,
+            repo_dir=work_dir,
+        )
+        has_guard = bool(cfg.test_integrity_guard and cfg.test_pattern)
 
         mutation_section = build_mutation_review_section(mutation_report)
         review_passed_comment = auto_fix and pr_number is not None and approved
@@ -3805,6 +3877,9 @@ def implement_single_issue(
             except SystemicError as exc:
                 # The PR exists, so the issue stays in review. A rebuild would delete the branch.
                 stopped = f"PR #{pr_number} is open, but its review isn't finished. {exc}"
+            if has_guard:
+                # Without an approved commit nothing is merged, but a person sees what was found.
+                check_fix(reviewed_sha if approved else _get_pr_head_sha(pr_number, cfg.repo))
         elif review_passed_comment:
             comment = (
                 "**Review passed:** mutation gate and semantic review both passed."
@@ -3835,6 +3910,7 @@ def implement_single_issue(
             attack_calls: list[ClaudeResult] = []
             attack_times = PhaseTimes()
             attack_results = ["stopped"]
+            attacked: list[str] = []
             print(f"  Attack review of PR #{pr_number}...")
             try:
                 attack_results, may_merge = attack_and_fix(
@@ -3845,11 +3921,16 @@ def implement_single_issue(
                     attack_calls,
                     attack_times,
                     can_fix=auto_fix,
+                    commits=attacked,
                 )
             except SystemicError as exc:
                 may_merge = False
                 stopped = f"PR #{pr_number} is open, but its attack review isn't finished. {exc}"
             print(f"  Attack review: {', then '.join(attack_results)}")
+            if has_guard and len(attacked) > 1:
+                check_fix(attacked[-1])
+            elif has_guard and auto_fix and stopped:  # maybe after the fix, but before its check
+                check_fix(_get_pr_head_sha(pr_number, cfg.repo))
             seconds = attack_times.so_far()["review"]
             attack = describe_attack(attack_results, attack_calls, seconds)
             phase_times["review"] += seconds
