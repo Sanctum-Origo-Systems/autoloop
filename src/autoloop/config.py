@@ -19,6 +19,9 @@ from autoloop.jev import DEFAULT_BANDS, GATE_HIGH, GATE_LOW, JEV_POINTS, band_fo
 # Label on AutoLoop's pinned Review Queue issue. Triage always skips it.
 REVIEW_QUEUE_LABEL = "review-queue"
 
+# Triage has open questions about the issue. It blocks nothing, and a person takes it off.
+QUESTION_LABEL = "question"
+
 
 def __getattr__(name: str):
     if name == "REPO_DIR":
