@@ -1336,8 +1336,6 @@ def is_collected_file(path: str) -> bool:
     return name.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
 
 
-# --- the PR comment ---
-
 # --- pytest options ---
 
 # The files in which pytest looks for `addopts`.
@@ -1422,7 +1420,7 @@ def compare_pytest_options(files: list[tuple[str, bytes | None, bytes | None]]) 
     return findings
 
 
-# --- the comment ---
+# --- the PR comment ---
 
 _MAX_LISTED = 40
 
