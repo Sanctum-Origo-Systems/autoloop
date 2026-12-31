@@ -1489,7 +1489,7 @@ def test_doctor_shows_no_part_of_a_token(server, ready_repo):
 
 def test_doctor_names_settings_that_every_build_refuses(server, ready_repo):
     toml = (ready_repo / "autoloop.toml").read_text(encoding="utf-8")
-    _write_toml(ready_repo, f'auto_merge = true\n{toml}')
+    _write_toml(ready_repo, f"auto_merge = true\n{toml}")
     code, checks = _doctor(ready_repo)
     assert code == 1
     assert "`auto_merge`" in checks["settings for GitLab"]
