@@ -12,7 +12,7 @@ import sys
 import types
 from pathlib import Path
 
-from autoloop import gitlab
+from autoloop import gitlab, shell
 
 SOURCE = str(Path(gitlab.__file__).parent)
 _TOOL = 4  # free for anybody, see `sys.monitoring`
@@ -21,18 +21,19 @@ _BUILT_IN = (
     types.MethodDescriptorType,
     types.WrapperDescriptorType,
 )
-# In a text for the shell. Other texts can speak of `gh`, but don't begin with such a command.
-_NAMES = "api|auth|cache|gist|issue|label|pr|project|release|repo|run|search|secret|workflow"
-_SHELL_COMMAND = re.compile(rf"(?:^|[;&|(]\s*)(gh (?:{_NAMES}) [^;&|)]+)")
+_SHELL_COMMAND = re.compile(r"(?:^|[;&|(]\s*)(gh [^;&|)]+)")
+_POPEN = subprocess.Popen  # some tests put something else in its place
 
 unknown: set[str] = set()  # what GitLab has no answer for, and where it was asked
 
 
-def _commands(argument: object) -> list[list[str]]:
+def _commands(function: object, argument: object) -> list[list[str]]:
     """Return the `gh` commands in the first argument of a call."""
     if isinstance(argument, (list, tuple)) and argument and argument[0] == "gh":
         return [list(map(str, argument[1:]))]
-    if isinstance(argument, str):
+    # Many texts speak of `gh`, such as the permission rules for the agent.
+    starts = (subprocess.run, subprocess.Popen, shell.run_shell)
+    if isinstance(argument, str) and any(function is start for start in starts):
         try:
             return [shlex.split(text)[1:] for text in _SHELL_COMMAND.findall(argument)]
         except ValueError:  # not a command
@@ -45,9 +46,9 @@ def _on_call(code: types.CodeType, offset: int, function: object, argument: obje
         return sys.monitoring.DISABLE  # never tell about this place again
     if isinstance(function, _BUILT_IN):
         return sys.monitoring.DISABLE
-    if isinstance(function, type) and not issubclass(function, subprocess.Popen):
+    if isinstance(function, type) and not issubclass(function, _POPEN):
         return sys.monitoring.DISABLE
-    for command in _commands(argument):
+    for command in _commands(function, argument):
         for part in gitlab.find_unknown(command):
             # Without a config file there is no repo, and so nothing says that it is on GitLab.
             if part not in gitlab.NOT_ON_GITLAB and not part.endswith(" without --repo"):
