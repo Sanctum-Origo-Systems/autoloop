@@ -52,6 +52,7 @@ def finding(**changes) -> dict:
         "what": "REASONING: the folder of another run is deleted too",
         "reproduction": "REPRO: python -c 'clean(1)'. Comes out: True. Should: False.",
         "harm": "broken-line",
+        "met": "yes",
         "breaks": "issue, line 3: keep other runs",
         "fix": "PROPOSED FIX: compare the names first",
     } | changes
