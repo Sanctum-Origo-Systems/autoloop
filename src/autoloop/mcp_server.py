@@ -309,6 +309,10 @@ def main():
         ctx = _make_context(repo_dir)
         cfg = load_config(path=ctx.repo_dir / "autoloop.toml")
 
+        timeout = cfg.impl_timeout
+        if cfg.review_depth == "attack":
+            timeout += cfg.review_attack_timeout
+
         loop = asyncio.get_event_loop()
         try:
             result = await loop.run_in_executor(
@@ -318,11 +322,11 @@ def main():
                     cwd=ctx.repo_dir,
                     capture_output=True,
                     text=True,
-                    timeout=cfg.impl_timeout,
+                    timeout=timeout,
                 ),
             )
         except subprocess.TimeoutExpired:
-            return f"Review of PR #{pr_number} timed out after {cfg.impl_timeout}s."
+            return f"Review of PR #{pr_number} timed out after {timeout}s."
 
         if result.returncode != 0:
             try:

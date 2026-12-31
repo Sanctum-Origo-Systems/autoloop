@@ -57,6 +57,8 @@ Before you change a model, read the notes on Claude Code versions under [Prerequ
 | `max_pr_review_rounds` | `3` | Max fixes when `--auto-fix` is used, each after a failed PR review. The last fix is reviewed too, so N allows up to N fixes and N + 1 reviews. Must be at least 1 |
 | `test_gate_skip_types` | `["refactor", "docs", "chore"]` | Issue types that skip the "must add test files" verification check |
 | `implement.isolation` | `"worktree"` | `"worktree"`: build, review and fix in a separate folder, without your untracked and ignored files. See [Worktree isolation](how-it-works.md#worktree-isolation). `"off"`: work in your project directory, for tests that need files such as `.env`. See [what it doesn't protect](how-it-works.md#builds-in-your-own-checkout) |
+| `review.depth` | `"basic"` | `"attack"`: after a passed review, a second reviewer tries to break the pull request if the change is risky, for example if it deletes files. See [Attack risky changes](pull-requests.md#attack-risky-changes) for what that covers and what it can't prevent |
+| `review.attack_timeout` | `1200` | Time limit in seconds for the attack, and again for the check of its fix. An attack that takes longer counts as not finished, never as "nothing found" |
 
 ## Issue size and triage
 

@@ -1877,7 +1877,7 @@ def test_implement_main_skips_session_detection_when_worktree(tmp_path):
     try:
         cfg = AutoLoopConfig(implement_isolation="worktree")
         impl.cfg = cfg
-        ctx = SimpleNamespace(repo_dir=tmp_path)
+        ctx = SimpleNamespace(repo_dir=tmp_path, data_dir=tmp_path / "data")
 
         with (
             patch.object(impl, "detect_active_claude_session") as mock_detect,
@@ -1903,7 +1903,7 @@ def test_implement_main_runs_session_detection_when_off(tmp_path):
     try:
         cfg = AutoLoopConfig(implement_isolation="off")
         impl.cfg = cfg
-        ctx = SimpleNamespace(repo_dir=tmp_path)
+        ctx = SimpleNamespace(repo_dir=tmp_path, data_dir=tmp_path / "data")
 
         with (
             patch.object(impl, "detect_active_claude_session", return_value=False) as mock_detect,

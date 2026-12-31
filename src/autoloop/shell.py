@@ -478,19 +478,22 @@ def wait_for_git_lock(
     is_shown = not kwargs.get("capture_output")
     if is_shown:
         kwargs |= {"stderr": subprocess.PIPE}
-    kwargs = {"text": True, "env": {**os.environ, "LANGUAGE": "en"}, **kwargs}
+    env = {**(kwargs.pop("env", None) or os.environ), "LANGUAGE": "en"}  # to know the message
+    kwargs = {"text": True, **kwargs, "env": env}
     end = time.monotonic() + _GIT_LOCK_SECONDS
     while True:
         result = run(command, **kwargs)
         errors = getattr(result, "stderr", None) or ""
+        if isinstance(errors, bytes):
+            errors = errors.decode(errors="replace")
         is_locked = result.returncode != 0 and _GIT_LOCKED.search(errors)
         if not is_locked or time.monotonic() > end:
             break
         time.sleep(0.2)
     if is_shown and errors:
         print(errors, end="", file=sys.stderr, flush=True)
-    if check:
-        result.check_returncode()
+    if check and result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, command, result.stdout, errors)
     return result
 
 

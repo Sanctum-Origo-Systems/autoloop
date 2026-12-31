@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from autoloop import cli, fix_pr, implement_issue, triage_issues
+from autoloop import attack, cli, fix_pr, implement_issue, triage_issues
 from autoloop.config import AutoLoopConfig, RepoContext
 
 SOURCE = Path(implement_issue.__file__).parent
@@ -282,6 +282,7 @@ def test_texts_that_autoloop_reads_back_are_unchanged(monkeypatch, posts):
         triage_issues.build_dependency_rewrite_comment(7, [8, 9]),
         triage_issues.build_sub_issue_summary_comment(7, [8, 9]),
         implement_issue.build_timeout_comment(1, 1800),
+        attack._MARKER.format("passed", "0123abcd" * 5, "4567cdef" * 5),
         f"- Branch: `autoloop/7-fox`\n- Commit: `{'0123abcd' * 5}`\n",
     ]
     for text in texts:

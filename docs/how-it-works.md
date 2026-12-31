@@ -64,11 +64,11 @@ At the end of a build, also of a failed one, the log shows how long each phase t
 - **agent:** Claude implements the changes
 - **tests:** your `verify_cmd` and lint checks
 - **mutation check:** the tests run without the implementation, and with [mutants](mutation-tests.md) if you turned them on
-- **review:** Claude reviews the implementation
+- **review:** Claude reviews the implementation, and [attacks it](pull-requests.md#attack-risky-changes) if you turned that on and the change is risky
 - **push:** the branch is pushed
 - **other:** everything else, such as comments on GitHub
 
-Together they are the duration. What happens after the PR is opened, such as `--auto-fix` rounds or waiting for CI, isn't part of it. The PR shows the times up to the push, and `run_history.jsonl` keeps them under `phases`.
+Together they are the duration. What happens after the PR is opened, such as `--auto-fix` rounds or waiting for CI, isn't part of it, except for the attack. The PR shows the times up to the push, and `run_history.jsonl` keeps them under `phases`.
 
 ### If a build fails
 
@@ -126,6 +126,7 @@ The issues start in the usual order. If the next one can't be built beside a run
 
 - **An agent can change files that aren't in the list.** If two builds that ran at the same time changed the same file, a comment on the later pull request names the other one and the file.
 - **Only one mutation check runs at a time** on your machine, also if the builds are in different repos. Normal test runs don't wait for each other. Waiting counts as "other" in the [times](#where-the-time-goes), and never towards a time limit.
+- **[Attack reviews](pull-requests.md#attack-risky-changes) can run at the same time.** Each has its own copy of the repo and its own `attack_timeout`.
 - **Stay at 1 on a small machine.** Two agents and two test runs need about twice the memory. If one run of your tests already uses all processor cores, two at once can be slow enough to reach `test_timeout`.
 - **Output:** each line of a build starts with the number of its issue, for example `#42 | `. `autoloop status` shows all builds.
 - **If Claude or GitHub can't be reached in one build,** no other one starts, and those that are running finish.

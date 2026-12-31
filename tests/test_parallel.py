@@ -27,6 +27,7 @@ from autoloop.cli import build_parser, main
 from autoloop.config import AutoLoopConfig, RepoContext
 from autoloop.jev_log import append_line
 from autoloop.running import RunningBuild
+from tests.test_attack import answer, finding
 from tests.test_failed_calls import APPROVED, _commit, _git, fails, works
 from tests.test_interrupted_build import (
     ADD_CALC,
@@ -45,7 +46,10 @@ CLAUDE = """\
 import json, os, re, subprocess, sys
 from pathlib import Path
 world = Path(__file__).parent.parent
-path = world / f"steps-{re.search('autoloop/([0-9]+)-', os.getcwd())[1]}.json"
+match = re.search('autoloop/([0-9]+)-', os.getcwd())
+# The attack review works in a copy with another name.
+number = match[1] if match else Path("one.py").exists() and 1 or 2
+path = world / f"steps-{number}.json"
 steps = json.loads(path.read_text())
 step = steps.pop(0)
 path.write_text(json.dumps(steps))
@@ -89,6 +93,9 @@ class ParallelWorld(LoopWorld):
         code = gh.read_text().replace("edit(issues[number])", keep_body)
         all_labels = 'option("--label") is None or label in i["labels"]'
         code = code.replace('if label in i["labels"] and', f"if ({all_labels}) and")
+        code = code.replace(
+            '"body": "", "comments"', '"baseRefName": "main", "body": "", "comments"'
+        )
         gh.write_text(code)
 
     def set_steps(self, number: int, *steps: dict) -> None:
@@ -646,6 +653,63 @@ def test_normal_tests_run_side_by_side(two, helpers):
     assert two.labels(1) == two.labels(2) == {"in-review"}
 
 
+# --- The attack review ---
+
+
+@pytest.fixture()
+def attacks(world, helpers, monkeypatch):
+    """Both builds are attacked, and each reviewer finds a fault after `helpers.stop()`."""
+    (world.root / "tmp").mkdir()
+    monkeypatch.setenv("TMPDIR", str(world.root / "tmp"))
+    toml = world.repo / "autoloop.toml"
+    toml.write_text(toml.read_text() + '[review]\ndepth = "attack"\n')
+    world.set_issues(_issue(1, _files("one.py")), _issue(2, _files("two.py")))
+    for number, name in ((1, "one"), (2, "two")):
+        change = f"echo \"shutil.rmtree('{name}')\" > {name}.py && git add . && git commit -qm x"
+        found = answer(finding(what=f"The fox of {name} is lost."))
+        attack = works(helpers.command(f"attack-{name}"), result=found)
+        world.set_steps(number, works(change), works(result=APPROVED), attack)
+    return world
+
+
+def _copies(world) -> list[Path]:
+    return list((world.root / "tmp").glob("autoloop-attack-*"))
+
+
+def test_two_attacks_at_once(attacks, helpers):
+    """Each has a copy of its own, and keeps its own findings."""
+    proc = attacks.implement("--max-parallel", "2")
+    helpers.wait_ready("attack-one", "attack-two")
+    assert len(_copies(attacks)) == 2
+    helpers.stop()
+    code, output = _finish(proc)
+    assert code == 0, output
+    assert _copies(attacks) == []
+    assert len(list((attacks.data / "attack").glob("*.json"))) == 2
+    for pr in attacks.github["prs"].values():
+        name = "one" if pr["headRefName"] == _branch(1) else "two"
+        assert pr["labels"] == [{"name": "needs-human"}]
+        saved = json.loads((attacks.data / "attack" / f"pr-{pr['number']}.json").read_text())
+        assert [f["what"] for f in saved["findings"]] == [f"The fox of {name} is lost."]
+        [comment] = [c for c in attacks.calls("pr", "comment", str(pr["number"]))]
+        assert f"The fox of {name} is lost." in comment[-1]
+    assert {n: row["attack"]["results"] for n, row in attacks.history().items()} == {
+        1: ["faults"],
+        2: ["faults"],
+    }
+
+
+def test_signal_during_two_attacks(attacks, helpers):
+    proc = attacks.implement("--max-parallel", "2")
+    helpers.wait_ready("attack-one", "attack-two")
+    proc.send_signal(signal.SIGTERM)
+    code, output = _finish(proc)
+    assert code == 143, output
+    assert helpers.running() == []
+    assert _copies(attacks) == []
+    assert attacks.labels(1) == attacks.labels(2) == {"in-review"}
+
+
 # --- One .git folder for all ---
 
 GIT = """\
@@ -722,6 +786,19 @@ def test_other_errors_of_git_are_not_repeated(monkeypatch, capsys, capture_outpu
     assert capsys.readouterr().err == ("" if capture_output else result.stderr)
     with pytest.raises(subprocess.CalledProcessError):
         shell.wait_for_git_lock(run, ["git", "x"], check=True)
+
+
+def test_fetch_that_another_build_overtook(tmp_path):
+    """The attack review reads the output of git as bytes."""
+    message = b"error: cannot lock ref 'refs/remotes/origin/main': is at 1a but expected 2b\n"
+    results = [
+        subprocess.CompletedProcess(["git"], 1, b"", message),
+        subprocess.CompletedProcess(["git"], 0, b"done", b""),
+    ]
+    result = shell.wait_for_git_lock(
+        lambda command, **kwargs: results.pop(0), ["git"], capture_output=True, text=False
+    )
+    assert result.stdout == b"done"
 
 
 def test_a_lock_file_that_nobody_deletes(tmp_path, monkeypatch):
