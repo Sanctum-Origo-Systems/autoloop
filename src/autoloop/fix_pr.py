@@ -918,7 +918,7 @@ def fix_pr(
         print(f"  PR #{pr_number} is {pr.state.lower()}, nothing to fix.")
         return False
 
-    if cfg.forge == "gitlab" and not pr.branch.startswith("autoloop/"):
+    if _is_on_gitlab(cfg) and not pr.branch.startswith("autoloop/"):
         print(f"  {pr.branch} isn't a branch of autoloop, and a rebase needs a force push.")
         print("  On GitLab, fix-pr does that only on its own branches. Nothing was changed.")
         return False
@@ -1034,7 +1034,7 @@ def _fix_in_folder(
 
         print("  Running checks...")
         start = git_checked(repo_dir, "rev-parse", "HEAD").strip()
-        pipeline_failed = cfg.forge == "gitlab" and bool(pr.failing_checks)
+        pipeline_failed = _is_on_gitlab(cfg) and bool(pr.failing_checks)
         if pipeline := _read_failed_pipeline(pr, cfg) if pipeline_failed else "":
             checks_pass = _handle_checks(cfg, repo_dir, findings, pipeline)
         else:
@@ -1123,6 +1123,10 @@ def _fix_in_folder(
         return False
     finally:
         _finish(cfg, repo_dir, original, start, fetched, private)
+
+
+def _is_on_gitlab(cfg: AutoLoopConfig) -> bool:
+    return getattr(cfg, "forge", "github") == "gitlab"  # some tests have only part of the settings
 
 
 def _read_failed_pipeline(pr: PrState, cfg: AutoLoopConfig) -> str:

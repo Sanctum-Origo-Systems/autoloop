@@ -4,6 +4,7 @@
 processes, and git with a local bare remote.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -11,6 +12,8 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -71,6 +74,8 @@ class Server:
                 "new_mr": mr,
                 "pipelines": _read("pipelines"),
                 "jobs": {},
+                "traces": {},
+                "users": [{"id": 7, "username": "fox"}, {"id": 8, "username": "Red-Fox"}],
                 "labels": {},
                 "others": {
                     "user": {"id": 7, "username": "fox"},
@@ -88,14 +93,25 @@ class Server:
     def save(self, state: dict) -> None:
         (self.folder / "state.json").write_text(json.dumps(state), encoding="utf-8")
 
+    @contextmanager
+    def _open(self) -> Iterator:
+        """Open the state while no `glab` changes it."""
+        with open(self.folder / "state.json", "r+", encoding="utf-8") as file:
+            fcntl.flock(file, fcntl.LOCK_EX)
+            yield file
+
     @property
     def state(self) -> dict:
-        return json.loads((self.folder / "state.json").read_text(encoding="utf-8"))
+        with self._open() as file:
+            return json.load(file)
 
     def change(self, change) -> None:
-        state = self.state
-        change(state)
-        self.save(state)
+        with self._open() as file:
+            state = json.load(file)
+            change(state)
+            file.seek(0)
+            file.truncate()
+            json.dump(state, file)
 
     def fail(self, call: str, stdout: str, stderr: str) -> None:
         self.change(lambda state: state["answers"].update({call: [stdout, stderr, 1]}))
@@ -243,18 +259,75 @@ def test_diff(gh):
     assert "src/fox_tools/extra0.py" in gh("pr", "diff", "2", "--name-only").splitlines()
 
 
+def _event(number: int, state: str, mr: int | None = None, commit: str | None = None) -> dict:
+    source = {"source_merge_request_id": mr, "source_commit": commit}
+    return {"id": number, "state": state, "created_at": f"2026-12-31T18:{number}:00.000Z"} | source
+
+
+CLOSED = _event(10, "closed")  # by hand
+MERGED = _event(10, "closed", mr=1011)
+REOPENED = _event(20, "reopened")
+CLOSED_AGAIN = _event(30, "closed")
+
+
 @pytest.mark.parametrize(
-    ("closed", "expected"),
+    ("closed", "events", "expected"),
     [
-        ({}, "completed"),
-        ({"moved_to_id": 5}, "not_planned"),
-        ({"_links": {"closed_as_duplicate_of": "https://gitlab.com/x"}}, "not_planned"),
+        ({}, [], "not_planned"),
+        ({}, [CLOSED], "not_planned"),
+        ({}, [MERGED], "completed"),
+        ({}, [_event(10, "closed", commit="0" * 40)], "completed"),
+        ({}, [CLOSED, REOPENED, _event(30, "closed", mr=1011)], "completed"),
+        ({}, [CLOSED_AGAIN, REOPENED, MERGED], "not_planned"),  # in any order
+        ({"moved_to_id": 5}, [MERGED], "not_planned"),
+        ({"_links": {"closed_as_duplicate_of": "https://gitlab.com/x"}}, [], "not_planned"),
     ],
 )
-def test_reason_for_closing(gh, server, closed, expected):
+def test_reason_for_closing(gh, server, closed, events, expected):
+    """GitLab doesn't say why, so only a merge or a commit says that an issue is done."""
+    closed = {**closed, "resource_state_events": events}
     server.change(lambda state: state["issues"]["3"].update(closed))
     issue = json.loads(gh("api", f"{ISSUES}/3", repo=False))
     assert (issue["state"], issue["state_reason"]) == ("closed", expected)
+
+
+@pytest.mark.parametrize(
+    ("mr", "events", "expected"),
+    [
+        ({}, [CLOSED], "completed"),
+        ({}, [CLOSED, REOPENED, CLOSED_AGAIN], "not_planned"),  # it was merged before that
+        ({"merged_at": "2026-12-31T18:25:00.000Z"}, [CLOSED, REOPENED, CLOSED_AGAIN], "completed"),
+        ({"state": "closed", "merged_at": None}, [CLOSED], "not_planned"),
+        ({"source_branch": "autoloop/33-hen"}, [CLOSED], "not_planned"),
+        ({"source_branch": "by-hand"}, [CLOSED], "not_planned"),
+        ({"source_project_id": 5}, [CLOSED], "not_planned"),
+    ],
+)
+def test_issue_closed_by_hand_after_the_merge_is_done(gh, server, mr, events, expected):
+    """A project can turn off that a merge closes issues."""
+    merged = {"state": "merged", "merged_at": "2026-12-31T18:09:00.000Z"} | mr
+
+    def close(state):
+        state["merge_requests"]["2"].update(merged)
+        state["issues"]["3"].update(resource_state_events=events)
+
+    server.change(close)
+    assert json.loads(gh("api", f"{ISSUES}/3", repo=False))["state_reason"] == expected
+
+
+def test_issue_is_not_done_or_undone_if_gitlab_does_not_say(server, capsys):
+    server.fail(f"GET {PROJECT}/issues/3/resource_state_events", "Oh\n", "glab: HTTP 500\n")
+    assert gitlab.main(["api", f"{ISSUES}/3"]) == 1
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("text", ["Implements #5", "closing: #5", "Resolve #5", "fixed #5"])
+def test_words_that_close_an_issue_on_gitlab(monkeypatch, text):
+    for forge, expected in (("gitlab", 5), ("github", None)):
+        monkeypatch.setattr(implement_issue, "cfg", AutoLoopConfig(repo=REPO, forge=forge))
+        assert implement_issue.extract_linked_issue_number("feat: fox", text) == expected
+        assert implement_issue.extract_linked_issue_number("", "Closes #5") == 5
+        assert implement_issue.extract_linked_issue_number("", "closes acme/hen#5") is None
 
 
 def test_pull_requests_that_close_an_issue(server, monkeypatch):
@@ -315,6 +388,46 @@ def test_jobs_are_checks(server):
     assert [check["conclusion"] for check in gitlab._checks(old, REPO)] == [""]
 
 
+def _fail_pipeline(state: dict, *jobs: dict, number: int = 2, **changes) -> None:
+    """The last pipeline failed. The form of the jobs is from GitLab's docs."""
+    mr = state["merge_requests"][str(number)]
+    pipeline = _read("mr_with_failed_pipeline")["head_pipeline"]
+    mr["head_pipeline"] = pipeline | {"sha": mr["sha"]} | changes
+    job = {"status": "failed", "allow_failure": False, "web_url": "https://gitlab.com/x"}
+    state["jobs"][str(pipeline["id"])] = [job | {"id": n} | j for n, j in enumerate(jobs, 1)]
+
+
+def test_failed_job_and_its_log_for_an_agent(gh, server):
+    log = "section_start:1767204116:step\r\x1b[0K\x1b[0;mRunning\x1b[0m\nFAILED test_fox.py\n"
+
+    def fail(state):
+        good = {"name": "lint", "status": "success"}
+        _fail_pipeline(state, {"name": "test"}, good, {"name": "old"}, {"name": "gone"})
+        state["traces"] = {"1": log, "3": "x" * 9000 + "end"}
+
+    server.change(fail)
+    text = gitlab.read_failed_pipeline(REPO, 2)
+    test, old, gone = text.split("\n\n")
+    assert test == "Job `test` failed. The end of its log:\nRunning\nFAILED test_fox.py"
+    assert old.endswith("xend") and len(old) < gitlab.LOG_CHARS + 50
+    assert gone.startswith("Job `gone` failed. Its log can't be read. GitLab: 404")
+    fields = json.loads(gh("pr", "view", "2", "--json", "statusCheckRollup"))["statusCheckRollup"]
+    assert {"name": "test", "conclusion": "FAILURE"} in fields
+
+
+def test_failed_pipeline_without_a_failed_job(gh, server):
+    server.change(lambda state: _fail_pipeline(state, yaml_errors="jobs: fox is unknown"))
+    assert "are wrong: jobs: fox is unknown" in gitlab.read_failed_pipeline(REPO, 2)
+    server.change(_fail_pipeline)
+    assert gitlab.read_failed_pipeline(REPO, 2) == ""
+    # A pipeline that a job started failed.
+    server.change(lambda state: _fail_pipeline(state, {"name": "lint", "status": "success"}))
+    checks = json.loads(gh("pr", "checks", "2", "--json", "name,bucket"))
+    assert {"name": "pipeline", "bucket": "fail"} in checks
+    server.change(lambda state: _fail_pipeline(state, {"name": "a"}, status="running"))
+    assert gitlab.read_failed_pipeline(REPO, 2) == ""
+
+
 # --- Writing ---
 
 
@@ -354,6 +467,41 @@ def test_create_prints_the_address(gh, server):
         "title": "\\/close fox",
         "description": "Closes #2\n\\/merge",
     }
+
+
+CREATE = ("--title", "fox", "--body", "hen", "--head", "a", "--base", "b", "--assignee")
+
+
+@pytest.mark.parametrize("name", ["fox", "red-fox", "@fox"])
+def test_reviewer(gh, server, name):
+    gh("pr", "create", *CREATE, name)
+    wanted = {"id": 8, "username": "Red-Fox"} if "red" in name else {"id": 7, "username": "fox"}
+    assert server.state["merge_requests"]["3"]["reviewers"] == [wanted]
+
+
+def _lacks(name: str) -> str:
+    text = f"requires a fine-grained personal access token with the following project permissions: [{name}]."
+    return json.dumps({"error": "insufficient_granular_scope", "error_description": text})
+
+
+@pytest.mark.parametrize(
+    ("name", "answers", "expected"),
+    [
+        ("hen", {}, f"hen isn't a member of {REPO}"),
+        ("fox", {"GET users": [_lacks("Project: Read"), "glab: HTTP 403\n", 1]}, "Project: Read"),
+        ("fox", {"GET users": ["", "no network", 1]}, "GitLab can't be reached"),
+        ("fox", {"GET users": ['[{"id": 7}]', "", 0]}, "GitLab's answer can't be read"),
+        ("fox", {"PUT merge_requests/3": ['{"reviewers": []}', "", 0]}, "doesn't accept fox"),
+    ],
+)
+def test_without_a_reviewer_the_merge_request_is_there(server, capsys, name, answers, expected):
+    calls = {call.replace(" ", f" {PROJECT}/"): value for call, value in answers.items()}
+    server.change(lambda state: state["answers"].update(calls))
+    assert gitlab.main(["pr", "create", "--repo", REPO, *CREATE, name]) == 0
+    out, err = capsys.readouterr()
+    assert out.endswith("/-/merge_requests/3\n")
+    assert err.startswith("The merge request has no reviewer (`pr_reviewer`). ")
+    assert expected in err and err.count("\n") == 1
 
 
 # --- Failures ---
@@ -596,7 +744,7 @@ def test_only_a_repo_on_gitlab_changes_anything(server, tmp_path):
         for command in ("triage", "implement"):
             gitlab.prepare(command, tmp_path)
     _write_toml(tmp_path, 'forge = "gitlab"')
-    others = ("eval", "fix-pr", "init", "plan", "run", "setup", "triage", "upgrade")
+    others = ("eval", "init", "plan", "setup", "triage", "upgrade")
     for command in others:
         with pytest.raises(SystemicError, match=f"`autoloop {command}` doesn't work with GitLab"):
             gitlab.prepare(command, tmp_path)
@@ -608,12 +756,10 @@ def test_only_a_repo_on_gitlab_changes_anything(server, tmp_path):
 @pytest.mark.parametrize(
     ("args", "toml", "expected"),
     [
-        ("implement --issue 2 --auto-fix", "", "`--auto-fix`"),
-        ("implement", '[review]\ndepth = "attack"', "the attack review (`review.depth`)"),
-        ("review-pr 2 --depth attack", "", "the attack review (`review.depth`)"),
         ("implement", "auto_merge = true", "`auto_merge`"),
+        ("run", "auto_merge = true", "`auto_merge`"),
+        ("fix-pr 2", "auto_merge = true", "`auto_merge`"),
         ("implement", '[merge]\nlow_paths = ["docs/"]', "the `[merge]` section"),
-        ("implement", 'pr_reviewer = "fox"', "`pr_reviewer`"),
     ],
 )
 def test_what_a_build_cannot_do_yet_is_refused_first(server, tmp_path, args, toml, expected):
@@ -766,6 +912,7 @@ def test_status_without_any_pipeline(server, tmp_path):
             # Closed. The open merge request !2 has nothing to do with it.
             "description": "Depends on #3",
         }
+        state["issues"]["3"]["resource_state_events"] = [MERGED]
         state["merge_requests"]["3"] = state["merge_requests"].pop("2") | {"iid": 3}
 
     server.change(waiting)
@@ -995,11 +1142,6 @@ NO_API_SCOPE = json.dumps(
     }
 )
 RENEWAL = 'ERROR  \n\n  oauth2: "invalid_grant" "The provided authorization grant is invalid".\n'
-
-
-def _lacks(name: str) -> str:
-    text = f"requires a fine-grained personal access token with the following project permissions: [{name}]."
-    return json.dumps({"error": "insufficient_granular_scope", "error_description": text})
 
 
 def _question(name: str) -> str:
@@ -1232,6 +1374,7 @@ GITLAB_CHECKS = {
     "GitLab permissions",
     "git fetch and push",
     "GitLab labels",
+    "closing issues",
 }
 
 
@@ -1284,6 +1427,13 @@ def test_doctor_names_missing_permissions_and_labels(server, ready_repo):
     assert checks["GitLab permissions"][0] == "✗"
     assert all(name in checks["GitLab permissions"] for name in names)
     assert checks["GitLab labels"] == "! missing: in-review"
+
+
+def test_doctor_says_that_a_merge_does_not_close_issues(server, ready_repo):
+    off = {"autoclose_referenced_issues": False}
+    server.change(lambda state: state["others"][PROJECT].update(off))
+    code, checks = _doctor(ready_repo)
+    assert (code, checks["closing issues"][0]) == (0, "⚠")
 
 
 def test_doctor_says_what_it_could_not_check(server, ready_repo):

@@ -61,6 +61,12 @@ def answer(state, method, path, query, data):
         if rest and rest[0] not in state["jobs"]:
             fail(404, {"message": "404 Not found"}, "404 Not found (HTTP 404)")
         return state["jobs"][rest[0]] if rest else state["pipelines"]
+    if (kind, rest[1:]) == ("jobs", ["trace"]) and rest[0] in state["traces"]:
+        return state["traces"][rest[0]]
+    if kind == "users":
+        return [
+            user for user in state["users"] if query["search"].lower() in user["username"].lower()
+        ]
     items = state[kind]
     if kind == "labels" and not rest:
         return [{"name": name} for name in items]
@@ -91,9 +97,15 @@ def answer(state, method, path, query, data):
             notes.append({**state["new_note"], "body": data["body"]})
             return notes[-1]
         return notes
+    if what == ["resource_state_events"]:
+        return item.get(what[0], [])
+    if what == ["related_merge_requests"]:
+        return [mr for mr in state["merge_requests"].values() if f"#{number}" in mr["description"]]
     if what:
         return item[what[0]]
-    if method == "PUT":
+    if method == "PUT" and "reviewer_ids" in data:
+        item["reviewers"] = [user for user in state["users"] if user["id"] in data["reviewer_ids"]]
+    elif method == "PUT":
         labels = set(item["labels"]) | set(filter(None, data.get("add_labels", "").split(",")))
         item["labels"] = sorted(labels - set(data.get("remove_labels", "").split(",")))
     return item
