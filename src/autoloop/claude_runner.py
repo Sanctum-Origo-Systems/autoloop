@@ -62,12 +62,13 @@ def run_claude(
     *,
     repo_dir: Path | None = None,
     cfg: AutoLoopConfig | None = None,
+    env: dict[str, str] | None = None,
 ) -> ClaudeResult:
     """Run `claude -p` with JSON output and parse the response.
 
     When repo_dir is set, fetches .claude/settings.json from origin/<default
     branch> (resolved from cfg, else detected in repo_dir) and passes it via
-    --settings so allow/deny rules apply in untrusted worktrees.
+    --settings so allow/deny rules apply in untrusted worktrees. *env* replaces the environment.
 
     On a timeout or a signal, everything that Claude started is ended too.
 
@@ -97,6 +98,7 @@ def run_claude(
             result = run_command(
                 cmd,
                 cwd=repo_dir,
+                env=env,
                 capture_output=True,
                 text=True,
                 timeout=timeout,

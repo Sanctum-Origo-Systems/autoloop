@@ -518,12 +518,14 @@ def log_run(
     impl_cost_usd: float | None = None,
     review_cost_usd: float | None = None,
     phases: dict[str, float] | None = None,
+    attack: dict | None = None,
 ):
     """Append a JSON entry to ctx.data_dir/run_history.jsonl, the file eval reads.
 
     cost_usd is the run total; impl_cost_usd and review_cost_usd record its split when given.
     model is the resolved model id that did the work, after autoloop.toml and env overrides.
     phases has the seconds of each phase, which add up to duration. Older lines don't have it.
+    attack has the results, cost and seconds of attack reviews, which are part of the totals.
     """
     entry = {
         "timestamp": datetime.now(UTC).isoformat(),
@@ -549,6 +551,8 @@ def log_run(
         entry["pr_number"] = pr_number
     if auto_merge is not None:
         entry["auto_merge"] = auto_merge
+    if attack is not None:
+        entry["attack"] = attack
     log_file = ctx.data_dir / "run_history.jsonl"
     log_file.parent.mkdir(parents=True, exist_ok=True)
     with open(log_file, "a") as f:
@@ -3039,12 +3043,14 @@ def run_auto_fix_loop(
 
     findings = ""
     no_change_round = None
+    # The attack comes after this loop, because it gets only one fix.
+    depth = ("--depth", "basic") if cfg.review_depth == "attack" else ()
     max_fixes = cfg.max_pr_review_rounds
     for round_num in range(1, max_fixes + 2):
         is_closing_review = round_num > max_fixes
         # Read before the review: a commit pushed while it runs must not count as reviewed.
         reviewed_sha = _get_pr_head_sha(pr_number, cfg.repo)
-        review = _run_autoloop("review-pr", str(pr_number), "--json", repo_dir=repo_dir)
+        review = _run_autoloop("review-pr", str(pr_number), "--json", *depth, repo_dir=repo_dir)
         step = "closing review" if is_closing_review else f"round {round_num}/{max_fixes}: review"
         print(f"  Auto-fix {step} {'passed' if review.returncode == 0 else 'failed'}")
 
@@ -3299,6 +3305,16 @@ def try_auto_merge(
 # --- Orchestration ---
 
 
+def _sum_tokens(results: list[ClaudeResult]) -> tuple[int, int, int, int]:
+    """Return the input, output, cache read and cache creation tokens of all *results*."""
+    return (
+        sum(r.input_tokens for r in results),
+        sum(r.output_tokens for r in results),
+        sum(r.cache_read_tokens for r in results),
+        sum(r.cache_creation_tokens for r in results),
+    )
+
+
 def implement_single_issue(
     issue: dict,
     require_design: bool = False,
@@ -3522,11 +3538,7 @@ def implement_single_issue(
         review_cost = sum(r.cost_usd for r in review_results)
         total_cost = impl_cost + review_cost
         all_results = claude_results + review_results
-        total_input = sum(r.input_tokens for r in all_results)
-        total_output = sum(r.output_tokens for r in all_results)
-        total_cache_read = sum(r.cache_read_tokens for r in all_results)
-        total_cache_creation = sum(r.cache_creation_tokens for r in all_results)
-        total_all = total_input + total_cache_creation + total_cache_read + total_output
+        total_input, total_output, total_cache_read, total_cache_creation = _sum_tokens(all_results)
 
         if success:
             integrity = check_test_integrity(branch, work_dir)
@@ -3760,12 +3772,49 @@ def implement_single_issue(
                 ],
             )
 
+        attack = None
+        may_merge = True
+        if approved and pr_number is not None and cfg.review_depth == "attack":
+            from autoloop.attack import attack_and_fix, describe_attack
+
+            attack_calls: list[ClaudeResult] = []
+            attack_times = PhaseTimes()
+            attack_results = ["stopped"]
+            print(f"  Attack review of PR #{pr_number}...")
+            try:
+                attack_results, may_merge = attack_and_fix(
+                    pr_number,
+                    cfg,
+                    work_dir or log_ctx.repo_dir,
+                    log_ctx,
+                    attack_calls,
+                    attack_times,
+                    can_fix=auto_fix,
+                )
+            except SystemicError as exc:
+                may_merge = False
+                stopped = f"PR #{pr_number} is open, but its attack review isn't finished. {exc}"
+            print(f"  Attack review: {', then '.join(attack_results)}")
+            seconds = attack_times.so_far()["review"]
+            attack = describe_attack(attack_results, attack_calls, seconds)
+            phase_times["review"] += seconds
+            elapsed += seconds
+            all_results += attack_calls
+            attack_cost = sum(r.cost_usd for r in attack_calls)
+            review_cost += attack_cost
+            total_cost += attack_cost
+            total_input, total_output, total_cache_read, total_cache_creation = _sum_tokens(
+                all_results
+            )
+
         if integrity.violations:
             auto_merge_decision, auto_merge_gates = "skipped-integrity", {}
         elif protected_changes:
             auto_merge_decision, auto_merge_gates = "skipped-protected", {}
         elif not approved:
             auto_merge_decision, auto_merge_gates = "skipped-review", {}
+        elif not may_merge:
+            auto_merge_decision, auto_merge_gates = "skipped-attack", {}
         else:
             auto_merge_decision, auto_merge_gates = try_auto_merge(
                 branch,
@@ -3782,6 +3831,7 @@ def implement_single_issue(
         if not use_worktree:
             leave_build_branch(branch, repo_dir)
 
+        total_all = total_input + total_cache_creation + total_cache_read + total_output
         print(f"\n--- AutoLoop Run Stats (#{issue['number']}) ---")
         print(f"  Duration: {elapsed:.0f}s ({describe_phases(phase_times)})")
         print(f"  Claude calls: {len(all_results)}")
@@ -3810,6 +3860,7 @@ def implement_single_issue(
                 "decision": auto_merge_decision,
                 "gates": auto_merge_gates,
             },
+            attack=attack,
         )
 
         # Otherwise the worktree stays for review and fix-pr until prune removes it.
