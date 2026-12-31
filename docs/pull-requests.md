@@ -25,7 +25,7 @@ Runs the review stage on an existing PR without merging:
 1. Checks out the PR branch
 2. Runs the mutation gate (tests, lint, test-file check)
 3. Runs a semantic review via Claude using the `review_model`. The prompt contains the linked issue (number, title and body), plus the PR description in its own section. If the PR has no linked issue, or the issue can't be fetched, the prompt and the PR comment both say that the acceptance criteria were not available.
-4. Posts findings as a PR comment. A passing review's comment includes the reviewer's one-line summary. Every failure comment starts with the hidden marker `<!-- autoloop:review-pr-failed -->`; the auto-fix loop falls back to it for the latest review findings when `review-pr --json` returns none, and ignores Fix-PR comments.
+4. Posts findings as a PR comment. A passing review's comment includes the reviewer's one-line summary, and with [`[merge]` settings](auto-merge.md#which-pull-requests-could-be-merged-without-you) a hidden marker with the reviewed commit. Every failure comment starts with the hidden marker `<!-- autoloop:review-pr-failed -->`; the auto-fix loop falls back to it for the latest review findings when `review-pr --json` returns none, and ignores Fix-PR comments.
 5. Applies the `needs-human` label if either gate or review fails
 
 If Claude or GitHub can't be reached, there is no review: the PR gets no comment and no label, the reason is on stderr, and the exit code is 1. The same goes for `fix-pr` when its call of Claude fails.
