@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import os
 import py_compile
+import re
 import shlex
 import signal
 import subprocess
@@ -798,6 +799,13 @@ class TestUnmutatedRun:
         assert result.flaky_output == printed
         assert "Running them once more" in capsys.readouterr().out
 
+    def test_second_run_has_the_same_limits(self, repo):
+        cfg = AutoLoopConfig(mutation_timeout=7, mutation_memory_limit=512)
+        with patch("autoloop.mutation.run_shell", side_effect=[FAIL, PASS, PASS]) as run:
+            run_mutants(_fake_mutants(1), repo, cfg)
+        limits = [(c.kwargs["timeout"], c.kwargs["memory_limit"]) for c in run.call_args_list]
+        assert limits == [(7, 512)] * 3
+
     @pytest.mark.parametrize(
         ("peak", "message"),
         [
@@ -1278,7 +1286,9 @@ class ParallelRepo:
             _write(self.path, f"{name}.py", source)
         _commit(self.path)
 
-    def run(self, mutants: list[Mutant], workers: int = 2, **config) -> mutation.MutationResult:
+    def run(
+        self, mutants: list[Mutant], workers: int = 2, changed_tests: list[str] = (), **config
+    ) -> mutation.MutationResult:
         """Run the mutants, then check that the repo is unchanged and no copy is left."""
         self.runs.clear()
         before = _snapshot(self.path)
@@ -1289,9 +1299,8 @@ class ParallelRepo:
             **config,
         }
         try:
-            return run_mutants(
-                mutants, self.path, AutoLoopConfig(mutation_workers=workers, **settings)
-            )
+            cfg = AutoLoopConfig(mutation_workers=workers, **settings)
+            return run_mutants(mutants, self.path, cfg, list(changed_tests))
         finally:
             assert _snapshot(self.path) == before
             self.assert_no_copies()
@@ -1813,3 +1822,201 @@ class TestParallelCleanup:
                 assert path.read_bytes() == b"new"
                 raise ValueError
         assert path.read_bytes() == b"old\r\n"
+
+
+# --- The changed tests first ---
+
+LIMITS_SRC = """\
+def grade(points):
+    if points > 10:
+        return "high"
+    if points < 0:
+        return "wrong"
+    return "low"
+
+
+def last(items):
+    index = 0
+    while index < len(items) - 1:
+        index += 1
+    spare = index + 1
+    return items[index]
+"""
+# Two changed tests, one of them with an awkward name, and one that the pull request didn't touch.
+TEST_FILES = {
+    "tests/test_high.py": "assert limits.grade(11) == 'high' and limits.grade(10) == 'low'",
+    "tests/test_it's $(touch oops) last.py": "assert limits.last([1, 2, 3]) == 3",
+    "tests/test_wrong.py": "assert limits.grade(-1) == 'wrong' and limits.grade(0) == 'low'",
+}
+CHANGED = list(TEST_FILES)[:2]
+
+
+class TestChangedTestsFirst:
+    @pytest.fixture()
+    def limits(self, parallel):
+        """A repo in which only a test outside of CHANGED catches some of the mutants."""
+        for name, check in TEST_FILES.items():
+            _write(
+                parallel.path,
+                name,
+                f"import sys; sys.path.insert(0, '.')\nimport limits\n{check}\n",
+            )
+        parallel.set_up("", limits=LIMITS_SRC)
+        self.each = f'do {shlex.quote(sys.executable)} "$file" || exit 1; done'
+        self.settings = {
+            "mutation_test_cmd": f"for file in tests/*.py; {self.each}",
+            "mutation_timeout": 60,
+            "mutation_max_mutants": 100,
+        }
+        return parallel
+
+    def _run(self, limits, mutants, workers=1, changed=CHANGED, targeted=None):
+        """Run the mutants with the changed tests first."""
+        command = targeted or f"for file in {{files}}; {self.each}"
+        return limits.run(
+            mutants, workers, changed, **{**self.settings, "mutation_targeted_cmd": command}
+        )
+
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_same_result_as_the_full_command(self, limits, capsys, workers):
+        mutants = mutate_source("limits.py", LIMITS_SRC, [(1, 6), (13, 14)])
+        full = limits.run(mutants, workers, **self.settings)
+        assert "changed tests" not in capsys.readouterr().out
+
+        result = self._run(limits, mutants, workers)
+
+        assert result == full
+        assert result.killed and result.survived
+        out = capsys.readouterr().out
+        caught, total, timed_out, needed = map(int, re.findall(r"\d+", out.splitlines()[-1]))
+        assert total == len(mutants) == caught + timed_out + needed
+        # Some of those that needed the full command were caught by it.
+        assert caught and needed > result.survived
+
+    @pytest.mark.parametrize(
+        ("outcome", "killed", "timed_out"),
+        [(FAIL, 1, 0), (OVER_MEMORY, 1, 0), (TIMEOUT, 0, 1)],
+        ids=["fails", "over-memory", "times-out"],
+    )
+    def test_full_command_runs_only_if_the_changed_tests_pass(
+        self, repo, capsys, outcome, killed, timed_out
+    ):
+        cfg = AutoLoopConfig(verify_cmd="all", mutation_targeted_cmd="some {files}")
+        # Both commands on the unmutated code, one mutant for each case.
+        outcomes = [PASS, PASS, outcome, PASS, PASS]
+        with patch("autoloop.mutation.run_shell", side_effect=outcomes) as run:
+            result = run_mutants(_fake_mutants(2), repo, cfg, ["a.py"])
+        commands = [call.args[0] for call in run.call_args_list]
+        assert commands == ["all", "some a.py", "some a.py", "some a.py", "all"]
+        assert len({str(call.kwargs["timeout"]) for call in run.call_args_list}) == 1
+        assert (result.killed, result.survived, len(result.timed_out)) == (killed, 1, timed_out)
+        assert result.not_scored == ""
+        assert capsys.readouterr().out.endswith(
+            f"The changed tests caught {killed} of 2 mutants, {timed_out} timed out in them, "
+            "and 1 needed the full test command\n"
+        )
+
+    @pytest.mark.parametrize(
+        ("outcome", "reason"),
+        [
+            (FAIL, "the changed tests alone fail"),
+            (TIMEOUT, "the changed tests alone don't finish within 7 seconds"),
+            (OVER_MEMORY, "the changed tests alone use more than 512 MB"),
+        ],
+        ids=["fails", "times-out", "over-memory"],
+    )
+    def test_not_used_unless_they_pass_on_the_unmutated_code(self, repo, capsys, outcome, reason):
+        cfg = AutoLoopConfig(
+            verify_cmd="all",
+            mutation_targeted_cmd="some {files}",
+            mutation_timeout=7,
+            mutation_memory_limit=512,
+            mutation_threshold=80,
+        )
+        with patch("autoloop.mutation.run_shell", side_effect=[PASS, outcome, FAIL]) as run:
+            result = run_mutants(_fake_mutants(1), repo, cfg, ["a.py"])
+        assert [call.args[0] for call in run.call_args_list] == ["all", "some a.py", "all"]
+        assert (result.killed, result.passed, result.not_scored) == (1, True, "")
+        out = capsys.readouterr().out
+        assert f"Using only the full test command, because {reason}" in out
+        assert "The changed tests caught" not in out
+
+    def test_shows_why_they_do_not_run(self, repo, capsys):
+        cfg = AutoLoopConfig(verify_cmd="true", mutation_targeted_cmd="echo no {files}; exit 5")
+        run_mutants(_fake_mutants(1), repo, cfg, ["a.py"])
+        assert "The end of their output:\nno a.py\n" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("workers", [1, 2])
+    def test_mutant_that_makes_them_skip_is_not_caught(self, parallel, workers):
+        """Regression: pytest exits with 5 if it ran no tests, and that counted as caught."""
+        changed = (
+            "import mod, pytest\n"
+            "if mod.VALUE != 1:\n"
+            "    pytest.skip('off', allow_module_level=True)\n"
+            "def test_value():\n"
+            "    assert mod.VALUE == 1\n"
+        )
+        _write(parallel.path, "test_new.py", changed)
+        _write(
+            parallel.path, "test_old.py", "import mod\ndef test_old():\n    assert mod.VALUE < 3\n"
+        )
+        parallel.set_up("")
+        pytest_command = f"{_python('-m')} pytest -q -x -p no:cacheprovider "
+
+        result = parallel.run(
+            _value_mutants(2, 3, 0, 4),
+            workers,
+            ["test_new.py"],
+            mutation_test_cmd=f"{pytest_command} test_new.py test_old.py",
+            mutation_targeted_cmd=f"{pytest_command} {{files}}",
+            mutation_timeout=60,
+        )
+
+        assert (result.killed, result.survived) == (2, 2)
+
+    def test_too_many_files_for_one_command(self, repo, capsys):
+        files = [f"tests/test_{'x' * 200}_{n}.py" for n in range(20_000)]
+        cfg = AutoLoopConfig(verify_cmd="true", mutation_targeted_cmd="true {files}")
+        result = run_mutants(_fake_mutants(1), repo, cfg, files)
+        assert result.survived == 1
+        out = capsys.readouterr().out
+        assert "Using only the full test command, because the changed tests alone can't be " in out
+        assert "The changed tests caught" not in out
+
+    def test_no_changed_tests(self, repo, capsys):
+        cfg = AutoLoopConfig(verify_cmd="all", mutation_targeted_cmd="some {files}")
+        with patch("autoloop.mutation.run_shell", side_effect=[PASS, FAIL]) as run:
+            run_mutants(_fake_mutants(1), repo, cfg, [])
+        assert [call.args[0] for call in run.call_args_list] == ["all", "all"]
+        assert "because no test file was added or changed" in capsys.readouterr().out
+
+    def test_not_used_in_copies_in_which_they_fail(self, limits, capsys):
+        """A copy lacks ignored files. Every mutant would count as caught there."""
+        _write(limits.path, ".gitignore", "tool\n")
+        _commit(limits.path)
+        _write(limits.path, "tool", "exit 0\n")
+        mutants = [_value_mutant(f"{LIMITS_SRC}\n# {n}\n", "limits.py") for n in range(4)]
+
+        result = self._run(limits, mutants, workers=2, targeted="sh ./tool {files}")
+
+        assert (result.killed, result.survived) == (0, 4)
+        assert len(limits.directories() - {limits.path}) == 2
+        out = capsys.readouterr().out
+        assert "because the changed tests in a copy of the repo fail" in out
+        assert "caught 0 of 4 mutants" in out
+
+
+@pytest.mark.parametrize(
+    ("files", "command"),
+    [
+        (["tests/test_a.py"], "run tests/test_a.py -x"),
+        (["a b.py", "it's.py", "$(x).py"], "run 'a b.py' 'it'\"'\"'s.py' '$(x).py' -x"),
+        (["-k.py", "@a.py"], "run ./-k.py ./@a.py -x"),
+        ([], ""),
+    ],
+    ids=["plain", "quoted", "option", "none"],
+)
+def test_targeted_command(files, command):
+    cfg = AutoLoopConfig(mutation_targeted_cmd="run {files} -x")
+    assert mutation.targeted_command(files, cfg) == command
+    assert mutation.targeted_command(files, AutoLoopConfig()) == ""
