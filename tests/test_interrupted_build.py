@@ -170,12 +170,18 @@ def _finish(proc) -> tuple[int, str]:
     return proc.returncode, output
 
 
+def _history() -> list[dict]:
+    files = Path.home().glob(".autoloop/*/run_history.jsonl")
+    return [json.loads(line) for path in files for line in path.read_text().splitlines()]
+
+
 def _assert_ready_again(world, helpers, code, output, expected_code):
     assert code == expected_code, output
     assert helpers.running() == []
     assert world.labels() == {"ready"}, output
     assert not (world.repo / ".autoloop.lock").exists()
     assert "#1 is `ready`" in output
+    assert _history() == []
     assert world.calls("pr", "create") == []
     assert world.local_branches() == [BRANCH.format(1)]
     assert f"The unfinished work is on the branch {BRANCH.format(1)} in " in output
@@ -238,6 +244,47 @@ def test_signal_while_the_tests_run(world, helpers, build, signum):
     code, output = _finish(proc)
 
     _assert_ready_again(world, helpers, code, output, CODES[signum])
+
+
+@pytest.mark.parametrize("interrupted_run", ["first", "second"])
+def test_signal_while_the_unmutated_tests_run(world, helpers, build, interrupted_run):
+    """An interrupted first run isn't a failure, so it isn't repeated. The second one ends too."""
+    seen = shlex.quote(str(helpers.folder / "seen"))
+    first = helpers.command("first", "start:server") if interrupted_run == "first" else "false"
+    second = helpers.command("second", "start:server")
+    command = f"if [ -e {seen} ]; then {second}; else touch {seen}; {first}; fi"
+    toml = world.repo / "autoloop.toml"
+    text = toml.read_text().replace('verify_cmd = "true"', 'verify_cmd = "test -e calc.py"')
+    text = text.replace('test_pattern = ""', 'test_pattern = "test_*"')
+    toml.write_text(f'{text}[mutation]\nmode = "changed-lines"\ntest_cmd = {json.dumps(command)}\n')
+    code = "def add(a, b):\n    return a + b\n"
+    work = f"printf %s {shlex.quote(code)} > calc.py && touch test_calc.py"
+    proc = build(works(f"{work} && git add calc.py test_calc.py && git commit -qm calc"))
+    helpers.wait_ready(interrupted_run, "server")
+
+    proc.send_signal(signal.SIGTERM)
+    code, output = _finish(proc)
+
+    _assert_ready_again(world, helpers, code, output, 143)
+    is_second = interrupted_run == "second"
+    assert (helpers.folder / "second.ready").exists() == is_second
+    assert ("Running them once more" in output) == is_second
+    [comment] = world.calls("issue", "comment")
+    assert "has started working" in comment[-1]
+
+
+def test_time_limit_of_the_agent(world, helpers, build):
+    """Ending the agent's processes counts as time of the agent, so the phases still add up."""
+    toml = world.repo / "autoloop.toml"
+    toml.write_text("impl_timeout = 2\n" + toml.read_text())
+    code, output = _finish(build(works(helpers.command("agent", "deaf", "start:own-session"))))
+    assert code == 0, output
+    assert helpers.running() == []
+    assert world.labels() == {"ready", "needs-human"}
+    [row] = _history()
+    assert row["phases"]["agent"] >= 2
+    # Each of the 6 is rounded.
+    assert abs(sum(row["phases"].values()) - row["duration_seconds"]) <= 3
 
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])

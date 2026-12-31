@@ -67,7 +67,7 @@ Create the label "external" on GitHub now, and open a pull request with the rest
 | `deny-rules` | Adds the `permissions.deny` rules that `autoloop init` writes, such as `Bash(git push*)`. One that would block something in your `permissions.allow` or `permissions.ask` is left out, and both rules are named |
 | `external-label` | Creates the `external` label, and adds it to `triage_labels` if `autoloop.toml` sets that list |
 | `fork-condition` | Adds the `if:` line that skips the `review-queue` job on pull requests from forks. A job with its own `if:` is left alone |
-| `merged-pr-jobs` | Moves the `cleanup` and `auto-close-parent` jobs to `pull_request_target`, so that they also work when a pull request from a fork is merged, and keeps `review-queue` off that event. See [why this is safe](pull-requests.md#why-the-jobs-use-pull_request_target). If you edited one of these jobs, or added one that could run on that event too, it changes nothing and prints what to do |
+| `merged-pr-jobs` | Runs the `cleanup` and `auto-close-parent` jobs on `pull_request` again if v0.31.0 or v0.32.0 put them on `pull_request_target`, which GitHub blocks in public repos by default, and removes that trigger. The jobs are skipped [after a merge from a fork](pull-requests.md#after-a-merge-from-a-fork). A workflow from before v0.31.0 needs no change. If you edited one of these jobs, or have one of your own that could run on that event, it changes nothing and prints what to do |
 | `workflow-pins` | Raises older `vX.Y.Z` pins of autoloop in the cleanup workflow to the installed version, once that is released. Pins on `main`, a branch or a commit stay. If an old version is used in another form, it prints the install target to use |
 | `review-queue-job` | Prints the job to add by hand if the cleanup workflow has none |
 
@@ -100,7 +100,7 @@ Install it, then run `autoloop upgrade` in each repo. It raises the version pins
 
 - **Work that isn't AutoLoop's own is kept.** Before it removes or resets a folder, it looks for work that exists nowhere else. Such worktrees and branches stay longer than before: `autoloop prune` lists them under "Needs human review". Without worktree isolation, a build puts your edits to tracked files in the stash and prints the command that brings them back. See [What autoloop never deletes](how-it-works.md#what-autoloop-never-deletes).
 - **`autoloop fix-pr` pushes only what the run changed.** Files that git didn't track before never go in. It now stops if you have uncommitted edits, or commits on the branch that aren't on GitHub, so commit, stash or push them first. It never overwrites commits that somebody else pushed. See [Pull requests](pull-requests.md).
-- **Labels and parent issues are cleaned up after a pull request from a fork is merged, too.** For that, the two jobs now run on `pull_request_target`. See [why this is safe](pull-requests.md#why-the-jobs-use-pull_request_target). If you edited these jobs, `autoloop upgrade` leaves them alone and prints what to do.
+- **The two jobs that run after a merge moved to `pull_request_target`,** so that they also work for pull requests from forks. GitHub blocks that event in public repos by default, so they never start there. Later versions use `pull_request` again: install the newest one and run `autoloop upgrade`. See [After a merge from a fork](pull-requests.md#after-a-merge-from-a-fork).
 - **With `mutation.threshold` above 0,** the first run after each new commit on the default branch runs the tests once more, before the first build. If they fail, it only warns. See [The default branch is checked first](mutation-tests.md#the-default-branch-is-checked-first).
 
 ### v0.30.2
@@ -204,7 +204,7 @@ No manual steps. The new settings are opt-in: `[mutation] mode = "changed-lines"
 
 ### v0.21.0
 
-After reinstalling, update each repo's cleanup workflow. `autoloop init` never rewrites an existing `.github/workflows/autoloop-cleanup.yml`, so to keep the Review Queue issue current between `autoloop implement` runs, add the `review-queue` job by hand. Without it, the queue still refreshes at the end of every implement run. Copy the `on:` triggers, except `pull_request_target`, and the `review-queue` job from `WORKFLOW_TEMPLATE` in `src/autoloop/init.py`. `autoloop upgrade` adds `pull_request_target` together with the jobs that need it.
+After reinstalling, update each repo's cleanup workflow. `autoloop init` never rewrites an existing `.github/workflows/autoloop-cleanup.yml`, so to keep the Review Queue issue current between `autoloop implement` runs, add the `review-queue` job by hand. Without it, the queue still refreshes at the end of every implement run. Copy the `on:` triggers and the `review-queue` job from `WORKFLOW_TEMPLATE` in `src/autoloop/init.py`.
 
 - Add the `pull_request` types `opened`, `reopened`, `synchronize`, `edited`, `ready_for_review` and `converted_to_draft` next to `closed`, and add `workflow_dispatch`. The existing jobs keep their `merged == true` condition, so the extra types don't change what they do.
 - To refresh when CI finishes, add a `workflow_run` trigger with your CI workflow's name and `types: [completed]`.
@@ -212,5 +212,5 @@ After reinstalling, update each repo's cleanup workflow. `autoloop init` never r
 - If the repo accepts pull requests from forks, the job needs the `if:` condition below. A job copied from an earlier release doesn't have it, and `init` won't add it. GitHub gives fork pull requests a read-only token, so without the condition the job fails on every one of them. Don't run this job on `pull_request_target` or widen its `permissions:` instead: it runs for open pull requests too, which nobody has reviewed yet.
 
   ```yaml
-  if: github.event_name != 'pull_request_target' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+  if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
   ```
