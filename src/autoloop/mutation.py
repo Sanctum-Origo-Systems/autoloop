@@ -34,6 +34,7 @@ from typing import IO
 
 from autoloop.config import AutoLoopConfig, default_branch_ref
 from autoloop.mutation_copies import MutationCopyError, mutation_copies, remove_leftover_copies
+from autoloop.redact import clean_output
 from autoloop.shell import MemoryLimitExceeded, group_memory_readable, run_shell
 
 MODULE_PLACEHOLDER = "<module>"
@@ -309,6 +310,10 @@ class MutationResult:
 
     If the unmutated tests didn't pass, `test_output` is the end of their output, unchanged:
     use `redact.clean_output` before publishing it. If they failed, `hint` says how to repeat it.
+    If the memory limit stopped them, `advice` says what helps.
+
+    If they failed and then passed when run again, `flaky_tests` names the tests that failed, and
+    `flaky_output` is the end of the output of the run that failed, unchanged.
     """
 
     killed: int
@@ -323,6 +328,9 @@ class MutationResult:
     warning: str = ""
     test_output: str = field(default="", repr=False)
     hint: str = ""
+    advice: str = ""
+    flaky_tests: list[str] = field(default_factory=list)
+    flaky_output: str = field(default="", repr=False)
 
 
 def _mutant_target(repo_dir: Path, path: str) -> Path | None:
@@ -339,7 +347,7 @@ def mutation_test_command(config: AutoLoopConfig) -> str:
     return config.mutation_test_cmd or config.verify_cmd
 
 
-def _test_run_failed(
+def _run_tests(
     command: str,
     repo_dir: Path,
     timeout: int,
@@ -347,8 +355,8 @@ def _test_run_failed(
     stop: threading.Event | None = None,
     bytecode_dir: Path | None = None,
     output: IO[bytes] | None = None,
-) -> bool:
-    """Run `command` with a fresh bytecode cache. Return True on non-zero exit.
+) -> subprocess.CompletedProcess:
+    """Run `command` with a fresh bytecode cache.
 
     With `bytecode_dir`, an empty directory, the bytecode of all imported files is kept there.
     What the command prints goes to the file `output`, or is thrown away without it.
@@ -360,7 +368,7 @@ def _test_run_failed(
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": pycache}
         if bytecode_dir:
             env |= {"PYTHONDONTWRITEBYTECODE": "", "PYTHONPYCACHEPREFIX": str(bytecode_dir)}
-        result = run_shell(
+        return run_shell(
             command,
             stdout=output or subprocess.DEVNULL,
             stderr=subprocess.STDOUT if output else subprocess.DEVNULL,
@@ -370,7 +378,11 @@ def _test_run_failed(
             memory_limit=memory_limit,
             stop=stop,
         )
-    return result.returncode != 0
+
+
+def _test_run_failed(*args, **kwargs) -> bool:
+    """Call `_run_tests`. Return True on non-zero exit."""
+    return _run_tests(*args, **kwargs).returncode != 0
 
 
 class _Outcome(Enum):
@@ -427,19 +439,26 @@ class UnmutatedRun:
     """What the tests did on the unmutated code.
 
     If the tests didn't pass, `reason` says why no mutant can be scored, and `output` is the
-    end of what they printed. `hint` is set only if they failed. `warning` is set if they
-    passed but took more than half of the timeout.
+    end of what they printed. `hint` is set only if they failed, `advice` only if the memory limit
+    stopped them. `warning` is set if they passed but took more than half of the timeout.
     """
 
     reason: str = ""
     warning: str = ""
     output: str = ""
     hint: str = ""
+    advice: str = ""
 
     @property
     def failed(self) -> bool:
         """True if the tests themselves failed, not if a limit stopped them."""
         return bool(self.hint)
+
+
+MEMORY_ADVICE = (
+    "This is the memory that the whole test run uses, so the cause is not necessarily the code of "
+    "this issue. Fewer parallel test processes or a higher `mutation.memory_limit` helps."
+)
 
 
 def _repeat_hint(command: str) -> str:
@@ -472,11 +491,12 @@ def _check_unmutated_run(
     timeout_setting: str = "mutation.timeout",
 ) -> UnmutatedRun:
     """Run the tests once on the unmutated code. `timeout_setting` says where `timeout` is set."""
-    reason = hint = ""
+    reason = hint = advice = ""
     started = time.monotonic()
     with tempfile.TemporaryFile(prefix="autoloop-output-") as output:
         try:
-            if _test_run_failed(command, repo_dir, timeout, memory_limit, output=output):
+            result = _run_tests(command, repo_dir, timeout, memory_limit, output=output)
+            if result.returncode != 0:
                 reason, hint = "the unmutated tests fail", _repeat_hint(command)
         except subprocess.TimeoutExpired:
             unit = "second" if timeout == 1 else "seconds"
@@ -487,8 +507,12 @@ def _check_unmutated_run(
             reason = (
                 f"the unmutated tests use more than {memory_limit} MB (`mutation.memory_limit`)"
             )
+            advice = MEMORY_ADVICE
         if reason:
-            return UnmutatedRun(reason, output=_read_tail(output), hint=hint)
+            return UnmutatedRun(reason, output=_read_tail(output), hint=hint, advice=advice)
+    peak = getattr(result, "peak_memory_mb", 0)
+    if memory_limit > 0 and peak >= memory_limit * 0.9:
+        print(f"The unmutated tests used {peak} of {memory_limit} MB (`mutation.memory_limit`)")
     elapsed = time.monotonic() - started
     if elapsed <= timeout / 2:
         return UnmutatedRun()
@@ -497,6 +521,25 @@ def _check_unmutated_run(
         warning=f"the unmutated tests took {elapsed:.1f} seconds, more than half of "
         f"`{timeout_setting}` ({timeout}). Set `{timeout_setting}` to {suggested}."
     )
+
+
+# A line of pytest's summary. Only the part in brackets of a test's name can contain spaces.
+_FAILED_TEST = re.compile(r"^(?:FAILED|ERROR) (\S+?::[^\s\[]+(?:\[.*?\](?= - |$))?)", re.MULTILINE)
+_MAX_TEST_NAME_CHARS = 200
+UNKNOWN_TESTS = "(the output of the tests doesn't name them)"
+
+
+def find_failed_tests(output: str, repo_dir: Path) -> list[str]:
+    """Return the names of the failed tests in pytest's output, each safe to show on one line.
+
+    Returns `[UNKNOWN_TESTS]` if there are none, for example because it isn't pytest.
+    """
+    names = dict.fromkeys(_FAILED_TEST.findall(clean_output(output, repo_dir)))
+    shown = [name if name.isprintable() else ascii(name) for name in names]
+    return [
+        name if len(name) <= _MAX_TEST_NAME_CHARS else f"{name[:_MAX_TEST_NAME_CHARS]}..."
+        for name in shown
+    ] or [UNKNOWN_TESTS]
 
 
 def new_folder_timeout(config: AutoLoopConfig) -> tuple[int, str]:
@@ -782,7 +825,8 @@ def _run_parallel_part(
 def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -> MutationResult:
     """Run `mutation.test_cmd` (or `verify_cmd`) against each mutant and score the results.
 
-    The command first runs once on the unmutated code; unless it passes, no mutant runs.
+    The command first runs on the unmutated code, and once more if it fails there. Unless it
+    passes, no mutant runs.
     A non-zero exit or a run using more than `mutation.memory_limit` MB kills the mutant.
     Mutants stopped for memory are printed. A run longer than `mutation.timeout` seconds
     puts the mutant in `timed_out`: it is neither killed nor survived.
@@ -799,11 +843,14 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
     memory_limit = config.mutation_memory_limit
     budget = max(config.mutation_max_mutants, 0)
     to_run = mutants[:budget]
-    unmutated = UnmutatedRun()
+    unmutated = first_run = UnmutatedRun()
     if to_run:
-        unmutated = _check_unmutated_run(
-            mutation_test_command(config), repo_dir, config.mutation_timeout, memory_limit
-        )
+        check = (mutation_test_command(config), repo_dir, config.mutation_timeout, memory_limit)
+        unmutated = first_run = _check_unmutated_run(*check)
+        if first_run.failed:
+            print("The unmutated tests fail. Running them once more, in case a test is flaky...")
+            unmutated = _check_unmutated_run(*check)
+    is_flaky = first_run.failed and not unmutated.reason
     not_scored = unmutated.reason
     if not_scored:
         to_run = []
@@ -856,4 +903,7 @@ def run_mutants(mutants: list[Mutant], repo_dir: Path, config: AutoLoopConfig) -
         warning=unmutated.warning,
         test_output=unmutated.output,
         hint=unmutated.hint,
+        advice=unmutated.advice,
+        flaky_tests=find_failed_tests(first_run.output, repo_dir) if is_flaky else [],
+        flaky_output=first_run.output if is_flaky else "",
     )

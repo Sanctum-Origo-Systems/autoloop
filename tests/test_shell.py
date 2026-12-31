@@ -212,6 +212,12 @@ class TestMemoryLimit:
         with pytest.raises(MemoryLimitExceeded):
             run_shell(f"{children} wait", cwd=tmp_path, timeout=LONG_TIMEOUT, memory_limit=limit)
 
+    def test_result_has_the_peak(self, tmp_path):
+        kwargs = {"cwd": tmp_path, "timeout": LONG_TIMEOUT}
+        result = run_shell(_alloc_command(60, 1.5), memory_limit=1000, **kwargs)
+        assert 60 <= result.peak_memory_mb < 1000
+        assert run_shell("true", **kwargs).peak_memory_mb == 0
+
     @pytest.mark.parametrize("text", [True, False], ids=["text", "bytes"])
     @pytest.mark.parametrize("code", [0, 3])
     def test_result_under_limit_matches_unlimited_run(self, tmp_path, code, text):

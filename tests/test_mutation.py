@@ -30,7 +30,7 @@ from autoloop.mutation import (
     parse_diff_hunks,
     run_mutants,
 )
-from autoloop.shell import MemoryLimitExceeded
+from autoloop.shell import MemoryLimitExceeded, ShellResult
 
 
 def _added_file_diff(path: str, source: str) -> str:
@@ -752,24 +752,68 @@ class TestUnmutatedRun:
         assert _snapshot(repo) == before
 
     @pytest.mark.parametrize(
-        ("outcome", "message"),
+        ("outcomes", "message"),
         [
-            (FAIL, "the unmutated tests fail"),
-            (TIMEOUT, "the unmutated tests don't finish within 7 seconds (`mutation.timeout`)"),
-            (OVER_MEMORY, "the unmutated tests use more than 512 MB (`mutation.memory_limit`)"),
+            ([FAIL, FAIL], "the unmutated tests fail"),
+            ([TIMEOUT], "the unmutated tests don't finish within 7 seconds (`mutation.timeout`)"),
+            ([OVER_MEMORY], "the unmutated tests use more than 512 MB (`mutation.memory_limit`)"),
+            (
+                [FAIL, TIMEOUT],
+                "the unmutated tests don't finish within 7 seconds (`mutation.timeout`)",
+            ),
         ],
-        ids=["fails", "times-out", "over-memory"],
+        ids=["fails", "times-out", "over-memory", "fails-then-times-out"],
     )
-    def test_no_mutant_runs_unless_unmutated_tests_pass(self, repo, capsys, outcome, message):
+    def test_no_mutant_runs_unless_unmutated_tests_pass(self, repo, capsys, outcomes, message):
+        """Only tests that fail run once more (#758)."""
         cfg = AutoLoopConfig(mutation_timeout=7, mutation_memory_limit=512, mutation_threshold=80)
-        with patch("autoloop.mutation.run_shell", side_effect=[outcome]) as run:
+        with patch("autoloop.mutation.run_shell", side_effect=outcomes) as run:
             result = run_mutants(_fake_mutants(2), repo, cfg)
-        assert run.call_count == 1
+        assert run.call_count == len(outcomes)
         assert result.not_scored == message
+        assert result.flaky_tests == []
+        assert bool(result.advice) is (outcomes == [OVER_MEMORY])
         assert (result.killed, result.survived, result.timed_out) == (0, 0, [])
         assert result.kill_rate is None
         assert result.passed is False
         assert "Mutant stopped for memory" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        ("printed", "names"),
+        [
+            ("FAILED tests/a.py::test_fox - AssertionError: 1", ["tests/a.py::test_fox"]),
+            ("1 test failed: jumps over the dog", [mutation.UNKNOWN_TESTS]),
+        ],
+        ids=["pytest", "other"],
+    )
+    def test_tests_that_fail_once_run_again(self, repo, tmp_path, capsys, printed, names):
+        """#758: one flaky test threw away a finished build."""
+        marker = tmp_path / "ran-before"
+        command = f"[ -e {marker} ] || {{ touch {marker}; echo '{printed}'; exit 1; }}"
+        cfg = AutoLoopConfig(mutation_test_cmd=command, mutation_threshold=80)
+        result = run_mutants(_fake_mutants(2), repo, cfg)
+        assert (result.not_scored, result.survived) == ("", 2)
+        assert (result.test_output, result.hint) == ("", "")
+        assert result.flaky_tests == names
+        assert result.flaky_output == printed
+        assert "Running them once more" in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        ("peak", "message"),
+        [
+            (3686, ""),
+            (3687, "The unmutated tests used 3687 of 4096 MB (`mutation.memory_limit`)\n"),
+        ],
+    )
+    def test_says_when_the_memory_is_close_to_the_limit(self, repo, capsys, peak, message):
+        def run(command, **kwargs):
+            result = ShellResult(command, 0)
+            result.peak_memory_mb = peak
+            return result
+
+        with patch("autoloop.mutation.run_shell", side_effect=run):
+            run_mutants(_fake_mutants(1), repo, AutoLoopConfig(mutation_memory_limit=4096))
+        assert capsys.readouterr().out == message
 
     def test_same_limits_as_a_mutant(self, repo):
         cfg = AutoLoopConfig(mutation_timeout=7, mutation_memory_limit=512)
@@ -930,6 +974,43 @@ class TestCheckUnmutatedTests:
         flag, folder = mutation.check_unmutated_tests(repo, cfg).output.split()
         assert flag == "1"
         assert "autoloop-pycache-" in folder
+
+
+class TestFindFailedTests:
+    @pytest.mark.parametrize(
+        ("output", "names"),
+        [
+            (
+                "FAILED a.py::TestFox::test_jump - assert b::c\nERROR a.py::test_dog",
+                ["a.py::TestFox::test_jump", "a.py::test_dog"],
+            ),
+            (
+                "FAILED a.py::test_fox[quick - brown [fox]] - assert [1] == [2]",
+                ["a.py::test_fox[quick - brown [fox]]"],
+            ),
+            (
+                "\x1b[31mFAILED\x1b[0m a.py::\x1b[1mtest_fox\x1b[0m - no\n"
+                "FAILED a.py::test_fox - no",
+                ["a.py::test_fox"],
+            ),
+            ("FAILED a.py::test_fox[\u202eüber]", ["'a.py::test_fox[\\u202e\\xfcber]'"]),
+            ("ERROR a.py - ImportError: b::c", [mutation.UNKNOWN_TESTS]),
+            ("a.py::test_fox FAILED", [mutation.UNKNOWN_TESTS]),
+            ("", [mutation.UNKNOWN_TESTS]),
+        ],
+        ids=["summary", "parameters", "colors", "unprintable", "module", "not-summary", "empty"],
+    )
+    def test_names(self, tmp_path, output, names):
+        assert mutation.find_failed_tests(output, tmp_path) == names
+
+    def test_long_name_is_cut(self, tmp_path):
+        [name] = mutation.find_failed_tests(f"FAILED a.py::test_{'x' * 5000}", tmp_path)
+        assert len(name) == mutation._MAX_TEST_NAME_CHARS + 3
+
+    def test_name_shows_no_secret(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("EXAMPLE_API_KEY", "quick-brown-fox")
+        output = f"FAILED {tmp_path}/a.py::test_login[quick-brown-fox]"
+        assert mutation.find_failed_tests(output, tmp_path) == ["./a.py::test_login[***]"]
 
 
 class TestTestRunFailed:

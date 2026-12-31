@@ -39,8 +39,21 @@ For each issue, autoloop:
 3. Runs your `verify_cmd` and lint checks
 4. Reviews the implementation for quality
 5. Retries on failure (up to `max_retries`)
-6. Opens a PR with run stats (duration, cost, tokens)
+6. Opens a PR with run stats (duration, [time of each phase](#where-the-time-goes), cost, tokens)
 7. Rebuilds the [Review Queue issue](review-queue.md), whether or not a PR was opened
+
+### Where the time goes
+
+At the end of a build, also of a failed one, the log shows how long each phase took. All attempts are added up:
+
+- **agent:** Claude implements the changes
+- **tests:** your `verify_cmd` and lint checks
+- **mutation check:** the tests run without the implementation, and with [mutants](mutation-tests.md) if you turned them on
+- **review:** Claude reviews the implementation
+- **push:** the branch is pushed
+- **other:** everything else, such as comments on GitHub
+
+Together they are the duration. What happens after the PR is opened, such as `--auto-fix` rounds or waiting for CI, isn't part of it. The PR shows the times up to the push, and `run_history.jsonl` keeps them under `phases`.
 
 ### If a build fails
 
