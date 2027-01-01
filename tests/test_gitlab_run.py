@@ -230,6 +230,19 @@ def test_run_ends_if_the_login_does_not_come_back(server, repo, start):
     assert len(server.claude()) == 2
 
 
+def test_run_leaves_an_issue_alone_that_turns_confidential(server, repo, start):
+    (server.folder / "turn-confidential").touch()
+    proc = start()
+    server.wait_for(lambda: server.state["issues"]["2"].get("confidential"))
+    (server.folder / "turn-confidential").unlink()
+    _wait_label(server, 4, "in-review")
+    assert server.state["issues"]["2"]["labels"] == ["ready"]
+    _merge(server, 3)
+    code, reason, out = _end(proc, repo)
+    assert (code, reason) == (0, "nothing left"), out
+    assert "Issue #2 is confidential" in out
+
+
 def test_run_checks_the_push_before_it_pays_for_an_agent(server, repo, start):
     _git(repo, "remote", "set-url", "--push", "origin", str(repo / "nowhere"))
     code, reason, _ = _end(start(), repo)

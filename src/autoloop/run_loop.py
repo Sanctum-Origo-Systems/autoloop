@@ -357,7 +357,12 @@ class _Run:
         """Label the issues of stopped builds, in case GitHub couldn't be reached right then."""
         for number in sorted(self.unsettled):
             fields = ["--repo", self.cfg.repo, "--json", "labels"]
-            issue = _gh_json(f"Issue #{number}", "issue", "view", str(number), *fields)
+            try:
+                issue = _gh_json(f"Issue #{number}", "issue", "view", str(number), *fields)
+            except SystemicError as exc:
+                if "is confidential on GitLab" not in str(exc):
+                    raise
+                issue = {"labels": []}  # it turned confidential during the build: left alone
             if "in-progress" in _names(issue):
                 has_pr = number in _list_own_prs(self.cfg)
                 labels = ("--remove-label", "in-progress", "--add-label", "in-review")
