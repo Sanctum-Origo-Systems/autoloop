@@ -74,6 +74,9 @@ def is_on_gitlab(folder: Path) -> bool:
 
 def read_origin(folder: Path) -> tuple[str, str]:
     """Return the host and the path of `origin`, such as gitlab.com and group/name, or "" twice."""
+    folder = folder.resolve()
+    if not any((parent / ".git").exists() for parent in (folder, *folder.parents)):
+        return "", ""  # no repo, so there is nothing to ask git
     try:
         command = ["git", "remote", "get-url", "origin"]
         result = subprocess.run(command, cwd=folder, capture_output=True, text=True)
