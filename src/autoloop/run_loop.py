@@ -24,6 +24,7 @@ from pathlib import Path
 
 import autoloop.implement_issue as impl
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_branch_name
+from autoloop.gitlab import GitLabError, _project, ask, check_before_run
 from autoloop.interrupt import Interrupted, exit_on_signals, first_ctrl_c, signals_held
 from autoloop.redact import clean_output
 from autoloop.review_queue import parse_dependency_numbers
@@ -213,7 +214,8 @@ def _read_dependency(number: int, cfg: AutoLoopConfig) -> tuple[str, str]:
         return "open", f"#{number}{_person_note(_names(issue))}"
     if (issue.get("state_reason") or "").lower() == "completed":  # as in `dependencies_met`
         return "met", ""
-    return "dead", f"#{number}, which is closed, but not as completed"
+    how = "not by a merge" if cfg.forge == "gitlab" else "not as completed"
+    return "dead", f"#{number}, which is closed, but {how}"
 
 
 def look_for_work(
@@ -354,15 +356,29 @@ class _Run:
     def settle(self) -> None:
         """Label the issues of stopped builds, in case GitHub couldn't be reached right then."""
         for number in sorted(self.unsettled):
-            fields = ["--repo", self.cfg.repo, "--json", "labels"]
-            issue = _gh_json(f"Issue #{number}", "issue", "view", str(number), *fields)
-            if "in-progress" in _names(issue):
+            if "in-progress" in self.read_labels(number):
                 has_pr = number in _list_own_prs(self.cfg)
                 labels = ("--remove-label", "in-progress", "--add-label", "in-review")
                 labels = labels if has_pr else impl.BACK_TO_READY
                 if not impl.change_labels(number, *labels, timeout=GITHUB_SECONDS):
                     raise SystemicError(f"The labels of #{number} couldn't be changed")
             self.unsettled.remove(number)
+
+    def read_labels(self, number: int) -> set[str]:
+        """Return the labels of an issue that was built, or none if it has been deleted."""
+        if self.cfg.forge != "gitlab":
+            fields = ["--repo", self.cfg.repo, "--json", "labels"]
+            return _names(_gh_json(f"Issue #{number}", "issue", "view", str(number), *fields))
+        # Without `gh`, for which an issue that turned confidential during the build isn't there.
+        try:
+            return set(ask(f"{_project(self.cfg.repo)}/issues/{number}")["labels"])
+        except GitLabError as exc:
+            if exc.status != 404:
+                raise SystemicError(f"Issue #{number} couldn't be read: {exc}") from exc
+        # It looks the same if the login may not see it any more. Then this raises SystemicError.
+        check_before_run("run", self.cfg.repo, self.ctx.repo_dir)
+        print(f"  #{number} doesn't exist any more.")
+        return set()
 
     def before_build(self, number: int) -> bool:
         self.set_issues({**self.issues, number: _now()})  # first: see `request_stop`
@@ -379,6 +395,8 @@ class _Run:
 
         With several, it waits for all of them, so that nothing is tidied up during a build.
         """
+        if self.cfg.forge == "gitlab":
+            check_before_run("run", self.cfg.repo, self.ctx.repo_dir)
         fetch = ["git", "fetch", "origin", default_branch_name(self.cfg)]
         fetched = run_command(fetch, cwd=self.ctx.repo_dir, capture_output=True, text=True)
         impl.stop_if_failed(fetched, "The default branch couldn't be fetched")

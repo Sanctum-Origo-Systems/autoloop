@@ -35,7 +35,7 @@ Any size. Triage estimates the source lines a change needs, without its tests an
 
 ## Put issues in order
 
-Add a `Depends on:` line to the issue body, e.g. `Depends on: #12, #15`. Write it as plain text: a line in a code block or inline code is treated as an example and ignored. Implement skips the issue until every listed issue is closed as completed. [`autoloop run`](how-it-works.md#build-until-nothing-is-left) waits for that and then builds it. If a dependency's state can't be read, the issue counts as blocked. A hand-written PR can carry the same line in its body, and the [Review Queue](review-queue.md) lists it as `blocked` until the dependency closes.
+Add a `Depends on:` line to the issue body, e.g. `Depends on: #12, #15`. Write it as plain text: a line in a code block or inline code is treated as an example and ignored. Implement skips the issue until every listed issue is closed as completed. On GitLab, that means [closed by a merge](how-it-works.md#on-gitlab). [`autoloop run`](how-it-works.md#build-until-nothing-is-left) waits for that and then builds it. If a dependency's state can't be read, the issue counts as blocked. A hand-written PR can carry the same line in its body, and the [Review Queue](review-queue.md) lists it as `blocked` until the dependency closes.
 
 ## Point to a spec in the repo
 
