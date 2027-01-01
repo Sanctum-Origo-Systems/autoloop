@@ -21,7 +21,10 @@ import tempfile
 from pathlib import Path
 
 from autoloop import gitlab
+from autoloop.interrupt import exit_on_signals
+from autoloop.shell import run_command
 
+SERVER = f"https://{gitlab.HOST}"
 MARK = "autoloop-test-project"
 ISSUE_LABEL = "autoloop-round"
 # GitLab would obey such a line. The title is in the description of the merge request.
@@ -114,7 +117,8 @@ class Round:
         self.number = 0
 
     def run(self, *command: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
-        result = subprocess.run(command, cwd=cwd, env=self.env, capture_output=True, text=True)
+        # A signal ends the build too, and then `main` cleans up.
+        result = run_command(list(command), cwd=cwd, env=self.env, capture_output=True, text=True)
         self.output += [result.stdout, result.stderr]
         return result
 
@@ -144,7 +148,7 @@ class Round:
 
     def prepare(self) -> None:
         """Clone the project, and get the issue ready."""
-        url = f"https://{gitlab.HOST}/{self.repo}.git"
+        url = f"{SERVER}/{self.repo}.git"
         self.check("git can clone", self.run("git", "clone", "-q", url, self.clone).returncode == 0)
         config = CONFIG.format(repo=self.repo, branch=self.branch)
         (self.clone / "autoloop.toml").write_text(config)
@@ -153,6 +157,7 @@ class Round:
         fields = {"title": TITLE, "description": body, "labels": labels}
         if issues := self.list_issues():
             self.number = issues[0]["iid"]
+            self.close_mrs()  # of a round that was killed
             if issues[0]["state"] == "closed":
                 fields["state_event"] = "reopen"
             gitlab.ask(f"{self.path}/issues/{self.number}", "PUT", fields)
@@ -189,18 +194,22 @@ class Round:
         out = self.autoloop("status")
         self.check("the status has the merge request", f"/merge_requests/{mr_number}\n" in out)
 
+    def close_mrs(self) -> None:
+        for mr in self.list_open_mrs():
+            path = f"{self.path}/merge_requests/{mr['iid']}"
+            gitlab.ask(path, "PUT", {"state_event": "close"})
+
     def clean_up(self) -> None:
         """Close what this round has opened."""
         if not self.number:
             return
-        for mr in self.list_open_mrs():
-            path = f"{self.path}/merge_requests/{mr['iid']}"
-            gitlab.ask(path, "PUT", {"state_event": "close"})
+        self.close_mrs()
         fields = {"state_event": "close", "labels": ISSUE_LABEL}
         gitlab.ask(f"{self.path}/issues/{self.number}", "PUT", fields)
         print(f"ok: issue #{self.number} and its merge requests are closed")
 
 
+@exit_on_signals()
 def main() -> int:
     repo, token = os.environ.get("GITLAB_TEST_PROJECT"), os.environ.get("GITLAB_TOKEN")
     if not repo or not token:

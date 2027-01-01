@@ -216,7 +216,7 @@ def build_parser():
         "--depth",
         choices=REVIEW_DEPTHS,
         default=None,
-        help="Override review.depth: 'attack' also tries to break a risky PR",
+        help="Override review.depth: 'attack' also tries to break the PR, whether it is risky or not",
     )
     review_output = review_parser.add_mutually_exclusive_group()
     review_output.add_argument("--json", action="store_true", help="Output JSON result to stdout")
@@ -498,7 +498,8 @@ def main():
                     checkout_branch(branch_name, repo_dir)
                 except (json.JSONDecodeError, KeyError):
                     pass
-        result = review_pr(args.pr_number, cfg, repo_dir=repo_dir, ctx=ctx)
+        must_attack = args.depth == "attack"
+        result = review_pr(args.pr_number, cfg, repo_dir=repo_dir, ctx=ctx, must_attack=must_attack)
         if args.json:
             json.dump(result, sys.stdout)
             print()
@@ -680,7 +681,14 @@ def _refuse_outside_pr(cfg, pr_number: int) -> None:
         sys.exit(1)
 
 
-def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | None = None):
+def review_pr(
+    pr_number,
+    cfg,
+    repo_dir: Path | None = None,
+    ctx: RepoContext | None = None,
+    *,
+    must_attack: bool = False,
+):
     """Review a PR: checkout, run mutation gate + semantic review, post findings.
 
     Never merges. Applies needs-human label on failure.
@@ -688,7 +696,9 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
     Review rows are logged to ctx.data_dir; ctx is the main checkout's context, so
     pass it explicitly when repo_dir is a worktree.
     Returns a dict with keys: success, cost_usd, input_tokens, output_tokens,
-    cache_read_tokens, cache_creation_tokens, findings (the reviewer's parsed issues).
+    cache_read_tokens, cache_creation_tokens, findings (the reviewer's parsed issues), and
+    attack (its result) if review.depth is "attack" and the review itself passed.
+    With must_attack, a change without a recognized risk is attacked too.
     Raises SystemicError, and leaves the PR alone, if there is no review because Claude or GitHub
     can't be reached.
     """
@@ -944,12 +954,12 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
         calls = [result]
         attack = None
         if success and cfg.review_depth == "attack":
-            from autoloop.attack import LABEL, NOT_NEEDED, attack_pr, describe_attack
+            from autoloop.attack import NOT_ATTACKED, NOT_NEEDED, attack_pr, describe_attack
 
             attack_calls = []
             attack_start = time.time()
             try:
-                outcome = attack_pr(pr_number, cfg, cwd, ctx, attack_calls)
+                outcome = attack_pr(pr_number, cfg, cwd, ctx, attack_calls, must_attack=must_attack)
             except SystemicError as exc:
                 stop(str(exc), sum(call.cost_usd for call in calls + attack_calls))
             elapsed = time.time() - start_time
@@ -957,10 +967,15 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             attack = describe_attack([outcome.result], attack_calls, time.time() - attack_start)
             success = outcome.is_ok
             review_findings += [str(finding) for finding in outcome.findings]
-            if outcome.result == NOT_NEEDED:
-                note = f"no risk recognized. To run it anyway, add the label {LABEL}."
+            if outcome.result != NOT_NEEDED:
+                earlier = "" if attack_calls else ", by an earlier attack on the same change"
+                note = f"{outcome.result}{earlier}. See the comments of the pull request."
+            elif must_attack:
+                success = False
+                note = "not attacked, because the pull request changes nothing."
             else:
-                note = f"{outcome.result}. See the comments of the pull request."
+                command = f"autoloop review-pr {pr_number} --depth attack"
+                note = f"{NOT_ATTACKED}. To attack it anyway, run `{command}`."
             print(f"Attack review: {note}", file=sys.stderr)
 
         totals = {
@@ -1002,6 +1017,7 @@ def review_pr(pr_number, cfg, repo_dir: Path | None = None, ctx: RepoContext | N
             "success": success,
             **totals,
             "findings": review_findings,
+            **({"attack": attack["results"][-1]} if attack else {}),
         }
     finally:
         subprocess.run(

@@ -120,6 +120,19 @@ brief = """
 - Is anything lost or changed that the change doesn't mention?
 """
 
+# No `paths` or `code`: used if a person asks for an attack, and no risk is recognized.
+[general]
+title = "any change"
+brief = """
+- What do the functions that the change calls do? Do they delete, overwrite, publish or start \
+something?
+- Kill it at every step, and run two at once. Is the stored data still complete, and does \
+everything in it agree? Is something back that was deleted?
+- Use empty, huge, odd and old input.
+- Does it report success although something failed?
+- Does what uses the changed code still work as before?
+"""
+
 # No `paths` or `code`: used for a pull request that changes only tests and has the label.
 [tests-only]
 title = "changing only tests"

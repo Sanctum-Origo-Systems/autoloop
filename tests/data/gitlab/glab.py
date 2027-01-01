@@ -47,6 +47,18 @@ def matches(item, query):
     )
 
 
+def change(item, data):
+    def names(key):
+        return set(filter(None, data.get(key, "").split(",")))
+
+    labels = names("labels") if "labels" in data else set(item["labels"])
+    item["labels"] = sorted((labels | names("add_labels")) - names("remove_labels"))
+    states = {"close": "closed", "reopen": "opened"}
+    item["state"] = states.get(data.get("state_event"), item["state"])
+    item |= {key: data[key] for key in ("title", "description") if key in data}
+    return item
+
+
 def answer(state, method, path, query, data):
     if not path.startswith(f"{PROJECT}/"):
         return state["others"][path]
@@ -69,6 +81,10 @@ def answer(state, method, path, query, data):
             return [item for item in items.values() if matches(item, query)]
         if data.get("target_project_id") == 0:
             fail(404, {"message": "404 Not found"}, "404 Not found (HTTP 404)")
+        if kind == "issues":
+            number = str(max(map(int, items)) + 1)
+            items[number] = {**items["2"], "iid": int(number), "state": "opened"}
+            return change(items[number], data)
         for number, mr in items.items():
             if mr["source_branch"] == data["source_branch"] and mr["state"] == "opened":
                 text = (
@@ -93,10 +109,7 @@ def answer(state, method, path, query, data):
         return notes
     if what:
         return item[what[0]]
-    if method == "PUT":
-        labels = set(item["labels"]) | set(filter(None, data.get("add_labels", "").split(",")))
-        item["labels"] = sorted(labels - set(data.get("remove_labels", "").split(",")))
-    return item
+    return change(item, data) if method == "PUT" else item
 
 
 def main(args):
