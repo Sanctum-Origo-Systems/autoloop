@@ -115,4 +115,31 @@ Implement runs pass `origin/main:.claude/settings.json` to `claude -p` via `--se
 
 Each check reports pass or fail with a fix suggestion. Exit code 0 if all pass, 1 if any fail. Run this once after merging the setup pull request and again if implementations start failing unexpectedly.
 
+### Doctor for a project on GitLab
+
+With [`forge = "gitlab"`](settings.md#repo-and-commands), doctor checks these things in place of `gh`:
+
+- `glab`, GitLab's command line tool, is installed, in version 1.33 or newer
+- the login works, and the project can be reached
+- the login has the permissions below. To find out, doctor asks for issues and merge requests with the number 0, which never exist, so nothing is changed
+- `git fetch` and `git push` work. Both are dry runs: no branch is created
+- the labels that builds use are there
+- `autoloop.toml` has no setting that doesn't work with GitLab yet
+
+Log in with `glab auth login --hostname gitlab.com`, or put a token in the variable `GITLAB_TOKEN`, which comes first. A fine-grained token needs these permissions for the project:
+
+| Resource | Permissions |
+|---|---|
+| Project | Read |
+| Work Item | Read, Create, Update |
+| Merge Request | Read, Create, Update |
+| Branch, Label, Pipeline | Read |
+| Code | Download, Push. Only if git uses HTTPS and not SSH |
+
+Another personal token needs the scope `api`, and `write_repository` for git over HTTPS.
+
+Doctor says what it can't find out: when the login expires, whether rules of the project refuse a push to a branch named `autoloop/…`, and in a public project, whether the token may read what others can't see. No part of a token is shown.
+
+`implement` checks the login, the permissions and the push once itself, before each run, and `review-pr` checks the login. If something is wrong, the run stops with the reason and exit code 1. No agent is started, and no label is changed.
+
 Next: [write your first issue](writing-issues.md).

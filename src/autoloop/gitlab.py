@@ -31,9 +31,9 @@ from urllib.parse import quote, urlencode
 from autoloop.config import AutoLoopConfig, SystemicError
 from autoloop.redact import clean_output
 from autoloop.review_queue import parse_closes_number
-from autoloop.shell import _end_tree
+from autoloop.shell import _end_tree, run_command
 
-COMMANDS = ("implement", "review-pr", "prune", "status")
+COMMANDS = ("doctor", "implement", "review-pr", "prune", "status")
 HOST = "gitlab.com"
 # Where `glab` finds a login in the environment.
 LOGINS = ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN")
@@ -41,10 +41,16 @@ PAGE = 100  # GitLab's maximum
 # After a push, GitLab updates the merge request in the background.
 SETTLE_SECONDS = 60
 PARALLEL_CALLS = 8
+ANSWER_SECONDS = 60  # GitLab itself gives up then
+GIT_SECONDS = 120  # git may ask for the passphrase of a key
 
 
 class GitLabError(Exception):
-    """Why there is no answer. The message ends with `(HTTP <code>)` if GitLab gave one."""
+    """Why there is no answer. *status* is the HTTP status, or 0 if there was no such answer."""
+
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
 
 
 # --- In autoloop's own process ---
@@ -144,7 +150,7 @@ def _translate(command: object, env: Mapping[str, str]) -> tuple[object, Mapping
         return [*command[:2], *rules, *command[2:]] if has_options else command, _agent_env(env)
     if _asks_server(command):
         return _without_hooks(command), env
-    is_own = command[0] in ("autoloop", sys.executable)
+    is_own = command[0] in ("autoloop", "glab", sys.executable)
     return command, env if is_own else without_logins(env)
 
 
@@ -200,19 +206,31 @@ def as_typed(command: list[str], forge: str) -> str:
 # --- Asking GitLab ---
 
 
-def _reason(result: subprocess.CompletedProcess) -> str:
-    """Say why `glab api` failed. GitLab's reason is in stdout, and the status in stderr."""
-    # glab leaves the status out if the reason is a list, as when a merge request exists already.
-    status = re.search(r"HTTP \d{3}", result.stderr)
-    if not result.stdout.strip() and not status:
-        return "GitLab can't be reached: " + " ".join(clean_output(result.stderr).split())
+def _split(output: str) -> tuple[int, dict[str, str], str]:
+    """Return the status, the headers and the body of what `glab api --include` printed."""
+    status = re.match(r"HTTP/\S+ (\d{3})", output)
+    if not status:
+        return 0, {}, output
+    head, _, body = output.partition("\n\n")
+    lines = (line.partition(":") for line in head.lower().split("\n")[1:])
+    return int(status[1]), {name: value.strip() for name, _, value in lines}, body
+
+
+def _failure(result: subprocess.CompletedProcess) -> GitLabError:
+    """Return why `glab api` failed. GitLab's reason is in stdout, and glab's own in stderr."""
+    status, _, body = _split(result.stdout)
+    if not status:
+        reason = " ".join(clean_output(result.stderr).split())
+        if 'oauth2: "' in reason:  # GitLab's answer when glab wanted to renew the login
+            return GitLabError(f"GitLab didn't renew the login: {reason}", 401)
+        return GitLabError(f"GitLab can't be reached: {reason}")
     try:
-        answer = json.loads(result.stdout)
+        answer = json.loads(body)
         text = answer.get("error_description") or answer.get("message") or answer["error"]
         text = text if isinstance(text, str) else json.dumps(text)
     except (ValueError, AttributeError, KeyError):
-        text = _shorten(result.stdout)
-    return " ".join(f"GitLab: {clean_output(text)}".split()) + (f" ({status[0]})" if status else "")
+        text = _shorten(body)
+    return GitLabError(" ".join(f"GitLab: {clean_output(text)} (HTTP {status})".split()), status)
 
 
 def _shorten(text: str) -> str:
@@ -220,9 +238,12 @@ def _shorten(text: str) -> str:
     return " ".join(clean_output(text).split())[:200] or "it is empty"
 
 
-def _glab(path: str, method: str = "GET", data: dict | None = None) -> str:
+def _glab(
+    path: str, method: str = "GET", data: dict | None = None, kind: str = "application/json"
+) -> str:
+    """Return GitLab's answer. Raises GitLabError if there is none of this *kind*."""
     # Without --hostname, glab takes the host from the current folder, which can be any.
-    command = ["glab", "api", "--hostname", HOST, "--method", method, path]
+    command = ["glab", "api", "--hostname", HOST, "--include", "--method", method, path]
     if data is not None:
         command += ["--header", "Content-Type: application/json", "--input", "-"]
     try:
@@ -233,12 +254,22 @@ def _glab(path: str, method: str = "GET", data: dict | None = None) -> str:
             capture_output=True,
             encoding="utf-8",
             errors="replace",
+            timeout=ANSWER_SECONDS,
         )
     except OSError as exc:
         raise GitLabError(f"glab, GitLab's command line tool, couldn't be started: {exc}") from exc
-    if result.returncode != 0:
-        raise GitLabError(_reason(result))
-    return result.stdout
+    except subprocess.TimeoutExpired as exc:
+        raise GitLabError(f"GitLab didn't answer within {ANSWER_SECONDS} seconds") from exc
+    status, headers, body = _split(result.stdout)
+    # An old glab ends with 0 even if GitLab refused.
+    if result.returncode != 0 or status >= 300:
+        raise _failure(result)
+    # glab follows a redirect to any server, such as one where people sign in. GitLab's own
+    # answers have headers such as `X-Gitlab-Meta`.
+    is_from_gitlab = any("gitlab" in name for name in headers)
+    if not is_from_gitlab or headers.get("content-type", "").split(";")[0].strip() != kind:
+        raise GitLabError(f"This isn't GitLab's answer, but maybe a login page: {_shorten(body)}")
+    return body
 
 
 def ask(path: str, method: str = "GET", data: dict | None = None) -> dict | list:
@@ -287,6 +318,160 @@ def _read_mr(repo: str, number: str, *, settled: bool = False) -> dict:
         if time.monotonic() > end:
             raise GitLabError(f"GitLab still hasn't added the last push to !{number}")
         time.sleep(1)
+
+
+# --- Before a run, and for doctor ---
+
+
+def _advice(exc: GitLabError, repo: str) -> str:
+    """Return what to do about a login that doesn't work."""
+    if isinstance(exc.__cause__, OSError):
+        return "Install it: https://gitlab.com/gitlab-org/cli#installation"
+    if exc.status == 401:
+        login = f"`glab auth login --hostname {HOST}`"
+        # glab takes the first one of these that is set, before a login of its own.
+        if name := next((name for name in LOGINS[:3] if os.environ.get(name)), None):
+            return f"Put a valid token in the variable {name}, or unset it and run {login}."
+        return f"Log in with {login}."
+    if exc.status == 403:
+        return f"The token lacks {_named_in(exc) or 'a permission'}. {_NEW_TOKEN}"
+    if exc.status:
+        return "Try again later."
+    return f"Check the network, and what `glab api {_project(repo)}` says."
+
+
+_NEW_TOKEN = "Create one that also has this for the project, and log in with it."
+
+
+def _named_in(exc: GitLabError) -> str:
+    """Return what the token lacks, if GitLab says so."""
+    if "higher privileges than provided" in str(exc):  # a token without single permissions
+        return "the scope `api`"
+    name = re.search(r"permissions?: \[(.+?)\]", str(exc))
+    return name[1] if name else ""
+
+
+def check_login(repo: str) -> None:
+    """Raise GitLabError, with what to do, unless the login works and the project can be reached.
+
+    This is one question, and a second one only if something is wrong.
+    """
+    try:
+        project = ask(_project(repo))
+        if not isinstance(project, dict):
+            raise GitLabError("GitLab's answer is not a project")
+    except GitLabError as exc:
+        if exc.status != 404:
+            raise GitLabError(f"{exc}. {_advice(exc, repo)}", exc.status) from exc
+        problem = f"{HOST} has no project {repo}, or the login may not see it. Check `repo` in "
+        problem += "autoloop.toml, and which projects the token is for."
+    else:
+        # Everybody can see a public project, but only an account has permissions there.
+        if "permissions" in project:
+            path = clean_output(project.get("path_with_namespace") or "")
+            if path.lower() != repo.lower():  # changes don't work with the old address
+                raise GitLabError(f"{repo} is now {path}. Change `repo` in autoloop.toml.")
+            return
+        problem = f"The login may not read {repo}. A token has to be for this project, and to "
+        problem += "have the permission Project: Read."
+    # Without a login, GitLab gives the same answers.
+    try:
+        ask("user")
+    except GitLabError as exc:
+        if exc.status != 403:  # that is a login whose token may not ask this
+            raise GitLabError(f"{exc}. {_advice(exc, repo)}", exc.status) from exc
+    raise GitLabError(problem)
+
+
+# How to find out whether a token has a permission without changing anything: nothing has the
+# number 0, and GitLab looks at the permission first. So the answer is 403 or 404.
+_LABEL = {"add_labels": "ready"}
+_NOWHERE = {"source_branch": "0", "target_branch": "0", "title": "0", "target_project_id": 0}
+_PERMISSIONS = {
+    "Work Item: Read": ("GET", "issues/0", None),
+    "Work Item: Create": ("POST", "issues/0/notes", {"body": "0"}),
+    "Work Item: Update": ("PUT", "issues/0", _LABEL),
+    "Merge Request: Read": ("GET", "merge_requests/0", None),
+    "Merge Request: Create": ("POST", "merge_requests", _NOWHERE),
+    "Merge Request: Update": ("PUT", "merge_requests/0", _LABEL),
+    "Branch: Read": ("GET", "repository/branches/0", None),
+}
+_GIT = {"fetch": "Code: Download", "push": "Code: Push"}
+# Only `autoloop status` needs this.
+_FOR_STATUS = {"Pipeline: Read": ("GET", "pipelines/0/jobs", None)}
+NEEDED = ("Project: Read", *_PERMISSIONS, *_FOR_STATUS, "Label: Read", *_GIT.values())
+
+
+def check_permissions(repo: str, *, for_status: bool = False) -> list[str]:
+    """Return which permissions couldn't be checked. Raises GitLabError if the login lacks some."""
+
+    def find_problem(question: tuple[str, str, dict | None]) -> GitLabError | None:
+        method, path, data = question
+        try:
+            ask(f"{_project(repo)}/{path}", method, data)
+        except GitLabError as exc:
+            return exc if exc.status != 404 else None
+        return GitLabError("GitLab has something with the number 0")
+
+    questions = _PERMISSIONS | (_FOR_STATUS if for_status else {})
+    with ThreadPoolExecutor(PARALLEL_CALLS) as pool:
+        problems = dict(zip(questions, pool.map(find_problem, questions.values()), strict=True))
+    lacking = {
+        name: _named_in(exc) or f"{name} ({exc})"
+        for name, exc in problems.items()
+        if exc and exc.status in (401, 403)
+    }
+    if lacking:
+        names = ", ".join(dict.fromkeys(lacking.values()))
+        raise GitLabError(f"The token lacks {names}. {_NEW_TOKEN}", 403)
+    return [f"{name} ({exc})" for name, exc in problems.items() if exc]
+
+
+def try_git(folder: Path, *command: str) -> None:
+    """Run a git command that asks `origin`. Raises GitLabError, with what to do, if it fails."""
+    name = f"`git {command[0]}`"
+    try:
+        # It may ask for a password in the terminal, as the push of a build may.
+        result = run_command(
+            ["git", "-C", str(folder), *command],
+            own_session=False,
+            timeout=GIT_SECONDS,
+            capture_output=True,
+            text=True,
+            errors="replace",
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GitLabError(
+            f"{name} didn't end within {GIT_SECONDS} seconds. Try it by hand."
+        ) from exc
+    if result.returncode != 0:
+        raise GitLabError(
+            f"{name} doesn't work: {' '.join(clean_output(result.stderr).split())[-600:]} "
+            f"Over HTTPS, git needs a login that has the permission {_GIT[command[0]]}: "
+            f"`glab auth login --hostname {HOST}` can set that up. Over SSH, it needs a key that "
+            "your account has."
+        )
+
+
+def try_push(folder: Path) -> None:
+    """Raise GitLabError, with what to do, if git can't push to a branch of autoloop.
+
+    With --dry-run, git only asks the server what is there and whether it may push.
+    """
+    target = "HEAD:refs/heads/autoloop/doctor-check"
+    try_git(folder, "push", "--dry-run", "--no-verify", "origin", target)
+
+
+def check_before_run(command: str, repo: str, folder: Path) -> None:
+    """Raise SystemicError if the login won't do, before an agent is paid for or a label changes."""
+    try:
+        check_login(repo)
+        if command == "implement":
+            check_permissions(repo)  # what it can't find out is no reason to stop
+            try_push(folder)
+    except GitLabError as exc:
+        end = "Nothing was started, and no label was changed."
+        raise SystemicError(f"{exc} {end}") from exc
 
 
 # --- In the form of gh ---
@@ -503,8 +688,11 @@ def _diff(options: dict, number: str) -> str:
     path = f"{_project(repo)}/merge_requests/{number}"
     if "name-only" in options:
         return "\n".join(_changed_files(path))
-    diff = _glab(f"{path}/raw_diffs")
-    if not diff.startswith("diff --git "):  # or the reviewer would get a login page, or nothing
+    try:
+        diff = _glab(f"{path}/raw_diffs", kind="text/plain")
+    except GitLabError as exc:
+        raise GitLabError(f"GitLab gave no diff for !{number}: {exc}", exc.status) from exc
+    if not diff.startswith("diff --git "):  # or the reviewer would find nothing wrong with it
         raise GitLabError(f"GitLab gave no diff for !{number}: {_shorten(diff)}")
     return diff
 

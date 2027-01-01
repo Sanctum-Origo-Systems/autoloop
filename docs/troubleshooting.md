@@ -15,6 +15,7 @@
 | `review-pr` or `fix-pr` can't check out the branch | You probably have it checked out yourself. Switch to another branch in your folder, then try again |
 | The build is stopped at the time limit | Raise `impl_timeout`, or `test_timeout` if your tests are the slow part. See [Models and time limits](settings.md#models-and-time-limits) |
 | `Warning: the tests fail on main ... before any change` | The tests fail in a build's folder under the mutation settings, before an agent changes anything. The builds still run. Look at the test output in the log: if tests are broken, repeat the run with the command there and fix them on the default branch. If something is missing that the agent sets up, or the project has no tests yet, you can ignore the warning. See [The default branch is checked first](mutation-tests.md#the-default-branch-is-checked-first) |
+| `Run stopped: GitLab: 401 Unauthorized`, or `The token lacks …` | Log in to GitLab again, or create a token with [the permissions that autoloop needs](setup.md#doctor-for-a-project-on-gitlab), then run `autoloop doctor` |
 | `Run stopped:` with a model error | Your `claude` is probably too old for that model. See [Prerequisites](../README.md#prerequisites) |
 | Agents can't edit files or run commands | The rules in `.claude/settings.json` must be on the default branch on GitHub. Merge them, then run `autoloop doctor` |
 | GitHub refuses the push of a workflow file | Run `gh auth refresh -s workflow`, then try again |

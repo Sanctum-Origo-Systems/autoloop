@@ -2,7 +2,8 @@
 
 A file `verdict` next to it has the answer of the reviewer. With a file `hang`, the agent commits
 something and then never ends. A file `turn-confidential` makes the issue confidential meanwhile,
-and with a file `same-file`, every build changes the same one.
+with a file `same-file`, every build changes the same one, and with a file `expires`, the login to
+GitLab runs out while it works.
 """
 
 import json
@@ -31,6 +32,8 @@ else:
     Path(name).write_text(f"{time.time()}\n", encoding="utf-8")
     for command in (["add", name], ["commit", "-q", "-m", "feat: fox"]):
         subprocess.run(["git", *command], check=True)
+    if (HERE / "expires").exists():
+        (HERE / "expired").touch()
     if (HERE / "hang").exists():
         (HERE / "hanging").touch()
         time.sleep(600)
