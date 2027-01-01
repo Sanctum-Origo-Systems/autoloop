@@ -350,6 +350,9 @@ def main():
         parser.error("--ignore-open-prs requires --issue")
 
     from autoloop.config import RepoContext, load_config
+    from autoloop.gitlab import prepare, refuse_other_settings
+
+    asks_gitlab = prepare(args.command, Path.cwd())
 
     if args.command == "run" and args.stop:
         from autoloop.run_loop import request_stop
@@ -365,6 +368,8 @@ def main():
     # Loaded before the RepoContext, which runs git, so that a config without a valid repo stops
     # the command before anything else happens. doctor reports that as a failed check instead.
     cfg = load_config() if needs_ctx and args.command != "doctor" else None
+    if asks_gitlab and args.command in ("implement", "review-pr"):
+        refuse_other_settings(cfg, args)
     ctx = RepoContext(repo_dir=Path.cwd()) if needs_ctx else None
 
     if args.command == "init":

@@ -38,6 +38,14 @@ def _check_config(repo_dir: str | None) -> None:
         pass
 
 
+def _refuse_gitlab(ctx: RepoContext, instead: str) -> None:
+    """Raise if the repo is on GitLab. This process would ask GitHub about it."""
+    from autoloop.gitlab import is_on_gitlab
+
+    if is_on_gitlab(ctx.repo_dir):
+        raise ValueError(f"This doesn't work with GitLab yet{instead}.")
+
+
 def _parse_last_json(stdout: str) -> dict:
     """Parse the last JSON object line in *stdout*, skipping any leading non-JSON output.
 
@@ -388,6 +396,7 @@ def main():
         from autoloop.running import list_running_builds, name_issues
 
         ctx = _make_context(repo_dir)
+        _refuse_gitlab(ctx, ". Run `autoloop status` in the repo's folder instead")
         parts = []
         cfg = load_config(path=ctx.repo_dir / "autoloop.toml")
 
@@ -481,6 +490,7 @@ def main():
         )
 
         ctx = _make_context(repo_dir)
+        _refuse_gitlab(ctx, "")
 
         if trend:
             snapshots = load_all_snapshots(ctx)

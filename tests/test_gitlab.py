@@ -1,0 +1,1311 @@
+"""`gh` commands that are answered by GitLab, and whole builds with them.
+
+`glab` is a stand-in with recorded answers, see data/gitlab. Everything else is real: the
+processes, and git with a local bare remote.
+"""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from autoloop import gitlab, implement_issue
+from autoloop.attack import _reviewer_env
+from autoloop.config import (
+    AutoLoopConfig,
+    RepoConfigError,
+    RepoContext,
+    SystemicError,
+    load_config,
+)
+from autoloop.prune import find_prs
+from autoloop.redact import publishable
+from autoloop.repo_pr import RepoPRError, _find_open_pr
+from autoloop.review_queue import build_open_rows, run_gh
+from autoloop.shell import own_sessions, run_command
+from autoloop.status import build_report
+from scripts import gitlab_round
+from tests.conftest import _pid_alive
+
+DATA = Path(__file__).parent / "data" / "gitlab"
+REPO = "acme/tools/python/widget"
+PROJECT = "projects/acme%2Ftools%2Fpython%2Fwidget"
+ISSUES = f"repos/{REPO}/issues"
+BRANCH = "autoloop/2-feat-turn-a-title-into-a-slug"
+TOKEN = "glpat" + "-" + "quick_brown-fox12345abcdef.01.0a1b2c3d4"
+COMMENTS_JQ = ".[] | {login: .user.login, body: .body}"
+
+
+def _read(name: str):
+    return json.loads((DATA / f"{name}.json").read_text(encoding="utf-8"))
+
+
+class Server:
+    """What GitLab knows, and what it was asked."""
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+        folder.mkdir()
+        for name in ("glab", "claude"):
+            text = (DATA / f"{name}.py").read_text(encoding="utf-8")
+            (folder / name).write_text(f"#!{sys.executable}\n{text}", encoding="utf-8")
+            (folder / name).chmod(0o755)
+        diff = "diff --git a/fox.py b/fox.py\n"
+        parts = {"commits": _read("commits"), "diffs": _read("diffs"), "raw_diffs": diff}
+        mr = _read("mr") | parts
+        self.save(
+            {
+                "issues": {
+                    "2": _read("issue") | {"closed_by": []},
+                    "3": _read("closed_issue") | {"closed_by": []},
+                },
+                "merge_requests": {"2": mr},
+                "notes": {"issues/3": _read("issue_notes"), "merge_requests/2": _read("mr_notes")},
+                "new_note": _read("mr_notes")[-1],
+                "new_mr": mr,
+                "pipelines": _read("pipelines"),
+                "jobs": {},
+                "others": {"user": {"id": 7, "username": "fox"}, "users": []},
+                "answers": {
+                    f"GET {PROJECT}/repository/branches/autoloop%2F3-feat-median-of-a-list-of-"
+                    "numbers": [json.dumps(_read("branch")), "", 0]
+                },
+            }
+        )
+
+    def save(self, state: dict) -> None:
+        (self.folder / "state.json").write_text(json.dumps(state), encoding="utf-8")
+
+    @property
+    def state(self) -> dict:
+        return json.loads((self.folder / "state.json").read_text(encoding="utf-8"))
+
+    def change(self, change) -> None:
+        state = self.state
+        change(state)
+        self.save(state)
+
+    def fail(self, call: str, stdout: str, stderr: str) -> None:
+        self.change(lambda state: state["answers"].update({call: [stdout, stderr, 1]}))
+
+    def _log(self, name: str) -> list:
+        path = self.folder / f"{name}.jsonl"
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
+        return [json.loads(line) for line in text.splitlines()]
+
+    def asked(self, method: str = "") -> list[list]:
+        """Return [method, address, data] of each question."""
+        return [call for call in self._log("log") if method in ("", call[0])]
+
+    def started(self) -> list[dict]:
+        """Return the arguments, the PID and the session of each `glab`."""
+        return self._log("started")
+
+    def claude(self) -> list[dict]:
+        """Return the arguments and the environment of each `claude`."""
+        return self._log("claude")
+
+    def wait_for(self, is_there) -> None:
+        end = time.monotonic() + 60
+        while not is_there():
+            assert time.monotonic() < end, "it never came"
+            time.sleep(0.05)
+
+
+@pytest.fixture()
+def server(tmp_path, monkeypatch) -> Server:
+    server = Server(tmp_path / "server")
+    monkeypatch.setenv("PATH", f"{server.folder}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(gitlab, "SETTLE_SECONDS", 0)
+    monkeypatch.setenv("GITLAB_TOKEN", TOKEN)
+    for name in ("__init__", "kill"):  # put back at the end
+        monkeypatch.setattr(subprocess.Popen, name, getattr(subprocess.Popen, name))
+    return server
+
+
+@pytest.fixture()
+def gh(server, capsys):
+    """Run a `gh` command in this process. Returns its output, or raises AssertionError."""
+
+    def run(*args: str, repo: bool = True) -> str:
+        options = ["--repo", REPO] if repo else []
+        code = gitlab.main([*args, *options])
+        out, err = capsys.readouterr()
+        assert code == 0, err
+        return out
+
+    return run
+
+
+# --- Reading ---
+
+
+def test_issue_has_the_form_of_gh(gh):
+    issue = json.loads(gh("issue", "view", "2", "--json", "number,title,body,labels,state,url"))
+    assert issue["number"] == 2  # `iid`, not `id`
+    assert issue["body"].startswith("## Context\n")
+    assert issue["labels"] == [{"name": "in-review"}]
+    assert issue["state"] == "OPEN"
+
+
+def test_project_in_groups_within_groups_is_one_part_of_the_address(gh, server):
+    gh("issue", "view", "2", "--json", "title")
+    assert server.asked() == [["GET", f"{PROJECT}/issues/2", None]]
+
+
+def test_comments_leave_out_what_gitlab_wrote(gh):
+    comments = json.loads(gh("issue", "view", "3", "--json", "comments"))["comments"]
+    assert [comment["body"][:14] for comment in comments] == ["**AutoLoop:** ", "**AutoLoop Att"]
+
+
+def test_list_is_filtered_by_gitlab(gh, server):
+    server.change(lambda state: state["issues"]["3"].update(labels=["in-review"]))
+    found = gh("issue", "list", "--label", "in-review", "--state", "closed", "--json", "number")
+    assert json.loads(found) == [{"number": 3}]
+    assert server.asked()[0][1] == (
+        f"{PROJECT}/issues?state=closed&labels=in-review&per_page=100&page=1"
+    )
+
+
+def test_list_reads_all_pages_up_to_the_limit(gh, server):
+    issue = _read("issue")
+    many = {str(n): issue | {"iid": n} for n in range(1, 251)}
+    server.change(lambda state: state.update(issues=many))
+    for limit, count, pages in (("1000", 250, 3), ("120", 120, 2), ("100", 100, 1)):
+        before = len(server.asked())
+        found = json.loads(gh("issue", "list", "--limit", limit, "--json", "number"))
+        assert len({issue["number"] for issue in found}) == count
+        assert len(server.asked()) - before == pages
+
+
+def test_pull_request_has_the_form_of_gh(gh):
+    fields = "headRefName,headRefOid,state,isCrossRepository,mergeable,commits,isDraft"
+    commit = "0" * 39 + "3"
+    assert json.loads(gh("pr", "view", "2", "--json", fields)) == {
+        "headRefName": "autoloop/3-feat-median-of-a-list-of-numbers",
+        "headRefOid": commit,
+        "state": "OPEN",
+        "isCrossRepository": False,
+        "mergeable": "MERGEABLE",
+        "commits": [{"oid": commit}, {"oid": "0" * 39 + "5"}],
+        "isDraft": False,
+    }
+
+
+@pytest.mark.parametrize(
+    ("status", "has_conflicts", "expected"),
+    [
+        ("checking", False, "UNKNOWN"),
+        ("preparing", False, "UNKNOWN"),
+        ("conflict", True, "CONFLICTING"),
+        ("draft_status", True, "CONFLICTING"),
+        ("ci_must_pass", False, "MERGEABLE"),
+        ("not_approved", False, "MERGEABLE"),
+    ],
+)
+def test_mergeable_is_only_about_conflicts(status, has_conflicts, expected):
+    mr = _read("mr") | {"detailed_merge_status": status, "has_conflicts": has_conflicts}
+    assert gitlab._mergeable(mr) == expected
+    assert gitlab._mergeable(_read("mr_with_conflict")) == "CONFLICTING"
+
+
+def test_merge_request_that_lacks_the_last_push_gives_no_old_answer(server, capsys):
+    """After a push, GitLab shows the old commit and the old diff for a moment."""
+    old = {"sha": "0" * 39 + "5"}
+    server.change(lambda state: state["merge_requests"]["2"].update(old))
+    for args in (["view", "2", "--json", "headRefOid"], ["diff", "2"]):
+        assert gitlab.main(["pr", *args, "--repo", REPO]) == 1
+        out, err = capsys.readouterr()
+        assert out == ""
+        assert "hasn't added the last push to !2" in err
+
+
+def test_new_merge_request_without_a_diff_yet_is_waited_for(server, capsys):
+    server.change(lambda state: state["merge_requests"]["2"].update(prepared_at=None))
+    assert gitlab.main(["pr", "diff", "2", "--repo", REPO]) == 1
+    assert capsys.readouterr().out == ""
+
+
+def test_diff(gh):
+    assert gh("pr", "diff", "2") == "diff --git a/fox.py b/fox.py\n"
+    assert "src/fox_tools/extra0.py" in gh("pr", "diff", "2", "--name-only").splitlines()
+
+
+@pytest.mark.parametrize(
+    ("closed", "expected"),
+    [
+        ({}, "completed"),
+        ({"moved_to_id": 5}, "not_planned"),
+        ({"_links": {"closed_as_duplicate_of": "https://gitlab.com/x"}}, "not_planned"),
+    ],
+)
+def test_reason_for_closing(gh, server, closed, expected):
+    server.change(lambda state: state["issues"]["3"].update(closed))
+    issue = json.loads(gh("api", f"{ISSUES}/3", repo=False))
+    assert (issue["state"], issue["state_reason"]) == ("closed", expected)
+
+
+def test_pull_requests_that_close_an_issue(server, monkeypatch):
+    gitlab.replace_gh()
+    monkeypatch.setattr(implement_issue, "cfg", AutoLoopConfig(repo=REPO, forge="gitlab"))
+    own = _read("closed_by")[0]
+    others = own | {"iid": 8, "source_branch": "by-hand"}
+    merged = others | {"iid": 9, "state": "merged"}
+
+    def set_closing(mrs):
+        server.change(lambda state: state["issues"]["2"].update(closed_by=mrs))
+
+    set_closing([own, merged])
+    assert implement_issue.open_pr_block_reason(2) is None
+    set_closing([own, others, merged])
+    reason = implement_issue.open_pr_block_reason(2)
+    assert "#8 (https://gitlab.com/acme/tools/python/widget/-/merge_requests/3)" in reason
+
+
+def test_comments_of_a_pull_request_in_the_form_of_the_rest_api(gh):
+    path = f"{ISSUES}/2/comments?per_page=100"
+    lines = gh("api", "--paginate", path, "--jq", COMMENTS_JQ, repo=False).splitlines()
+    assert len(lines) == 3
+    assert json.loads(lines[0])["login"] == "fox"
+    assert gh("api", "user", "--jq", ".login", repo=False) == "fox\n"
+
+
+# --- Pipelines ---
+
+
+def test_project_without_pipelines_has_no_checks(server, capsys):
+    assert gitlab._checks(_read("mr"), REPO) == []
+    assert gitlab.main(["pr", "checks", "2", "--json", "bucket,name", "--repo", REPO]) == 1
+    assert "no checks reported" in capsys.readouterr().err
+
+
+def test_pipeline_that_failed_before_its_first_job_counts_as_failed(server):
+    mr = _read("mr_with_failed_pipeline")
+    server.change(lambda state: state["jobs"].update({str(mr["head_pipeline"]["id"]): []}))
+    [check] = gitlab._checks(mr, REPO)
+    assert (check["name"], check["conclusion"]) == ("pipeline", "FAILURE")
+
+
+def test_jobs_are_checks(server):
+    """Not recorded: the test account can't run pipelines. The form is from GitLab's docs."""
+    mr = _read("mr_with_failed_pipeline")
+    job = {"allow_failure": False, "web_url": "https://gitlab.com/x"}
+    jobs = [
+        job | {"name": "good", "status": "success"},
+        job | {"name": "bad", "status": "failed"},
+        job | {"name": "may-fail", "status": "failed", "allow_failure": True},
+        job | {"name": "slow", "status": "running"},
+    ]
+    server.change(lambda state: state["jobs"].update({str(mr["head_pipeline"]["id"]): jobs}))
+    found = {check["name"]: check["conclusion"] for check in gitlab._checks(mr, REPO)}
+    assert found == {"good": "SUCCESS", "bad": "FAILURE", "may-fail": "NEUTRAL", "slow": ""}
+    old = mr | {"sha": "0" * 40}  # there is a newer push
+    assert [check["conclusion"] for check in gitlab._checks(old, REPO)] == [""]
+
+
+# --- Writing ---
+
+
+def test_labels_change_in_one_step(gh, server):
+    options = ("--remove-label", "ready", "--add-label", "in-progress", "--add-label", "p1")
+    gh("issue", "edit", "2", *options)
+    change = {"add_labels": "in-progress,p1", "remove_labels": "ready"}
+    assert server.asked() == [["PUT", f"{PROJECT}/issues/2", change]]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("/close", r"\/close"),
+        ("/Close now", r"\/Close now"),
+        ("fox\n/MERGE\nhen", "fox\n\\/MERGE\nhen"),
+        ("/remove_label ~x", r"\/remove_label ~x"),
+        ("text\n  /label ~x\n", "text\n  \\/label ~x\n"),
+        ("/usr/bin/python: not found", "/usr/bin/python: not found"),
+        ("see PR #5 and pull request #6, for #7", "see PR !5 and pull request !6, for #7"),
+        ("Closes #3", "Closes #3"),
+    ],
+)
+def test_text_means_the_same_on_gitlab(text, expected):
+    """GitLab closes the issue if a comment has the line `/close`, `/CLOSE` or `/Close now`."""
+    assert gitlab.for_gitlab(text) == expected
+
+
+def test_create_prints_the_address(gh, server):
+    options = ("--title", "/close fox", "--body", "Closes #2\n/merge", "--head", "a", "--base", "b")
+    assert gh("pr", "create", *options).endswith("/-/merge_requests/3\n")
+    [[_, path, data]] = server.asked("POST")
+    assert path == f"{PROJECT}/merge_requests"
+    assert data == {
+        "source_branch": "a",
+        "target_branch": "b",
+        "title": "\\/close fox",
+        "description": "Closes #2\n\\/merge",
+    }
+
+
+# --- Failures ---
+
+NO_NETWORK = 'ERROR  \n\n  Get "https://gitlab.com/x": dial tcp: \n  no such host.\n'
+NO_RIGHT = json.dumps(
+    {
+        "error": "insufficient_granular_scope",
+        "error_description": "Access denied: This operation requires a fine-grained personal "
+        "access token with the following project permissions: [Member: Read].",
+    }
+)
+LOGIN_PAGE = "<!DOCTYPE html>\n<html><body>Sign in</body></html>"
+# (stdout, stderr, exit code) of `glab api`, and what autoloop makes of it
+FAILURES = {
+    "network": ("", NO_NETWORK, 1, "GitLab can't be reached: ERROR Get"),
+    "401": ('{"message":"401 Unauthorized"}', "glab: (HTTP 401)\n", 1, "Unauthorized (HTTP 401)"),
+    "403": (NO_RIGHT, "glab: HTTP 403\n", 1, "permissions: [Member: Read]. (HTTP 403)"),
+    "404": ('{"message":"404 Not found"}', "glab: 404 Not found (HTTP 404)", 1, "(HTTP 404)"),
+    "429": ("Retry later\n", "glab: HTTP 429\n", 1, "GitLab: Retry later (HTTP 429)"),
+    "429-empty": ("", "glab: HTTP 429\n", 1, "GitLab: it is empty (HTTP 429)"),
+    "empty": ("", "", 0, "it is empty"),
+    "page": (LOGIN_PAGE, "", 0, "<!DOCTYPE html>"),
+    "null": ("null", "", 0, "GitLab's answer"),
+    "other-form": ('{"message": "maintenance"}', "", 0, "GitLab's answer"),
+}
+
+
+@pytest.fixture(params=FAILURES)
+def failure(request, server) -> str:
+    """Every question gets the same bad answer. Returns what the message has to say."""
+    *answer, expected = FAILURES[request.param]
+    server.change(lambda state: state.update(always=answer))
+    return expected
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "issue view 2 --json title",
+        "issue view 2 --json comments",
+        "issue list --state open --label ready --json number",
+        "issue edit 2 --add-label ready",
+        "issue comment 2 --body fox",
+        "pr list --head fox --state open --json url,isCrossRepository",
+        "pr view 2 --json headRefOid,commits",
+        "pr diff 2",
+        "pr diff 2 --name-only",
+        "pr checks 2 --json bucket",
+        "pr checkout 2",
+        "pr create --title fox --body fox --head fox --base main",
+        "run list --branch main --event push --status completed --json conclusion",
+    ],
+)
+def test_bad_answer_is_an_error_with_the_reason(failure, capsys, command):
+    assert gitlab.main([*command.split(), "--repo", REPO]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert failure in err
+    assert "no checks" not in err
+    assert err.count("\n") == 1
+
+
+def test_bad_answer_never_means_that_there_is_nothing(failure, server, monkeypatch, tmp_path):
+    gitlab.replace_gh()
+    cfg = AutoLoopConfig(repo=REPO, forge="gitlab", project_dir=str(tmp_path))
+    monkeypatch.setattr(implement_issue, "cfg", cfg)
+    with pytest.raises(SystemicError):
+        implement_issue.get_top_ready_issue()
+    with pytest.raises(SystemicError):
+        implement_issue.get_issue_by_number(2)
+    with pytest.raises(SystemicError):
+        implement_issue.has_design_comment(2)
+    with pytest.raises(RepoPRError):
+        _find_open_pr(cfg, BRANCH, tmp_path)
+    assert implement_issue.LOOKUP_FAILED in implement_issue.open_pr_block_reason(2)
+    assert find_prs(BRANCH, cfg).state == "UNKNOWN"
+    if "404" in failure:  # only this says that there is no such issue
+        assert implement_issue.dependencies_met({"body": "Depends on #3"}) is False
+    else:
+        with pytest.raises(SystemicError):
+            implement_issue.dependencies_met({"body": "Depends on #3"})
+
+
+@pytest.mark.parametrize("answer", ["", "\n", LOGIN_PAGE, "null"])
+def test_only_a_diff_is_a_diff(server, capsys, answer):
+    """A reviewer would find nothing wrong with an empty one."""
+    path = f"GET {PROJECT}/merge_requests/2/raw_diffs"
+    server.change(lambda state: state["answers"].update({path: [answer, "", 0]}))
+    assert gitlab.main(["pr", "diff", "2", "--repo", REPO]) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "GitLab gave no diff for !2" in err
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        (["pr", "merge", "2", "--repo", REPO], "`gh pr merge` (auto-merge)"),
+        (["pr", "list", "--repo", REPO, "--search", "x", "--json", "number"], "pr list --search"),
+        (["pr", "view", "2", "--repo", REPO, "--json", "number,milestone"], "--json milestone"),
+        (["pr", "view", "2", "--repo", REPO], "pr view without --json"),
+        (["pr", "view", "some-branch", "--repo", REPO, "--json", "url"], "pr view some-branch"),
+        (["pr", "view", "2", "--json", "number"], "pr view without --repo"),
+        (["api", f"repos/{REPO}/pulls"], "`gh api REPO/pulls`"),
+        (["api", "graphql", "-f", "query={ viewer { login } }"], "api graphql query"),
+        (["api", f"{ISSUES}/2", "--jq", ".title"], "api REPO/issues/N --jq .title"),
+        (["auth", "status"], "`gh auth status` (`doctor`)"),
+        ([], "no answer from GitLab yet"),
+    ],
+    ids=lambda value: value[:30] if isinstance(value, str) else "",
+)
+def test_what_has_no_answer_fails(server, capsys, args, expected):
+    assert gitlab.main(args) == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert expected in err
+    assert server.asked() == []
+
+
+# --- In the place of gh ---
+
+VIEW = ["gh", "issue", "view", "2", "--repo", REPO, "--json", "number"]
+
+
+def _show_session(server) -> bool:
+    """Run a `gh` command. Returns whether it had a session of its own."""
+    result = subprocess.run(VIEW, capture_output=True, text=True)
+    assert (result.returncode, result.stdout) == (0, '{"number": 2}\n')
+    return server.started()[-1]["session"] != os.getsid(0)
+
+
+def test_gh_is_replaced_in_every_order_with_own_sessions(server):
+    """`autoloop run` replaces `subprocess.Popen` too, and takes that back at its end."""
+    original = subprocess.Popen
+    gitlab.replace_gh()
+    assert _show_session(server) is False
+    with own_sessions():
+        assert _show_session(server) is True
+        gitlab.replace_gh()  # the second time, it changes nothing
+        assert _show_session(server) is True
+    assert subprocess.Popen is original
+    assert _show_session(server) is False
+
+
+def test_gh_replaced_within_own_sessions_stays_replaced(server):
+    with own_sessions():
+        gitlab.replace_gh()
+        assert _show_session(server) is True
+    assert _show_session(server) is False
+
+
+def test_gh_is_replaced_in_a_process_of_its_own(server, tmp_path):
+    """Also in a folder with a package `autoloop`, as in autoloop's own repo."""
+    (tmp_path / "autoloop").mkdir()
+    (tmp_path / "autoloop" / "__init__.py").write_text("raise SystemExit(9)")
+    gitlab.replace_gh()
+    for run in (subprocess.run, run_command):
+        result = run(VIEW, capture_output=True, text=True, cwd=tmp_path)
+        assert (result.returncode, result.stdout) == (0, '{"number": 2}\n')
+        assert result.args == VIEW
+    result = run_gh("api", f"{ISSUES}/99")
+    assert result.returncode == 1
+    assert "(HTTP 404)" in result.stderr
+    assert subprocess.run(["echo", "gh"], capture_output=True, text=True).stdout == "gh\n"
+    assert subprocess.run("echo gh", shell=True, capture_output=True).stdout == b"gh\n"
+
+
+def _hang(server) -> None:
+    server.change(lambda state: state.update(always=["", "", 0], seconds=600))
+
+
+def _wait_for_end(server) -> None:
+    """Fail if a `glab` is still running."""
+    end = time.monotonic() + 30
+    while any(_pid_alive(call["pid"]) for call in server.started()):
+        assert time.monotonic() < end, "glab is still running"
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize("run", [subprocess.run, run_command])
+def test_time_limit_ends_glab(server, run):
+    """`subprocess.run` only kills the process that it has started, which isn't `glab`."""
+    gitlab.replace_gh()
+    _hang(server)
+    with pytest.raises(subprocess.TimeoutExpired) as caught:
+        run(VIEW, timeout=5, capture_output=True)
+    assert caught.value.cmd == VIEW
+    _wait_for_end(server)
+
+
+# In the background and under `nohup`, some signals are ignored, and children inherit that.
+RESET = """
+import signal
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, signal.SIG_DFL)
+"""
+CALL = f"""{RESET}
+import subprocess
+from autoloop import gitlab
+from autoloop.interrupt import exit_on_signals
+from autoloop.shell import own_sessions, run_command
+gitlab.replace_gh()
+with exit_on_signals(), SESSIONS:
+    RUN({VIEW!r}, capture_output=True)
+"""
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("run", ["subprocess.run", "run_command"])
+@pytest.mark.parametrize("sessions", ["own_sessions()", "exit_on_signals()"])
+def test_signal_ends_glab(server, signum, run, sessions):
+    """Ctrl-C reaches all processes of the terminal, and `kill` only autoloop itself."""
+    _hang(server)
+    code = CALL.replace("SESSIONS", sessions).replace("RUN", run)
+    proc = subprocess.Popen([sys.executable, "-P", "-c", code], start_new_session=True)
+    try:
+        server.wait_for(server.started)
+        send = os.killpg if signum == signal.SIGINT else os.kill
+        send(proc.pid, signum)
+        assert proc.wait(timeout=60) == 128 + signum
+        _wait_for_end(server)
+    finally:
+        proc.kill()
+
+
+# --- Which repo, and what doesn't work yet ---
+
+
+def _write_toml(folder: Path, text: str) -> Path:
+    path = folder / "autoloop.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_only_a_repo_on_gitlab_changes_anything(server, tmp_path):
+    original = subprocess.Popen.__init__, subprocess.Popen.kill
+    for text in ("", f'repo = "{REPO}"', 'forge = "github"', "not toml ["):
+        _write_toml(tmp_path, text)
+        for command in ("triage", "implement"):
+            gitlab.prepare(command, tmp_path)
+    _write_toml(tmp_path, 'forge = "gitlab"')
+    others = ("doctor", "eval", "fix-pr", "init", "plan", "run", "setup", "triage", "upgrade")
+    for command in others:
+        with pytest.raises(SystemicError, match=f"`autoloop {command}` doesn't work with GitLab"):
+            gitlab.prepare(command, tmp_path)
+    assert (subprocess.Popen.__init__, subprocess.Popen.kill) == original
+    gitlab.prepare("implement", tmp_path)
+    assert subprocess.Popen.__init__ is not original[0]
+
+
+@pytest.mark.parametrize(
+    ("args", "toml", "expected"),
+    [
+        ("implement --issue 2 --auto-fix", "", "`--auto-fix`"),
+        ("implement", '[review]\ndepth = "attack"', "the attack review (`review.depth`)"),
+        ("review-pr 2 --depth attack", "", "the attack review (`review.depth`)"),
+        ("implement", "auto_merge = true", "`auto_merge`"),
+        ("implement", '[merge]\nlow_paths = ["docs/"]', "the `[merge]` section"),
+        ("implement", 'pr_reviewer = "fox"', "`pr_reviewer`"),
+    ],
+)
+def test_what_a_build_cannot_do_yet_is_refused_first(server, tmp_path, args, toml, expected):
+    _write_toml(tmp_path, f'forge = "gitlab"\nrepo = "{REPO}"\n{toml}\n')
+    result = _autoloop(tmp_path, *args.split())
+    assert result.returncode == 1
+    assert f"On GitLab, autoloop can't do this yet: {expected}." in result.stderr
+    assert server.asked() == []
+
+
+def _autoloop(folder: Path, *args: str) -> subprocess.CompletedProcess:
+    env = {name: value for name, value in os.environ.items() if name != "AUTOLOOP_REVIEWER"}
+    command = [sys.executable, "-P", "-m", "autoloop.cli", *args]
+    return subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True)
+
+
+def test_groups_within_groups_are_only_for_gitlab(tmp_path):
+    assert load_config(_write_toml(tmp_path, f'forge = "gitlab"\nrepo = "{REPO}"')).repo == REPO
+    for text in (f'repo = "{REPO}"', 'forge = "gitlab"\nrepo = "widget"'):
+        with pytest.raises(RepoConfigError):
+            load_config(_write_toml(tmp_path, text))
+    with pytest.raises(ValueError, match="forge must be"):
+        load_config(_write_toml(tmp_path, f'forge = "other"\nrepo = "{REPO}"'))
+
+
+def test_command_for_a_person_is_for_glab():
+    command = ["gh", "issue", "edit", "2", "--repo", REPO, "--add-label", "ready"]
+    assert gitlab.as_typed(command, "github") == " ".join(command)
+    expected = f"glab issue update 2 --repo {REPO} --label ready"
+    assert gitlab.as_typed(command, "gitlab") == expected
+
+
+# --- The login ---
+
+
+def test_token_with_dots_is_masked_as_a_whole(monkeypatch):
+    for name in gitlab.LOGINS:
+        monkeypatch.delenv(name, raising=False)
+    assert publishable(f"Token {TOKEN}, or {TOKEN}.") == "Token ***, or ***."
+
+
+def test_token_in_an_error_is_masked(server, capsys):
+    server.change(lambda state: state.update(always=[f"<b>{TOKEN}", f"Header: {TOKEN}", 1]))
+    assert gitlab.main(VIEW[1:]) == 1
+    server.change(lambda state: state.update(always=["", f"Header: {TOKEN}", 1]))
+    assert gitlab.main(VIEW[1:]) == 1
+    server.change(lambda state: state.update(always=[f"<b>{TOKEN}", "", 0]))
+    assert gitlab.main(VIEW[1:]) == 1
+    err = capsys.readouterr().err
+    assert err.count("***") == 3
+    assert "quick_brown" not in err and "0a1b2c3d4" not in err
+
+
+@pytest.mark.parametrize(
+    ("command", "has_login"),
+    [
+        (["gh", "issue", "view"], True),
+        (["git", "push", "origin", "fox"], True),
+        (["git", "-C", "push", "-c", "a=b", "fetch"], True),
+        (["git", "-C", "push", "commit"], False),  # its hooks can run the agent's code
+        (["git", "stash", "push"], False),
+        (["git"], False),
+        (["claude", "-p", "--model", "x", "fox"], False),
+        (["uv", "run", "pytest"], False),
+        ("uv run pytest", False),
+        ([sys.executable, "-P", "-c", "a build of --max-parallel"], True),
+    ],
+    ids=str,
+)
+def test_only_what_talks_to_gitlab_gets_the_login(command, has_login):
+    env = {"HOME": "/home/fox"} | dict.fromkeys(gitlab.LOGINS, TOKEN)
+    _, given = gitlab._translate(command, env)
+    assert (set(gitlab.LOGINS) <= set(given)) is has_login
+    assert has_login or not set(gitlab.LOGINS) & set(given)
+    assert given["HOME"] == "/home/fox"
+
+
+def _ask_git_for_login(env: dict[str, str], tmp_path: Path) -> str:
+    env = env | {"GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "true"}
+    question = "protocol=https\nhost=gitlab.com\npath=acme/widget.git\n\n"
+    command = ["git", "credential", "fill"]
+    result = subprocess.run(
+        command, input=question, env=env, cwd=tmp_path, capture_output=True, text=True
+    )
+    return result.stdout
+
+
+@pytest.mark.parametrize("name", ["credential.helper", "credential.https://gitlab.com.helper"])
+def test_agent_and_reviewer_find_no_login(tmp_path, monkeypatch, name):
+    """Neither in the environment, nor in glab's config, nor through git's credential helper."""
+    for variable in gitlab.LOGINS:
+        monkeypatch.setenv(variable, TOKEN)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    # As `glab auth login` sets it up.
+    helper = f"!f() {{ echo username=fox; echo password={TOKEN}; }}; f"
+    _git(tmp_path, "config", "--global", name, helper)
+    assert TOKEN in _ask_git_for_login(dict(os.environ), tmp_path)
+
+    _, agent = gitlab._translate(["claude", "-p", "--model", "x", "fox"], os.environ)
+    no_login = tmp_path / "no-login"
+    no_login.mkdir()
+    _, reviewer = gitlab._translate(["claude", "-p", "--model", "x"], _reviewer_env(no_login))
+    for env in (agent, reviewer):
+        assert not set(gitlab.LOGINS) & set(env)
+        assert list(Path(env["GLAB_CONFIG_DIR"]).iterdir()) == []
+        assert TOKEN not in _ask_git_for_login(dict(env), tmp_path)
+
+
+def test_agent_may_not_run_glab():
+    command = ["claude", "-p", "--model", "x", "--output-format", "json", "fox"]
+    started, _ = gitlab._translate(command, {})
+    rule = ["--disallowedTools", "Bash(glab *)"]
+    assert started == ["claude", "-p", *rule, "--model", "x", "--output-format", "json", "fox"]
+    assert gitlab._translate(["claude", "--version"], {})[0] == ["claude", "--version"]
+
+
+# --- Numbers: #2 is the issue, and !2 something else ---
+
+
+def test_issue_and_merge_request_with_the_same_number(server):
+    gitlab.replace_gh()
+    cfg = AutoLoopConfig(repo=REPO, forge="gitlab")
+    pr = {
+        "number": 2,
+        "title": "feat: hen",
+        "body": "Closes #3",
+        "url": "https://gitlab.com/x",
+        "mergeable": "MERGEABLE",
+        "labels": [],
+        "files": [],
+    }
+    issue = {"number": 3, "title": "feat: hen", "body": "Depends on #2", "labels": []}
+
+    [row] = build_open_rows([pr], cfg, [issue])
+    assert (row["state"], row["notes"]) == ("blocked", ["blocked by #2"])
+
+    server.change(lambda state: state["issues"]["2"].update(state="closed"))
+    [row] = build_open_rows([pr], cfg, [issue])
+    assert (row["state"], row["ci"], row["unknown"]) == ("ready", "no checks", [])
+
+
+def test_status_without_any_pipeline(server, tmp_path):
+    gitlab.replace_gh()
+
+    def waiting(state):
+        state["pipelines"] = []
+        state["issues"]["4"] = _read("issue") | {
+            "iid": 4,
+            "labels": ["ready"],
+            # Closed. The open merge request !2 has nothing to do with it.
+            "description": "Depends on #3",
+        }
+        state["merge_requests"]["3"] = state["merge_requests"].pop("2") | {"iid": 3}
+
+    server.change(waiting)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    ctx = RepoContext.for_data_dir(tmp_path / "data", repo_dir=repo)
+
+    cfg = AutoLoopConfig(repo=REPO, forge="gitlab", default_branch="main", project_dir=str(repo))
+    report = build_report(cfg, ctx)
+
+    assert report["unknown"] == []
+    [entry] = report["needs_you"]
+    assert (entry["number"], entry["reason"]) == (3, "can be reviewed; no checks")
+    assert [issue["number"] for issue in report["next"]["ready"]] == [4]
+
+
+# --- Whole builds ---
+
+
+def _git(cwd: Path, *args: str) -> str:
+    command = ["git", *args]
+    return subprocess.run(command, cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+
+@pytest.fixture()
+def repo(server, tmp_path, monkeypatch) -> Path:
+    """A clone of a project in nested groups, with another default branch, and no pipeline."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test Bot")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "bot@example.com")
+    for name in ("JEV_MODE", "AUTOLOOP_REVIEWER", "AUTOLOOP_TIMEOUT"):
+        monkeypatch.delenv(name, raising=False)
+    origin, repo = server.folder / "origin.git", tmp_path / "repo"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "trunk", str(origin))
+    _git(tmp_path, "clone", "-q", str(origin), str(repo))
+    _git(repo, "checkout", "-q", "-B", "trunk")
+    _write_toml(
+        repo,
+        f'repo = "{REPO}"\nforge = "gitlab"\ntest_pattern = ""\nmax_retries = 1\n'
+        f"verify_cmd = \"env > '{server.folder}/env-of-tests'\"\n"
+        '[implement]\nisolation = "worktree"\n',
+    )
+    _git(repo, "add", "autoloop.toml")
+    _git(repo, "commit", "-q", "-m", "first")
+    _git(repo, "push", "-q", "-u", "origin", "trunk")
+    _git(repo, "remote", "set-head", "origin", "trunk")
+
+    def prepare(state):
+        state["origin"] = True
+        state["pipelines"] = []
+        state["merge_requests"]["2"]["state"] = "merged"
+        state["issues"]["2"]["labels"] = ["ready"]
+        text = "Fox.\n\n## Files to Modify\n- `fox{}.txt`\n"
+        state["issues"]["2"]["description"] = text.format(2)
+        fourth = {"iid": 4, "labels": ["ready"], "description": text.format(4)}
+        state["issues"]["4"] = state["issues"]["2"] | fourth | {"title": "fix: /close fox"}
+
+    server.change(prepare)
+    return repo
+
+
+def _notes(server, item: str) -> str:
+    return "\n".join(note["body"] for note in server.state["notes"].get(item, []))
+
+
+def test_build_of_a_ready_issue(server, repo):
+    server.change(lambda state: state["issues"].pop("4"))
+    result = _autoloop(repo, "implement")
+
+    assert result.returncode == 0, result.stderr
+    assert "PR created for #2." in result.stdout
+    state = server.state
+    assert list(state["merge_requests"]) == ["2", "3"]
+    mr = state["merge_requests"]["3"]
+    assert (mr["source_branch"], mr["target_branch"]) == (BRANCH, "trunk")
+    assert mr["title"] == "feat: turn a title into a slug (#2)"
+    assert mr["description"].startswith("Closes #2\n")
+    assert state["issues"]["2"]["labels"] == ["in-review"]
+    assert "has started working" in _notes(server, "issues/2")
+    assert BRANCH in _git(server.folder / "origin.git", "branch")
+
+    status = _autoloop(repo, "status")
+    assert status.returncode == 0, status.stdout
+    assert "can be reviewed; no checks" in status.stdout
+
+
+def test_only_the_layer_has_the_token(server, repo):
+    _git(repo, "config", "credential.https://gitlab.com.helper", "!glab auth git-credential")
+    result = _autoloop(repo, "implement", "--issue", "2")
+
+    assert result.returncode == 0, result.stderr
+    agent, reviewer = server.claude()
+    tests = (server.folder / "env-of-tests").read_text(encoding="utf-8")
+    for text in (json.dumps(agent), json.dumps(reviewer), tests, result.stdout, result.stderr):
+        assert "GLAB" not in text or "GLAB_CONFIG_DIR" in text
+        assert "GITLAB_TOKEN" not in text and "quick_brown" not in text
+    assert "Bash(glab *)" in agent["args"] and "Bash(glab *)" in reviewer["args"]
+    assert "quick_brown" not in json.dumps([server.started(), server.state])
+    for folder in (repo, Path.home()):
+        for path in folder.rglob("*"):
+            assert not path.is_file() or b"quick_brown" not in path.read_bytes(), path
+
+
+def test_failed_build_and_its_comments(server, repo):
+    """What the reviewer writes can't close the issue."""
+    verdict = {"approved": False, "issues": ["fox\n/close\n/Label ~hen"]}
+    (server.folder / "verdict").write_text(json.dumps(verdict), encoding="utf-8")
+    result = _autoloop(repo, "implement", "--issue", "2")
+
+    assert "All retries exhausted" in result.stdout
+    state = server.state
+    assert list(state["merge_requests"]) == ["2"]
+    assert state["issues"]["2"]["labels"] == ["needs-human", "ready"]
+    notes = _notes(server, "issues/2")
+    assert "is kept" in notes
+    assert "\n\\/close\n\\/Label ~hen" in notes
+    assert "autoloop/" not in _git(server.folder / "origin.git", "branch")
+
+
+def test_title_of_an_issue_is_no_command_in_the_merge_request(server, repo):
+    server.change(lambda state: state["issues"]["4"].update(title="/close fox"))
+    assert _autoloop(repo, "implement", "--issue", "4").returncode == 0
+    description = server.state["merge_requests"]["3"]["description"]
+    assert "\n\\/close fox\n" in description
+    assert "\n/close" not in description
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_interrupted_build_and_the_next_one(server, repo, signum):
+    (server.folder / "hang").touch()
+    code = f"{RESET}\nfrom autoloop.cli import main; main()"
+    command = [sys.executable, "-P", "-c", code, "implement", "--issue", "2"]
+    with subprocess.Popen(
+        command, cwd=repo, stdout=subprocess.PIPE, text=True, start_new_session=True
+    ) as proc:
+        server.wait_for((server.folder / "hanging").exists)
+        (os.killpg if signum == signal.SIGINT else os.kill)(proc.pid, signum)
+        out, _ = proc.communicate(timeout=60)
+    assert proc.returncode == 128 + signum, out
+    assert server.state["issues"]["2"]["labels"] == ["ready"]
+    assert "#2 is `ready`" in out
+
+    (server.folder / "hang").unlink()
+    result = _autoloop(repo, "implement", "--issue", "2")
+    assert "Kept the earlier build of #2" in result.stdout
+    assert server.state["issues"]["2"]["labels"] == ["in-review"]
+
+
+def test_build_finds_its_merge_request_if_there_is_one(server, repo):
+    """As after an answer that got lost: GitLab refuses a second one for the branch."""
+    for _ in range(2):
+        assert _autoloop(repo, "implement", "--issue", "2").returncode == 0
+        assert list(server.state["merge_requests"]) == ["2", "3"]
+        assert server.state["issues"]["2"]["labels"] == ["in-review"]
+
+
+def test_two_builds_at_once(server, repo):
+    """Each one is a process of its own, which has to ask GitLab too."""
+    result = _autoloop(repo, "implement", "--max-parallel", "2")
+
+    assert "Implemented 2 issue(s), 0 failed" in result.stdout, result.stdout + result.stderr
+    state = server.state
+    branches = {mr["source_branch"] for mr in state["merge_requests"].values()}
+    assert {BRANCH, "autoloop/4-fix-close-fox"} <= branches
+    assert [state["issues"][n]["labels"] for n in "24"] == [["in-review"], ["in-review"]]
+    assert "#4 | " in result.stdout
+    assert not any("GITLAB_TOKEN" in call["env"] for call in server.claude())
+
+
+def test_build_without_network_changes_nothing(server, repo):
+    server.change(lambda state: state.update(always=["", NO_NETWORK, 1]))
+    for args in (["--issue", "2"], []):
+        result = _autoloop(repo, "implement", *args)
+        assert result.returncode == 1
+        assert "GitLab can't be reached" in result.stderr
+    assert server.asked("PUT") + server.asked("POST") == []
+    assert server.claude() == []
+
+
+def test_labels_that_cannot_be_changed_are_named_for_glab(server, repo):
+    server.fail(f"PUT {PROJECT}/issues/2", "", NO_NETWORK)
+    result = _autoloop(repo, "implement", "--issue", "2")
+    expected = f"glab issue update 2 --repo {REPO} --unlabel in-progress --label in-review"
+    assert expected in result.stdout
+
+
+@pytest.mark.parametrize("approved", [True, False])
+def test_review_of_a_merge_request(server, repo, approved):
+    """In another clone, and then again in the same one."""
+    assert _autoloop(repo, "implement", "--issue", "2").returncode == 0
+    folder = repo.parent / "elsewhere"
+    _git(repo.parent, "clone", "-q", str(server.folder / "origin.git"), str(folder))
+    verdict = {"approved": approved, "issues": ["hen"], "summary": "Fine."}
+    (server.folder / "verdict").write_text(json.dumps(verdict), encoding="utf-8")
+    for _ in range(2):
+        result = _autoloop(folder, "review-pr", "3")
+        assert result.returncode == (0 if approved else 1), result.stderr
+        assert server.claude()[-1]["args"][-1].count("diff --git") == 1
+        labels = server.state["merge_requests"]["3"]["labels"]
+        assert labels == ([] if approved else ["needs-human"])
+        words = "**Review passed:**" if approved else "**Semantic review failed:**"
+        assert words in server.state["notes"]["merge_requests/3"][-1]["body"]
+
+
+def test_prune_asks_about_the_merge_request(server, repo):
+    assert _autoloop(repo, "implement", "--issue", "2").returncode == 0
+    assert f"worktree {BRANCH}: kept (open PR)" in _autoloop(repo, "prune").stdout
+    server.change(lambda state: state["merge_requests"]["3"].update(state="merged"))
+    head = _git(repo, "rev-parse", BRANCH).strip()
+    server.change(lambda state: state["merge_requests"]["3"].update(commits=[{"id": head}]))
+    result = _autoloop(repo, "prune")
+    assert "0 kept" in result.stdout, result.stdout
+    assert BRANCH not in _git(repo, "branch")
+
+
+# --- Confidential issues ---
+
+SECRET = "the secret of the hen"
+
+
+def _make_confidential(server, number: str, **fields) -> None:
+    """Without the field, as with `confidential=None`, it isn't known, so it counts too."""
+
+    def change(state):
+        issue = state["issues"][number]
+        text = {"title": SECRET, "description": SECRET}
+        issue.update({"confidential": True, **text, **fields})
+        if issue["confidential"] is None:
+            del issue["confidential"]
+
+    server.change(change)
+
+
+@pytest.fixture(params=[True, None], ids=["confidential", "not known"])
+def secret_issue(request, server, repo) -> None:
+    _make_confidential(server, "4", confidential=request.param)
+
+
+def _public(server) -> str:
+    """Return all that a visitor of a public project sees, with every commit that was pushed."""
+    state, origin = server.state, server.folder / "origin.git"
+    notes = {key: value for key, value in state["notes"].items() if key != "issues/4"}
+    issues = {key: value for key, value in state["issues"].items() if key != "4"}
+    listed = _git(origin, "cat-file", "--batch-all-objects", "--batch-check").splitlines()
+    objects = [_git(origin, "cat-file", "-p", line.split()[0]) for line in listed]
+    branches = _git(origin, "branch", "--all")
+    return json.dumps([state["merge_requests"], notes, issues, objects, branches])
+
+
+def _assert_secret(server, *results: subprocess.CompletedProcess) -> None:
+    shown = "".join(result.stdout + result.stderr for result in results)
+    prompts = "".join(call["args"][-1] for call in server.claude())
+    for text in (_public(server), shown, prompts):
+        assert SECRET not in text
+        assert "secret-of-the-hen" not in text
+
+
+def test_confidential_issue_is_not_built(server, repo, secret_issue):
+    server.change(lambda state: state["issues"].pop("2"))
+    batch = _autoloop(repo, "implement")
+    named = _autoloop(repo, "implement", "--issue", "4")
+
+    assert batch.returncode == 0
+    assert batch.stdout.count("Issue #4 is confidential") == 1
+    assert "No more ready issues" in batch.stdout
+    assert named.returncode == 1
+    assert "Issue #4 is confidential" in named.stderr
+    assert list(server.state["merge_requests"]) == ["2"]
+    assert server.asked("PUT") + server.asked("POST") == []
+    assert server.claude() == []
+    _assert_secret(server, batch, named)
+
+
+def test_confidential_issues_do_not_stop_the_others(server, repo, secret_issue):
+    result = _autoloop(repo, "implement", "--max-issues", "3")
+    assert "Implemented 1 issue(s), 0 failed" in result.stdout, result.stderr
+    assert "PR created for #2." in result.stdout
+    _assert_secret(server, result)
+
+
+@pytest.mark.parametrize("state", ["opened", "closed"])
+def test_dependency_that_is_confidential_shows_only_its_number(server, repo, secret_issue, state):
+    text = "Parent: #4\n\nDepends on #4\n"
+    server.change(lambda s: s["issues"]["2"].update(description=text))
+    server.change(lambda s: s["issues"]["4"].update(state=state))
+    result, status = _autoloop(repo, "implement", "--issue", "2"), _autoloop(repo, "status")
+    assert ("PR created for #2." in result.stdout) is (state == "closed"), result.stdout
+    assert ("#2: dependencies not met" in result.stdout) is (state == "opened")
+    assert status.returncode == 0, status.stdout
+    _assert_secret(server, result, status)
+
+
+def test_issue_that_turns_confidential_is_not_pushed(server, repo):
+    server.change(lambda state: state["issues"]["4"].update(title=SECRET))
+    (server.folder / "turn-confidential").touch()
+    result = _autoloop(repo, "implement", "--issue", "4")
+
+    assert result.returncode == 1
+    assert "Issue #4 is confidential" in result.stderr
+    assert list(server.state["merge_requests"]) == ["2"]
+    assert "secret-of-the-hen" not in _public(server) and SECRET not in _public(server)
+    assert "feat: fox" not in _public(server)  # also not for a moment
+
+
+def test_state_of_a_confidential_issue_is_all_that_is_told(gh, server):
+    _make_confidential(server, "2", state="closed")
+    issue = json.loads(gh("api", f"{ISSUES}/2", repo=False))
+    assert (issue["state"], issue["state_reason"], issue["number"]) == ("closed", "completed", 2)
+    assert (issue["title"], issue["body"], issue["labels"]) == ("", "", [])
+
+
+def test_issue_that_turns_confidential_after_the_push_gets_no_merge_request(gh, server):
+    _make_confidential(server, "2")
+    options = ("--title", "fox", "--head", "a", "--base", "b", "--repo", REPO, "--body")
+    assert gitlab.main(["pr", "create", *options, "Closes #2\n\nfixes #3"]) == 1
+    assert server.asked("POST") == []
+    # A number in the text is only a number, whatever it belongs to.
+    assert gitlab.main(["pr", "create", *options, "Closes #3\n\nfixes #2, fixes #99"]) == 0
+
+
+def test_review_and_status_with_a_confidential_issue(server, repo):
+    """A person can open a merge request that closes one."""
+    assert _autoloop(repo, "implement", "--issue", "4").returncode == 0
+    _make_confidential(server, "4", labels=["in-progress", "needs-human"])
+    review, status = _autoloop(repo, "review-pr", "3"), _autoloop(repo, "status")
+    assert review.returncode == 0, review.stderr
+    assert status.returncode == 0, status.stdout
+    assert "fetching issue #4 failed" in _notes(server, "merge_requests/3")
+    _assert_secret(server, review, status)
+
+
+@pytest.mark.parametrize("fields", [{"internal": True}, {"confidential": True}, None])
+@pytest.mark.parametrize("item", ["issues/2", "merge_requests/2"])
+def test_internal_notes_are_not_passed_on(gh, server, item, fields):
+    def change(state):
+        notes = [dict(note) for note in _read("mr_notes") if not note["system"]][:2]
+        notes[0]["body"] = SECRET
+        if fields:
+            notes[0].update(fields)
+        else:
+            del notes[0]["internal"], notes[0]["confidential"]
+        state["notes"][item] = notes
+
+    server.change(change)
+    kind = "issue" if item.startswith("issues") else "pr"
+    [comment] = json.loads(gh(kind, "view", "2", "--json", "comments"))["comments"]
+    assert comment["body"] != SECRET
+    path = f"{ISSUES}/2/comments?per_page=100"
+    out = gh("api", "--paginate", path, "--jq", COMMENTS_JQ, repo=False)
+    assert SECRET not in out
+
+
+# --- Hooks, forks, and the server that is asked ---
+
+HOOKS = (
+    *("pre-push", "reference-transaction", "post-checkout", "post-merge", "pre-commit"),
+    *("post-commit", "post-rewrite", "post-index-change", "pre-auto-gc"),
+)
+
+
+@pytest.mark.parametrize("is_in_repo", [True, False])
+def test_no_hook_gets_the_token(server, repo, is_in_repo):
+    """With `core.hooksPath`, the hooks are files of the repo, which the agent can change."""
+    folder = repo / ".hooks" if is_in_repo else repo / ".git" / "hooks"
+    folder.mkdir(exist_ok=True)
+    log = server.folder / "hooks.log"
+    for name in HOOKS:
+        text = f'#!/bin/sh\necho "{name} token=$GITLAB_TOKEN" >> "{log}"\n'
+        (folder / name).write_text(text, encoding="utf-8")
+        (folder / name).chmod(0o755)
+    if is_in_repo:
+        _git(repo, "add", ".hooks")
+        _git(repo, "commit", "-q", "-m", "hooks")
+        _git(repo, "push", "-q")
+        _git(repo, "config", "core.hooksPath", ".hooks")
+
+    assert _autoloop(repo, "implement", "--issue", "2").returncode == 0
+    assert _autoloop(repo, "review-pr", "3").returncode == 0
+
+    lines = set(log.read_text(encoding="utf-8").splitlines())
+    assert not [line for line in lines if not line.endswith("token=")]
+    # The hooks of the agent's commits, and of a checkout, run as before.
+    assert {"pre-commit token=", "post-checkout token="} <= lines
+    assert "pre-push token=" not in lines
+
+
+@pytest.mark.parametrize("source", [5, None])
+def test_merge_request_of_a_fork_is_not_reviewed(gh, server, repo, source):
+    """None: the fork was deleted."""
+    server.change(lambda s: s["merge_requests"]["2"].update(source_project_id=source))
+    view = json.loads(gh("pr", "view", "2", "--json", "isCrossRepository"))
+    assert view == {"isCrossRepository": True}
+    result = _autoloop(repo, "review-pr", "2")
+    assert result.returncode == 1
+    assert "PR #2 comes from outside" in result.stderr
+    assert server.claude() == []
+    assert gitlab.main(["pr", "checkout", "2", "--repo", REPO]) == 1
+
+
+def test_only_gitlab_com_is_asked(server, repo, monkeypatch):
+    """Without the option, glab takes the server from the folder or from GITLAB_HOST."""
+    monkeypatch.setenv("GITLAB_HOST", "gitlab.example.com")
+    assert _autoloop(repo, "implement", "--issue", "2").returncode == 0
+    for call in server.started():
+        assert call["args"][:3] == ["api", "--hostname", "gitlab.com"]
+
+
+def test_comments_and_files_are_read_to_the_last_page(gh, server):
+    note = [note for note in _read("mr_notes") if not note["system"]][0]
+    file = _read("diffs")[0]
+
+    def change(state):
+        state["notes"]["issues/2"] = [note | {"body": str(n)} for n in range(230)]
+        state["merge_requests"]["2"]["diffs"] = [file | {"new_path": str(n)} for n in range(230)]
+
+    server.change(change)
+    comments = json.loads(gh("issue", "view", "2", "--json", "comments"))["comments"]
+    assert [comment["body"] for comment in comments] == [str(n) for n in range(230)]
+    assert len(gh("pr", "diff", "2", "--name-only").splitlines()) == 230
+
+
+def test_builds_side_by_side_name_the_merge_request_and_not_an_issue(server, repo):
+    """`#3` in the comment on !4 left a note on the issue #3, which has nothing to do with it."""
+    (server.folder / "same-file").touch()
+    result = _autoloop(repo, "implement", "--max-parallel", "2")
+    assert "Implemented 2 issue(s)" in result.stdout, result.stderr
+    notes = _notes(server, "merge_requests/3") + _notes(server, "merge_requests/4")
+    assert re.search(r"\*\*![34] was built at the same time", notes)
+    descriptions = [server.state["merge_requests"][n]["description"] for n in "34"]
+    for text in (notes, *descriptions):
+        assert set(re.findall(r"#(\d+)", text)) <= {"2", "4"}
+    assert "#3" not in notes and "#4" not in notes
+
+
+# --- The script for a real round ---
+
+
+@pytest.fixture()
+def marked(server) -> None:
+    project = {"path_with_namespace": REPO, "visibility": "private", "default_branch": "main"}
+
+    def mark(state):
+        state["others"][PROJECT] = project
+        state["labels"] = {"autoloop-test-project": {"description": REPO}}
+
+    server.change(mark)
+
+
+def _run_round(capsys) -> tuple[int, str]:
+    code = gitlab_round.main()
+    return code, capsys.readouterr().err
+
+
+def test_round_accepts_a_marked_project(marked):
+    assert gitlab_round.check_project(REPO)["default_branch"] == "main"
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (lambda state: state["others"][PROJECT].update(visibility="public"), "isn't private"),
+        (lambda state: state["labels"].clear(), "isn't marked as a test project"),
+        # A copy, which has the label of the original.
+        (
+            lambda state: state["labels"]["autoloop-test-project"].update(description="acme/fox"),
+            "isn't marked as a test project",
+        ),
+        (lambda state: state["others"].update({PROJECT: {}}), "The project can't be read"),
+        (lambda state: state.update(always=["", NO_NETWORK, 1]), "GitLab can't be reached"),
+    ],
+)
+def test_round_refuses_other_projects(server, marked, monkeypatch, capsys, change, expected):
+    monkeypatch.setenv("GITLAB_TEST_PROJECT", REPO)
+    server.change(change)
+    code, err = _run_round(capsys)
+    assert code == 1
+    assert expected in err
+    assert server.asked("POST") + server.asked("PUT") == []
+
+
+def test_round_needs_an_address_and_a_token(server, monkeypatch, capsys):
+    monkeypatch.delenv("GITLAB_TEST_PROJECT", raising=False)
+    assert _run_round(capsys) == (1, "Set GITLAB_TEST_PROJECT and GITLAB_TOKEN.\n")
+    assert server.started() == []
+
+
+@pytest.fixture()
+def round_env(server, repo, marked) -> dict[str, str]:
+    """The script clones from a folder here. Its project is the one of the whole builds."""
+    link = server.folder / "projects" / f"{REPO}.git"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(server.folder / "origin.git")
+    server.change(lambda state: state["others"][PROJECT].update(default_branch="trunk"))
+    server.change(lambda state: state["issues"].pop("4"))
+    return dict(os.environ) | {"GITLAB_TEST_PROJECT": REPO}
+
+
+ROUND = f"""{RESET}
+import sys
+from scripts import gitlab_round
+gitlab_round.SERVER = sys.argv[1]
+gitlab_round.CLAUDE = sys.argv[2] or gitlab_round.CLAUDE
+sys.exit(gitlab_round.main())
+"""
+HANGING = """#!{python}
+import os, pathlib, time
+pathlib.Path("PLACE").write_text(str(os.getpid()))  # {verdict!r}
+time.sleep(600)
+"""
+
+
+def _start_round(server, env, claude: str = "") -> subprocess.Popen:
+    command = [sys.executable, "-c", ROUND, str(server.folder / "projects"), claude]
+    root = Path(__file__).parent.parent
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT, "text": True}
+    return subprocess.Popen(command, cwd=root, env=env, start_new_session=True, **pipes)
+
+
+def _open(server, kind: str) -> list[str]:
+    return [number for number, item in server.state[kind].items() if item["state"] == "opened"]
+
+
+def test_two_rounds(server, round_env):
+    """The second one uses the issue again, and closes what a killed one has left."""
+    for _ in range(2):
+        with _start_round(server, round_env) as proc:
+            out, _ = proc.communicate(timeout=120)
+        assert proc.returncode == 0, out
+        assert "The round passed." in out
+        assert "quick_brown" not in out
+        assert (_open(server, "issues"), _open(server, "merge_requests")) == (["2"], [])
+        # As if the script had been killed right after the build.
+        server.change(lambda state: state["merge_requests"]["3"].update(state="opened"))
+        server.change(lambda state: state["issues"]["4"].update(state="opened"))
+    assert list(server.state["issues"]) == ["2", "3", "4"]
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+def test_signal_ends_the_build_of_a_round(server, round_env, signum):
+    place = server.folder / "agent.pid"
+    with _start_round(server, round_env, HANGING.replace("PLACE", str(place))) as proc:
+        server.wait_for(lambda: place.exists() and place.read_text())
+        agent = int(place.read_text())
+        proc.send_signal(signum)
+        out, _ = proc.communicate(timeout=60)
+    assert proc.returncode == 128 + signum, out
+    server.wait_for(lambda: not _pid_alive(agent))
+    assert (_open(server, "issues"), _open(server, "merge_requests")) == (["2"], [])

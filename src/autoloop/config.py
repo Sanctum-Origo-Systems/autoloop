@@ -81,6 +81,7 @@ class RepoContext:
 class AutoLoopConfig:
     # Has no usable default: load_config() refuses a config that doesn't name a repo.
     repo: str = ""
+    forge: str = "github"  # or "gitlab". See gitlab.py
     triage_model: str = "sonnet"
     impl_model: str = "claude-opus-5-6"
     review_model: str = ""
@@ -286,11 +287,15 @@ class SystemicError(Exception):
     """
 
 
-def repo_problem(repo: object) -> str:
-    """Return what is wrong with *repo* as the config's `repo`, or "" if it is owner/name."""
+def repo_problem(repo: object, forge: str = "github") -> str:
+    """Return what is wrong with *repo* as the config's `repo`, or "" if it is owner/name.
+
+    On GitLab, a project can be in groups within groups: group/subgroup/name.
+    """
     if repo is None or repo == "":
         return 'repo is not set in autoloop.toml. Add repo = "owner/name", or run autoloop setup.'
-    if not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII):
+    pattern = r"[\w.-]+(/[\w.-]+)+" if forge == "gitlab" else r"[\w.-]+/[\w.-]+"
+    if not isinstance(repo, str) or not re.fullmatch(pattern, repo, re.ASCII):
         return f'repo must be "owner/name", but autoloop.toml or AUTOLOOP_REPO sets it to {repo!r}.'
     return ""
 
@@ -342,6 +347,7 @@ def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoL
         "test_pattern",
         "jev_api_key_env",
         "default_branch",
+        "forge",
     ):
         if key in data:
             setattr(config, key, data[key])
@@ -364,6 +370,9 @@ def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoL
     ):
         if key in data:
             setattr(config, key, int(data[key]))
+
+    if config.forge not in ("github", "gitlab"):
+        raise ValueError(f"forge must be 'github' or 'gitlab', got '{config.forge}'")
 
     if config.max_pr_review_rounds < 1:
         raise ValueError(
@@ -531,7 +540,7 @@ def load_config(path: Path | None = None, *, require_repo: bool = True) -> AutoL
     if not config.review_model:
         config.review_model = config.impl_model
 
-    if require_repo and (problem := repo_problem(config.repo)):
+    if require_repo and (problem := repo_problem(config.repo, config.forge)):
         raise RepoConfigError(problem)
 
     return config

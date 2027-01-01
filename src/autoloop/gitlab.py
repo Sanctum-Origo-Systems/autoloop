@@ -1,0 +1,829 @@
+"""Answer autoloop's `gh` commands for a repo on GitLab (`forge = "gitlab"`).
+
+The rest of autoloop goes on asking in the terms of `gh`. `prepare` makes each `gh` command that
+this process starts run this module instead, as a process of its own. It asks GitLab through
+`glab api`, and prints what `gh` would print. So exit codes and time limits work as with `gh`.
+
+Only what the commands in COMMANDS ask for is here. Anything else fails with the reason: a wrong
+answer would be worse than none. NOT_ON_GITLAB names it, and a test compares that with every `gh`
+command in the code.
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+from argparse import Namespace
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import quote, urlencode
+
+from autoloop.config import AutoLoopConfig, SystemicError
+from autoloop.redact import clean_output
+from autoloop.review_queue import parse_closes_number
+from autoloop.shell import _end_tree
+
+COMMANDS = ("implement", "review-pr", "prune", "status")
+HOST = "gitlab.com"
+# Where `glab` finds a login in the environment.
+LOGINS = ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN")
+PAGE = 100  # GitLab's maximum
+# After a push, GitLab updates the merge request in the background.
+SETTLE_SECONDS = 60
+PARALLEL_CALLS = 8
+
+
+class GitLabError(Exception):
+    """Why there is no answer. The message ends with `(HTTP <code>)` if GitLab gave one."""
+
+
+# --- In autoloop's own process ---
+
+
+def is_on_gitlab(folder: Path) -> bool:
+    """Say whether autoloop.toml in *folder* says so. If it can't be read, loading it says why."""
+    try:
+        settings = tomllib.loads((folder / "autoloop.toml").read_text("utf-8"))
+    except (OSError, ValueError):
+        return False
+    return settings.get("forge") == "gitlab"
+
+
+def prepare(command: str, folder: Path) -> bool:
+    """If the repo in *folder* is on GitLab, make this process ask GitLab from now on.
+
+    Returns whether it is there. Raises SystemicError if this autoloop *command* can't do that yet.
+    """
+    if not is_on_gitlab(folder):
+        return False
+    if command not in COMMANDS:
+        raise SystemicError(f"`autoloop {command}` doesn't work with GitLab yet.")
+    replace_gh()
+    return True
+
+
+def refuse_other_settings(cfg: AutoLoopConfig, args: Namespace) -> None:
+    """Raise SystemicError, before anything is done, for what a build can't do on GitLab yet."""
+    depth = getattr(args, "depth", None) or cfg.review_depth
+    asked = {
+        "`--auto-fix`": getattr(args, "auto_fix", False),
+        "the attack review (`review.depth`)": depth == "attack",
+        "`auto_merge`": cfg.auto_merge,
+        "the `[merge]` section": cfg.has_merge_rules,
+        "`pr_reviewer`": cfg.pr_reviewer,
+    }
+    if names := [name for name, is_asked in asked.items() if is_asked]:
+        raise SystemicError(f"On GitLab, autoloop can't do this yet: {', '.join(names)}.")
+
+
+def without_logins(env: Mapping[str, str]) -> dict[str, str]:
+    return {name: value for name, value in env.items() if name not in LOGINS}
+
+
+@functools.cache
+def _empty_folder() -> tempfile.TemporaryDirectory:
+    return tempfile.TemporaryDirectory(prefix="autoloop-no-login-")
+
+
+def _agent_env(env: Mapping[str, str]) -> dict[str, str]:
+    """Return the environment for Claude, in which neither `glab` nor git finds glab's login."""
+    env = without_logins(env)
+    number = int(env.get("GIT_CONFIG_COUNT") or 0)
+    return env | {
+        "GLAB_CONFIG_DIR": _empty_folder().name,
+        "GIT_TERMINAL_PROMPT": "0",
+        # An empty helper removes all helpers that the user's settings have for this server.
+        "GIT_CONFIG_COUNT": str(number + 1),
+        f"GIT_CONFIG_KEY_{number}": f"credential.https://{HOST}.helper",
+        f"GIT_CONFIG_VALUE_{number}": "",
+    }
+
+
+def _asks_server(command: list[str]) -> bool:
+    """True for a git command that talks to the server."""
+    words = iter(command[1:])
+    for word in words if command[0] == "git" else ():
+        if word in ("-C", "-c"):
+            next(words, None)
+        elif not word.startswith("-"):
+            return word in ("fetch", "push", "pull", "ls-remote", "clone")
+    return False
+
+
+def _without_hooks(command: list[str]) -> list[str]:
+    """Return the git *command* so that it runs no hook, from the repo's files or from `.git`."""
+    return ["git", "-c", f"core.hooksPath={os.devnull}", *command[1:]]
+
+
+def _translate(command: object, env: Mapping[str, str]) -> tuple[object, Mapping[str, str]]:
+    """Return what to start instead of *command*, and its environment.
+
+    What autoloop starts gets no login if it needs none: the agent, and the tests and hooks, which
+    run the agent's code. Git would pass the login on to hooks, so there are none where it has it.
+    """
+    if not isinstance(command, (list, tuple)) or not command:  # for a shell
+        return command, without_logins(env)
+    if command[0] == "gh":
+        # -P: the current folder can have a folder `autoloop`.
+        own = [sys.executable, "-P", "-X", "utf8", "-m", "autoloop.gitlab"]
+        return [*own, *command[1:]], env
+    if command[0] == "claude":
+        # As the rule for `gh` in .claude/settings.json. The next option ends the list of rules.
+        rules = ["--disallowedTools", "Bash(glab *)"]
+        has_options = list(command[1:3]) == ["-p", "--model"]
+        return [*command[:2], *rules, *command[2:]] if has_options else command, _agent_env(env)
+    if _asks_server(command):
+        return _without_hooks(command), env
+    is_own = command[0] in ("autoloop", sys.executable)
+    return command, env if is_own else without_logins(env)
+
+
+def replace_gh() -> None:
+    """Run this module whenever this process starts `gh`. Doing it twice changes nothing.
+
+    This changes the class itself. `own_sessions` puts a subclass in its place for a while, and
+    so it doesn't matter which of the two comes first or ends first.
+    """
+    popen = subprocess.Popen.__mro__[-2]  # the original, also within `own_sessions`
+    start, kill = popen.__init__, popen.kill
+    if hasattr(start, "for_gitlab"):
+        return
+
+    def start_translated(self, args, *others, **kwargs):
+        env = kwargs.get("env")
+        command, kwargs["env"] = _translate(args, os.environ if env is None else env)
+        start(self, command, *others, **kwargs)
+        self.args = args  # for error messages
+        self._has_children = command is not args and args[0] == "gh"
+
+    def kill_with_glab(self):
+        """End `glab` too. `subprocess.run` calls this on a time limit, a signal and Ctrl-C."""
+        if getattr(self, "_has_children", False):
+            self._has_children = False  # `_end_tree` can call this again
+            _end_tree(self, 0)
+        else:
+            kill(self)
+
+    start_translated.for_gitlab = True
+    popen.__init__, popen.kill = start_translated, kill_with_glab
+
+
+def show_notes(result: subprocess.CompletedProcess) -> None:
+    """Print what a command that worked says on stderr, each line once."""
+    for line in (result.stderr or "").splitlines():
+        if line not in _shown:
+            _shown.add(line)
+            print(line)
+
+
+_shown: set[str] = set()
+
+
+def as_typed(command: list[str], forge: str) -> str:
+    """Return a `gh issue edit` command that changes labels as a person has to type it."""
+    if forge == "gitlab":
+        options = {"--add-label": "--label", "--remove-label": "--unlabel"}
+        command = ["glab", "issue", "update", *(options.get(word, word) for word in command[3:])]
+    return shlex.join(command)
+
+
+# --- Asking GitLab ---
+
+
+def _reason(result: subprocess.CompletedProcess) -> str:
+    """Say why `glab api` failed. GitLab's reason is in stdout, and the status in stderr."""
+    # glab leaves the status out if the reason is a list, as when a merge request exists already.
+    status = re.search(r"HTTP \d{3}", result.stderr)
+    if not result.stdout.strip() and not status:
+        return "GitLab can't be reached: " + " ".join(clean_output(result.stderr).split())
+    try:
+        answer = json.loads(result.stdout)
+        text = answer.get("error_description") or answer.get("message") or answer["error"]
+        text = text if isinstance(text, str) else json.dumps(text)
+    except (ValueError, AttributeError, KeyError):
+        text = _shorten(result.stdout)
+    return " ".join(f"GitLab: {clean_output(text)}".split()) + (f" ({status[0]})" if status else "")
+
+
+def _shorten(text: str) -> str:
+    """Return the start of an answer that isn't what was asked for."""
+    return " ".join(clean_output(text).split())[:200] or "it is empty"
+
+
+def _glab(path: str, method: str = "GET", data: dict | None = None) -> str:
+    # Without --hostname, glab takes the host from the current folder, which can be any.
+    command = ["glab", "api", "--hostname", HOST, "--method", method, path]
+    if data is not None:
+        command += ["--header", "Content-Type: application/json", "--input", "-"]
+    try:
+        result = subprocess.run(
+            command,
+            input=None if data is None else json.dumps(data),
+            stdin=subprocess.DEVNULL if data is None else None,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except OSError as exc:
+        raise GitLabError(f"glab, GitLab's command line tool, couldn't be started: {exc}") from exc
+    if result.returncode != 0:
+        raise GitLabError(_reason(result))
+    return result.stdout
+
+
+def ask(path: str, method: str = "GET", data: dict | None = None) -> dict | list:
+    text = _glab(path, method, data)
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise GitLabError(f"GitLab's answer can't be read: {_shorten(text)}") from exc
+
+
+def ask_all(path: str, limit: int | None = None, **options) -> list[dict]:
+    """Return the entries of all pages, or the first *limit* ones."""
+    found: list[dict] = []
+    page = 1
+    while limit is None or len(found) < limit:
+        answer = ask(f"{path}?{urlencode({**options, 'per_page': PAGE, 'page': page})}")
+        if not isinstance(answer, list):
+            raise GitLabError("GitLab's answer is not a list")
+        found += answer
+        if len(answer) < PAGE:
+            break
+        page += 1
+    return found[:limit]
+
+
+def _project(repo: str) -> str:
+    return f"projects/{quote(repo, safe='')}"
+
+
+def _read_mr(repo: str, number: str, *, settled: bool = False) -> dict:
+    """Return a merge request.
+
+    With *settled*, wait until it has the last commit of its branch. Until then, GitLab still
+    shows the commit and the diff from before a push, or no diff at all for a new one.
+    """
+    path = f"{_project(repo)}/merge_requests/{number}"
+    end = time.monotonic() + SETTLE_SECONDS
+    while True:
+        mr = ask(path)
+        if not settled or mr["state"] != "opened" or _is_from_outside(mr):
+            return mr
+        branch = quote(mr["source_branch"], safe="")
+        head = ask(f"{_project(repo)}/repository/branches/{branch}")["commit"]["id"]
+        if mr["sha"] == head and mr["prepared_at"]:
+            return mr
+        if time.monotonic() > end:
+            raise GitLabError(f"GitLab still hasn't added the last push to !{number}")
+        time.sleep(1)
+
+
+# --- In the form of gh ---
+
+
+def _is_from_outside(mr: dict) -> bool:
+    return mr["source_project_id"] != mr["target_project_id"]
+
+
+def _is_public(item: dict, *names: str) -> bool:
+    """True if GitLab says that an issue or a note is not confidential. In doubt, it is."""
+    return all(item.get(name) is False for name in names)
+
+
+def _comments(path: str) -> list[dict]:
+    """Return what people and programs wrote: no notes of GitLab itself, and none on the code.
+
+    Internal notes, which only members of the project can read, are left out.
+    """
+    notes = ask_all(f"{path}/notes", sort="asc", order_by="created_at")
+    notes = [note for note in notes if not note["system"] and note["type"] != "DiffNote"]
+    return [note for note in notes if _is_public(note, "internal", "confidential")]
+
+
+def _as_gh_comments(path: str) -> list[dict]:
+    return [
+        {
+            "author": {"login": note["author"]["username"]},
+            "body": note["body"],
+            "createdAt": note["created_at"],
+        }
+        for note in _comments(path)
+    ]
+
+
+def _mergeable(mr: dict) -> str:
+    """Return whether there are conflicts. GitLab's other obstacles aren't in gh's `mergeable`."""
+    status = mr["detailed_merge_status"]
+    if status == "conflict" or mr["has_conflicts"]:
+        return "CONFLICTING"
+    # GitLab finds out in the background, and starts when somebody asks.
+    return "UNKNOWN" if status in ("unchecked", "checking", "preparing") else "MERGEABLE"
+
+
+# Of jobs and pipelines. All others are still going on.
+_CONCLUSIONS = {
+    "success": "SUCCESS",
+    "failed": "FAILURE",
+    "canceled": "CANCELLED",
+    "skipped": "SKIPPED",
+    "manual": "NEUTRAL",
+}
+
+
+def _read_jobs(repo: str, pipeline_id: int | str) -> list[dict]:
+    """Return the jobs of a pipeline, with gh's `conclusion`, which is "" for a running one."""
+    jobs = ask_all(f"{_project(repo)}/pipelines/{pipeline_id}/jobs")
+    for job in jobs:
+        job["conclusion"] = _CONCLUSIONS.get(job["status"], "")
+        if job["conclusion"] == "FAILURE" and job["allow_failure"]:
+            job["conclusion"] = "NEUTRAL"
+    return jobs
+
+
+def _checks(mr: dict, repo: str) -> list[dict]:
+    """Return the jobs of the newest pipeline as checks. A project without pipelines has none."""
+    pipeline = mr["head_pipeline"]
+    if not pipeline:
+        return []
+    conclusion = _CONCLUSIONS.get(pipeline["status"], "")
+    whole = [{"name": "pipeline", "conclusion": conclusion, "link": pipeline["web_url"]}]
+    if pipeline["sha"] != mr["sha"]:  # the one for the last push isn't there yet
+        return [{**whole[0], "conclusion": ""}]
+    # Without a job, it failed at the start: a mistake in the file, or an account that GitLab
+    # hasn't verified.
+    return [
+        {"name": job["name"], "conclusion": job["conclusion"], "link": job["web_url"]}
+        for job in _read_jobs(repo, pipeline["id"])
+    ] or whole
+
+
+def _changed_files(path: str) -> list[str]:
+    return [file["new_path"] for file in ask_all(f"{path}/diffs")]
+
+
+Field = Callable[[dict, str], object]
+
+_BOTH: dict[str, Field] = {
+    "number": lambda item, repo: item["iid"],
+    "title": lambda item, repo: item["title"],
+    "body": lambda item, repo: item["description"] or "",
+    "url": lambda item, repo: item["web_url"],
+    "labels": lambda item, repo: [{"name": name} for name in item["labels"]],
+}
+_ISSUE: dict[str, Field] = _BOTH | {
+    "state": lambda issue, repo: "CLOSED" if issue["state"] == "closed" else "OPEN",
+    "comments": lambda issue, repo: _as_gh_comments(f"{_project(repo)}/issues/{issue['iid']}"),
+}
+_MR: dict[str, Field] = _BOTH | {
+    # `locked` is a merge request that is being merged right now.
+    "state": lambda mr, repo: {"merged": "MERGED", "closed": "CLOSED"}.get(mr["state"], "OPEN"),
+    "headRefName": lambda mr, repo: mr["source_branch"],
+    "baseRefName": lambda mr, repo: mr["target_branch"],
+    "headRefOid": lambda mr, repo: mr["sha"],
+    "isCrossRepository": lambda mr, repo: _is_from_outside(mr),
+    "mergeable": lambda mr, repo: _mergeable(mr),
+    "isDraft": lambda mr, repo: mr["draft"],
+    "files": lambda mr, repo: [
+        {"path": path} for path in _changed_files(f"{_project(repo)}/merge_requests/{mr['iid']}")
+    ],
+    "commits": lambda mr, repo: [
+        {"oid": commit["id"]}
+        for commit in ask_all(f"{_project(repo)}/merge_requests/{mr['iid']}/commits")
+    ],
+    "comments": lambda mr, repo: _as_gh_comments(f"{_project(repo)}/merge_requests/{mr['iid']}"),
+}
+# These change with a push.
+_OF_LAST_PUSH = {"headRefOid", "commits", "mergeable"}
+
+
+def _pick(item: dict, fields: dict[str, Field], names: list[str], repo: str) -> dict:
+    return {name: fields[name](item, repo) for name in names}
+
+
+def _list(kind: str, options: dict) -> str:
+    repo, names = options["repo"], options["json"]
+    fields = _ISSUE if kind == "issues" else _MR
+    states = {"open": "opened", "closed": "closed", "all": "all"}
+    search = {"state": states[options.get("state", "open")]}
+    if label := options.get("label"):
+        search["labels"] = label
+    if branch := options.get("head"):
+        search["source_branch"] = branch
+    found = ask_all(f"{_project(repo)}/{kind}", int(options.get("limit", 30)), **search)
+    if kind == "issues":
+        for issue in found:
+            if not _is_public(issue, "confidential"):
+                print(_leave_alone(issue["iid"]), file=sys.stderr)
+        found = [issue for issue in found if _is_public(issue, "confidential")]
+    with ThreadPoolExecutor(PARALLEL_CALLS) as pool:  # some fields take a question each
+        return json.dumps(list(pool.map(lambda item: _pick(item, fields, names, repo), found)))
+
+
+def _leave_alone(number: int | str) -> str:
+    """Say that an issue is confidential. What is in it, also its title, must not get out."""
+    return f"Issue #{number} is confidential on GitLab, so AutoLoop leaves it alone."
+
+
+def _read_issue(repo: str, number: str) -> dict:
+    """Return an issue. For AutoLoop, a confidential one isn't there, as for other people."""
+    issue = ask(f"{_project(repo)}/issues/{number}")
+    if not _is_public(issue, "confidential"):
+        raise GitLabError(f"{_leave_alone(issue['iid'])} (HTTP 404)")
+    return issue
+
+
+def _view_issue(options: dict, number: str) -> str:
+    repo, names = options["repo"], options["json"]
+    return json.dumps(_pick(_read_issue(repo, number), _ISSUE, names, repo))
+
+
+def _view_mr(options: dict, number: str) -> str:
+    repo, names = options["repo"], options["json"]
+    mr = _read_mr(repo, number, settled=bool(_OF_LAST_PUSH & set(names)))
+    return json.dumps(_pick(mr, _MR, names, repo))
+
+
+def _edit(kind: str, options: dict, number: str) -> str:
+    """Change labels, in one step. GitLab creates a label that doesn't exist yet."""
+    data = {
+        name: ",".join(labels)
+        for name, labels in (
+            ("add_labels", options.get("add-label")),
+            ("remove_labels", options.get("remove-label")),
+        )
+        if labels
+    }
+    if not data:
+        raise GitLabError("there are no labels to change")
+    return ask(f"{_project(options['repo'])}/{kind}/{number}", "PUT", data)["web_url"]
+
+
+def for_gitlab(text: str) -> str:
+    """Return a text for GitHub so that it means the same on GitLab.
+
+    Merge requests are written with `!`, because they have numbers of their own: #5 is always the
+    issue. And GitLab obeys a line such as `/close` or `/Merge now`, also in the middle of a text.
+    """
+    text = re.sub(r"\b(PR|pull request) #(?=\d)", r"\1 !", text, flags=re.IGNORECASE)
+    return re.sub(r"^([ \t]*)/(?=[\w-]+(?:\s|$))", r"\1\/", text, flags=re.MULTILINE)
+
+
+def _comment(kind: str, options: dict, number: str) -> str:
+    path = f"{_project(options['repo'])}/{kind}/{number}/notes"
+    ask(path, "POST", {"body": for_gitlab(options["body"])})["id"]  # there if it was taken
+    return ""
+
+
+def _create_mr(options: dict) -> str:
+    if number := parse_closes_number(options["body"]):  # the issue that was built
+        _read_issue(options["repo"], str(number))  # it can be confidential by now
+    data = {
+        "source_branch": options["head"],
+        "target_branch": options["base"],
+        "title": for_gitlab(options["title"]),
+        "description": for_gitlab(options["body"]),
+    }
+    return ask(f"{_project(options['repo'])}/merge_requests", "POST", data)["web_url"]
+
+
+def _diff(options: dict, number: str) -> str:
+    repo = options["repo"]
+    _read_mr(repo, number, settled=True)
+    path = f"{_project(repo)}/merge_requests/{number}"
+    if "name-only" in options:
+        return "\n".join(_changed_files(path))
+    diff = _glab(f"{path}/raw_diffs")
+    if not diff.startswith("diff --git "):  # or the reviewer would get a login page, or nothing
+        raise GitLabError(f"GitLab gave no diff for !{number}: {_shorten(diff)}")
+    return diff
+
+
+def _checkout(options: dict, number: str) -> str:
+    """Check out the branch of the merge request in the current folder, as `gh` does."""
+    mr = _read_mr(options["repo"], number)
+    if _is_from_outside(mr):
+        raise GitLabError(f"!{number} comes from another project")
+    branch = mr["source_branch"]
+    ref = f"refs/remotes/origin/{branch}"
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        command, env = _translate(["git", *args], os.environ)
+        return subprocess.run(command, env=env, capture_output=True, text=True, errors="replace")
+
+    steps = [["fetch", "origin", f"+refs/heads/{branch}:{ref}"]]
+    if git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").returncode == 0:
+        steps += [["checkout", branch], ["merge", "--ff-only", ref]]
+    else:
+        steps += [["checkout", "-b", branch, "--track", f"origin/{branch}"]]
+    for step in steps:
+        if (result := git(*step)).returncode != 0:
+            raise GitLabError(result.stderr.strip() or f"git {step[0]} failed")
+    return ""
+
+
+_BUCKETS = {
+    "SUCCESS": "pass",
+    "FAILURE": "fail",
+    "CANCELLED": "cancel",
+    "SKIPPED": "skipping",
+    "NEUTRAL": "skipping",
+    "": "pending",
+}
+
+
+_CHECK: dict[str, Field] = {
+    "bucket": lambda check, repo: _BUCKETS[check["conclusion"]],
+    "name": lambda check, repo: check["name"],
+    "link": lambda check, repo: check["link"],
+}
+
+
+def _list_checks(options: dict, number: str) -> str:
+    repo = options["repo"]
+    mr = _read_mr(repo, number, settled=True)
+    checks = _checks(mr, repo)
+    if not checks:
+        raise GitLabError(f"no checks reported on the '{mr['source_branch']}' branch")
+    return json.dumps([_pick(check, _CHECK, options["json"], repo) for check in checks])
+
+
+_RUN: dict[str, Field] = {
+    "databaseId": lambda pipeline, repo: pipeline["id"],
+    # A project has one pipeline for a push, where GitHub can have several workflows.
+    "workflowDatabaseId": lambda pipeline, repo: 1,
+    "workflowName": lambda pipeline, repo: "Pipeline",
+    "conclusion": lambda pipeline, repo: _CONCLUSIONS.get(pipeline["status"], "").lower(),
+    "url": lambda pipeline, repo: pipeline["web_url"],
+}
+
+
+def _list_runs(options: dict) -> str:
+    repo, names = options["repo"], options["json"]
+    if options["status"] != "completed":
+        raise GitLabError("autoloop can only ask GitLab for finished pipelines")
+    search = {"ref": options["branch"], "source": options["event"], "scope": "finished"}
+    found = ask_all(f"{_project(repo)}/pipelines", int(options.get("limit", 20)), **search)
+    return json.dumps([_pick(pipeline, _RUN, names, repo) for pipeline in found])
+
+
+def _closing_mrs(options: dict, path: str) -> str:
+    """Answer the question which open pull requests close an issue."""
+    values = dict(option.split("=", 1) for option in options["f"] + options.get("F", []))
+    path = f"{_project(values['owner'] + '/' + values['name'])}/issues/{values['number']}"
+    nodes = [
+        {
+            "number": mr["iid"],
+            "url": mr["web_url"],
+            "state": "OPEN",
+            "isCrossRepository": _is_from_outside(mr),
+            "headRefName": mr["source_branch"],
+            "repository": {"nameWithOwner": mr["references"]["full"].split("!")[0]},
+        }
+        for mr in ask_all(f"{path}/closed_by")
+        if mr["state"] in ("opened", "locked")
+    ]
+    # The project's name as GitLab writes it, because autoloop.toml can have another case.
+    name = ask(path)["references"]["full"].split("#")[0]
+    issue = {"closedByPullRequestsReferences": {"nodes": nodes}}
+    return json.dumps({"data": {"repository": {"nameWithOwner": name, "issue": issue}}})
+
+
+def _rest_issue(issue: dict) -> dict:
+    """Return an issue that another one depends on. Of a confidential one, only the state."""
+    is_public = _is_public(issue, "confidential")
+    # GitLab doesn't ask why an issue is closed, so nothing says "not planned".
+    is_replaced = issue["moved_to_id"] or issue["_links"].get("closed_as_duplicate_of")
+    reason = "not_planned" if is_replaced else "completed"
+    is_closed = issue["state"] == "closed"
+    return {
+        "number": issue["iid"],
+        "title": issue["title"] if is_public else "",
+        "body": issue["description"] if is_public else "",
+        "labels": [{"name": name} for name in issue["labels"] if is_public],
+        "state": "closed" if is_closed else "open",
+        "state_reason": reason if is_closed else None,
+    }
+
+
+def _view_rest_issue(options: dict, repo: str, number: str) -> str:
+    issue = _rest_issue(ask(f"{_project(repo)}/issues/{number}"))
+    return issue["state"] if "jq" in options else json.dumps(issue)
+
+
+def _list_rest_comments(options: dict, repo: str, number: str) -> str:
+    # Issues and pull requests share this path on GitHub. autoloop only asks for the latter.
+    notes = _comments(f"{_project(repo)}/merge_requests/{number}")
+    lines = ({"login": note["author"]["username"], "body": note["body"]} for note in notes)
+    return "\n".join(map(json.dumps, lines))
+
+
+def _list_rest_jobs(options: dict, repo: str, pipeline_id: str) -> str:
+    jobs = [
+        {"id": job["id"], "name": job["name"], "conclusion": job["conclusion"].lower()}
+        for job in _read_jobs(repo, pipeline_id)
+    ]
+    return json.dumps({"jobs": jobs})
+
+
+# --- The command line ---
+
+
+@dataclass(frozen=True)
+class _Command:
+    """A `gh` command that has an answer. *needed* and *other* are its options, without dashes."""
+
+    run: Callable[..., str]
+    count: int = 0  # how many arguments it has
+    needed: tuple[str, ...] = ()
+    other: tuple[str, ...] = ()
+    fields: Mapping[str, Field] = field(default_factory=dict)  # for --json
+
+
+_LABELS = ("add-label", "remove-label")
+_FLAGS = ("name-only", "paginate")
+_REPEATED = (*_LABELS, "f", "F")
+
+_COMMANDS = {
+    "issue list": _Command(
+        lambda options: _list("issues", options),
+        needed=("repo", "json"),
+        other=("label", "state", "limit"),
+        fields=_ISSUE,
+    ),
+    "issue view": _Command(_view_issue, 1, ("repo", "json"), fields=_ISSUE),
+    "issue edit": _Command(lambda *args: _edit("issues", *args), 1, ("repo",), _LABELS),
+    "issue comment": _Command(lambda *args: _comment("issues", *args), 1, ("repo", "body")),
+    "pr list": _Command(
+        lambda options: _list("merge_requests", options),
+        needed=("repo", "json"),
+        other=("head", "state", "limit"),
+        fields=_MR,
+    ),
+    "pr view": _Command(_view_mr, 1, ("repo", "json"), fields=_MR),
+    "pr edit": _Command(lambda *args: _edit("merge_requests", *args), 1, ("repo",), _LABELS),
+    "pr comment": _Command(lambda *args: _comment("merge_requests", *args), 1, ("repo", "body")),
+    "pr create": _Command(_create_mr, needed=("repo", "title", "body", "head", "base")),
+    "pr diff": _Command(_diff, 1, ("repo",), ("name-only",)),
+    "pr checkout": _Command(_checkout, 1, ("repo",)),
+    "pr checks": _Command(_list_checks, 1, ("repo", "json"), fields=_CHECK),
+    "run list": _Command(
+        _list_runs,
+        needed=("repo", "json", "branch", "event", "status"),
+        other=("limit",),
+        fields=_RUN,
+    ),
+}
+
+# The same for `gh api`: (path, --jq) -> function. It gets the groups of the path.
+_REPO = r"repos/([\w.-]+(?:/[\w.-]+)+)"
+_API: dict[tuple[str, str | None], Callable[..., str]] = {
+    ("user", ".login"): lambda options: ask("user")["username"],
+    (rf"{_REPO}/issues/(\d+)", None): _view_rest_issue,
+    (rf"{_REPO}/issues/(\d+)", ".state"): _view_rest_issue,
+    (
+        rf"{_REPO}/issues/(\d+)/comments\?per_page=100",
+        ".[] | {login: .user.login, body: .body}",
+    ): _list_rest_comments,
+    (rf"{_REPO}/actions/runs/(\d+)/jobs\?per_page=100", None): _list_rest_jobs,
+}
+_QUERIES = {"closedByPullRequestsReferences": _closing_mrs}
+
+# What autoloop asks `gh` and gets no answer for on GitLab, and what it is for.
+NOT_ON_GITLAB = {
+    "pr merge": "auto-merge",
+    "pr create --assignee": "`pr_reviewer`",
+    "pr view --json statusCheckRollup": "`fix-pr`",
+    "pr list --json changedFiles": "the `[merge]` section",
+    "api REPO/pulls/N/files": "the `[merge]` section",
+    "issue edit --body-file": "the Review Queue issue",
+    "issue pin": "the Review Queue issue",
+    "api REPO/pulls": "the Review Queue issue",
+    "issue create": "`plan` and `triage`",
+    "issue edit --title": "`plan`",
+    "issue edit --body": "`plan` and `triage`",
+    "issue close": "`triage`",
+    "api graphql closingIssuesReferences": "`auto-close-parent`",
+    "pr list --json author": "`eval`",
+    "pr list --json closedAt": "`eval`",
+    "pr list --json mergedAt": "`eval`",
+    "pr close": "`jev-report`",
+    "pr list without --repo": "`jev-report`",
+    "pr list --json createdAt": "`jev-report`",
+    "api -H": "`jev-report`",
+    "api REPO/compare/N...N": "`jev-report`",
+    "auth status": "`doctor`",
+    "repo view": "`setup`",
+    "label create": "`init` and `upgrade`",
+    "label list": "`upgrade`",
+}
+
+
+def _parse(args: list[str]) -> tuple[Callable[..., str] | None, dict, list[str], list[str]]:
+    """Return the function for a `gh` command, its options and arguments, and what is unknown."""
+    if args[:1] == ["api"]:
+        return _parse_api(args[1:])
+    name = " ".join(args[:2])
+    command = _COMMANDS.get(name)
+    if not command:
+        return None, {}, [], [name]
+    known = (*command.needed, *command.other)
+    options, others, unknown = _parse_options(args[2:], known)
+    unknown = [f"{name} {option}" for option in unknown]
+    unknown += [f"{name} without --{n}" for n in command.needed if n not in options]
+    if len(others) != command.count or not all(other.isdecimal() for other in others):
+        unknown.append(f"{name} {' '.join(others)}".strip())
+    if "json" in options:
+        options["json"] = options["json"].split(",")
+        extra = [n for n in options["json"] if n not in command.fields]
+        unknown += [f"{name} --json {n}" for n in extra]
+    return command.run, options, others, unknown
+
+
+def _parse_options(args: list[str], known: tuple[str, ...]) -> tuple[dict, list[str], list[str]]:
+    """Return the options, the other arguments, and the options that aren't *known*."""
+    options: dict = {}
+    others, unknown = [], []
+    rest = iter(args)
+    for arg in rest:
+        option = arg.lstrip("-")
+        if option == arg:
+            others.append(arg)
+        elif option in _FLAGS:
+            options[option] = True
+        elif option in _REPEATED:
+            options.setdefault(option, []).append(next(rest, ""))
+        else:
+            options[option] = next(rest, "")
+        if option != arg and option not in known:
+            unknown.append(arg)
+    return options, others, unknown
+
+
+def _parse_api(args: list[str]) -> tuple[Callable[..., str] | None, dict, list[str], list[str]]:
+    options, others, unknown = _parse_options(args, ("jq", "paginate", "f", "F"))
+    unknown = [f"api {option}" for option in unknown]
+    path = others[0] if len(others) == 1 else " ".join(others)
+    if path == "graphql":
+        query = next((o for o in options.get("f", []) if o.startswith("query=")), "")
+        name = (re.findall(r"\w+References", query) or ["query"])[0]
+        run = _QUERIES.get(name)
+        return run, options, others, unknown + ([] if run else [f"api graphql {name}"])
+    for (pattern, jq), run in _API.items():
+        match = re.fullmatch(pattern, path)
+        if match and jq == options.get("jq"):
+            return run, options, list(match.groups()), unknown
+    # A message has to name it in the same way for all repos and numbers.
+    path = re.sub(r"^repos/[^?]+?(?=/(issues|pulls|actions|compare)/|/\w+(\?|$))", "REPO", path)
+    path = re.sub(r"(?<=/compare/).+", "N...N", path)
+    path = re.sub(r"\d+", "N", path).split("?")[0]
+    path += f" --jq {options['jq']}" if "jq" in options else ""
+    return None, options, others, [*unknown, f"api {path}"]
+
+
+def find_unknown(args: list[str]) -> list[str]:
+    """Return the parts of a `gh` command that have no answer. NOT_ON_GITLAB names them."""
+    return _parse(args)[-1]
+
+
+def answer(args: list[str]) -> str:
+    """Return what `gh` *args* would print. Raises GitLabError if that isn't possible."""
+    run, options, others, unknown = _parse(args)
+    if run is None or unknown:
+        what = ", ".join(
+            f"`gh {part}`" + (f" ({NOT_ON_GITLAB[part]})" if part in NOT_ON_GITLAB else "")
+            for part in unknown
+        )
+        raise GitLabError(f"autoloop has no answer from GitLab yet for {what}")
+    return run(options, *others)
+
+
+def main(args: list[str]) -> int:
+    shown = " ".join(args[:1] if args[:1] == ["api"] else args[:2])
+    try:
+        text = answer(args)
+    except GitLabError as exc:
+        print(f"{exc} [gh {shown}]", file=sys.stderr)
+        return 1
+    except (KeyError, TypeError, AttributeError, IndexError) as exc:
+        print(f"GitLab's answer can't be read: {exc!r} [gh {shown}]", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    if text:
+        print(text, end="" if text.endswith("\n") else "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,63 @@
+{
+ "id": 1002,
+ "iid": 3,
+ "project_id": 1001,
+ "title": "feat: median of a list of numbers",
+ "description": "## Context\n`mean` is there, `median` is missing.\n\n## Acceptance Criteria\n- [ ] `median([3, 1, 2])` returns 2\n- [ ] `median([4, 1, 3, 2])` returns 2.5\n- [ ] `median([])` raises a ValueError, as `mean` does\n\n## Files to Modify\n- `src/fox_tools/numbers.py`\n- `tests/test_numbers.py`",
+ "state": "closed",
+ "created_at": "2026-12-31T18:04:18.451Z",
+ "updated_at": "2026-12-31T18:17:47.748Z",
+ "closed_at": "2026-12-31T18:17:47.743Z",
+ "closed_by": {
+  "id": 7,
+  "username": "fox",
+  "name": "Jordan Example",
+  "state": "active"
+ },
+ "labels": [],
+ "milestone": null,
+ "assignees": [],
+ "author": {
+  "id": 7,
+  "username": "fox",
+  "name": "Jordan Example",
+  "state": "active"
+ },
+ "type": "ISSUE",
+ "assignee": null,
+ "user_notes_count": 2,
+ "merge_requests_count": 1,
+ "upvotes": 0,
+ "downvotes": 0,
+ "start_date": null,
+ "due_date": null,
+ "confidential": false,
+ "discussion_locked": null,
+ "issue_type": "issue",
+ "web_url": "https://gitlab.com/acme/tools/python/widget/-/work_items/3",
+ "weight": null,
+ "blocking_issues_count": 0,
+ "has_tasks": false,
+ "_links": {
+  "self": "https://gitlab.com/api/v4/projects/1001/issues/3",
+  "notes": "https://gitlab.com/api/v4/projects/1001/issues/3/notes",
+  "project": "https://gitlab.com/api/v4/projects/1001",
+  "closed_as_duplicate_of": null
+ },
+ "references": {
+  "short": "#3",
+  "relative": "#3",
+  "full": "acme/tools/python/widget#3"
+ },
+ "severity": "UNKNOWN",
+ "subscribed": true,
+ "moved_to_id": null,
+ "imported": false,
+ "imported_from": "none",
+ "service_desk_reply_to": null,
+ "epic_iid": null,
+ "epic": null,
+ "iteration": null,
+ "health_status": null,
+ "lock_version": 0
+}

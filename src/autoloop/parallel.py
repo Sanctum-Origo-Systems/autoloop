@@ -32,6 +32,7 @@ from typing import IO
 import autoloop.implement_issue as impl
 from autoloop import running, shell
 from autoloop.config import RepoContext, SystemicError, default_branch_ref
+from autoloop.gitlab import replace_gh
 from autoloop.interrupt import Interrupted, exit_on_signals, signals_held
 from autoloop.redact import publishable
 from autoloop.review_queue import parse_dependency_numbers, strip_markdown_code
@@ -266,6 +267,8 @@ def build_in_child() -> None:
             os.set_inheritable(file, False)
         sys.stdout.reconfigure(line_buffering=True)  # so that lines of git come in the right order
         impl.cfg, running.run_pid = job.cfg, job.run_pid
+        if job.cfg.forge == "gitlab":
+            replace_gh()
         shell.on_command = _Note(job.lock).on_command
         answer, prs = _Answer(), []
         with shell.safe_output(prefix=f"#{job.issue['number']} | "):
@@ -393,8 +396,9 @@ def _name_overlaps(build: _Build, ctx: RepoContext) -> None:
         if len(both) > _MAX_NAMED:
             names += f" and {len(both) - _MAX_NAMED} more"
         print(f"#{build.pr_number} and #{other.pr_number} change the same files: {names}")
+        mark = "!" if impl.cfg.forge == "gitlab" else "#"  # there, #5 is always an issue
         comment = (
-            f"**#{other.pr_number} was built at the same time and changes the same files:** "
+            f"**{mark}{other.pr_number} was built at the same time and changes the same files:** "
             f"{names}. After one of the two is merged, the other one may have a conflict, or need "
             "its tests again."
         )

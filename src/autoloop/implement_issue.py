@@ -15,7 +15,6 @@ import logging
 import os
 import platform
 import re
-import shlex
 import stat
 import subprocess
 import tempfile
@@ -56,6 +55,7 @@ from autoloop.edits import (
 )
 from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
 from autoloop.fix_pr import _describe_commits
+from autoloop.gitlab import as_typed, show_notes
 from autoloop.init import install_commands
 from autoloop.integrity import (
     PYTEST_FILES,
@@ -846,6 +846,8 @@ def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dic
     )
     what = "The ready issues couldn't be read from GitHub"
     stop_if_failed(result, what)
+    if cfg.forge == "gitlab":
+        show_notes(result)
     candidates = [
         issue
         for issue in read_answer(result, what, list)
@@ -1149,7 +1151,8 @@ def build_implementation_prompt(issue: dict, repo_dir: Path | None = None) -> st
             metric_targets,
         )
 
-    issue_url = f"https://github.com/{cfg.repo}/issues/{issue['number']}"
+    host, issues = ("gitlab.com", "-/issues") if cfg.forge == "gitlab" else ("github.com", "issues")
+    issue_url = f"https://{host}/{cfg.repo}/{issues}/{issue['number']}"
     full_context = truncate_spec(full_context, cfg.spec_truncation, issue_url)
     context_block = build_context_block(issue["body"] or "", base)
 
@@ -2954,7 +2957,7 @@ def create_pr(
             ) from exc
         if not url:
             stop_if_failed(result, "The pull request couldn't be created")
-    match = re.search(r"/pull/(\d+)", url)
+    match = re.search(r"/(?:pull|merge_requests)/(\d+)", url)
     return int(match.group(1)) if match else None
 
 
@@ -2994,7 +2997,7 @@ def change_labels(number: int, *options: str, **how) -> bool:
         is_changed = False
     if not is_changed:
         print(f"  The labels of #{number} couldn't be changed. When GitHub can be reached, run:")
-        print(f"  {shlex.join(command)}")
+        print(f"  {as_typed(command, cfg.forge)}")
     return is_changed
 
 
@@ -3036,7 +3039,7 @@ def settle_interrupted_build(
         except RepoPRError:
             print(f"  GitHub didn't say whether it opened a pull request for #{number}, so the")
             print("  issue stays `in-progress`. If there is none, run this to build it again:")
-            print(f"  {shlex.join(_label_command(number, *BACK_TO_READY))}")
+            print(f"  {back_to_ready_command(number)}")
             is_claimed = False
     if has_pr:
         clear_unfinished(branch, work_dir)
@@ -3054,7 +3057,7 @@ def settle_interrupted_build(
 
 
 def back_to_ready_command(number: int) -> str:
-    return shlex.join(_label_command(number, *BACK_TO_READY))
+    return as_typed(_label_command(number, *BACK_TO_READY), cfg.forge)
 
 
 def settle_killed_build(issue: dict, ctx: RepoContext) -> None:
@@ -3825,6 +3828,9 @@ def implement_single_issue(
         if success:
             integrity = check_test_integrity(branch, work_dir)
             try:
+                if cfg.forge == "gitlab":
+                    # The branch and its commits have the title. Stops if it is confidential now.
+                    get_issue_by_number(issue["number"])
                 push = ["git", "push", "-u", "origin", branch]
                 with phases.measure("push"):
                     pushed = wait_for_git_lock(

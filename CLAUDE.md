@@ -9,6 +9,7 @@ Config-driven AI pipeline for triaging and implementing GitHub issues.
   - `config.py` — `AutoLoopConfig` dataclass + TOML loader
   - `claude_runner.py` — shared helper to invoke `claude -p` and parse JSON output
   - `shell.py` — run commands so that a timeout or a signal ends everything they started
+  - `gitlab.py` — answers AutoLoop's `gh` commands for a repo on GitLab. A new `gh` command needs an answer there, or a line in `NOT_ON_GITLAB`
   - `interrupt.py` — turn Ctrl-C, SIGTERM and SIGHUP into an exception, so that a command can clean up
   - `implement_issue.py` — implementation pipeline (branch, implement, verify, review, PR)
   - `run_loop.py` — `autoloop run`: build until nothing is left, and wait for merges in between
