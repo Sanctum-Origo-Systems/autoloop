@@ -396,8 +396,8 @@ def _name_overlaps(build: _Build, ctx: RepoContext) -> None:
         if len(both) > _MAX_NAMED:
             names += f" and {len(both) - _MAX_NAMED} more"
         mark = "!" if impl.cfg.forge == "gitlab" else "#"  # there, #5 is always an issue
-        both = f"{mark}{build.pr_number} and {mark}{other.pr_number}"
-        print(f"{both} change the same files: {names}")
+        pair = f"{mark}{build.pr_number} and {mark}{other.pr_number}"
+        print(f"{pair} change the same files: {names}")
         comment = (
             f"**{mark}{other.pr_number} was built at the same time and changes the same files:** "
             f"{names}. After one of the two is merged, the other one may have a conflict, or need "

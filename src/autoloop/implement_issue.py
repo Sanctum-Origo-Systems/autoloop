@@ -976,14 +976,14 @@ def fetch_blocking_prs(number: int, timeout: float | None = None) -> list[dict]:
     except subprocess.TimeoutExpired as exc:
         raise OpenPRLookupError(f"no answer within {timeout} seconds") from exc
     except OSError as exc:
-        raise OpenPRLookupError(say(f"could not run gh: {exc}")) from exc
+        raise OpenPRLookupError(f"could not run gh: {exc}") from exc
     if result.returncode != 0:
         detail = " ".join(clean_output(result.stderr or "").split())
-        raise OpenPRLookupError(say(f"gh exit {result.returncode}: ") + detail)
+        raise OpenPRLookupError(f"gh exit {result.returncode}: {detail}")
     try:
         reply = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
-        raise OpenPRLookupError(say(f"invalid JSON from gh: {exc}")) from exc
+        raise OpenPRLookupError(f"invalid JSON from gh: {exc}") from exc
     if isinstance(reply, dict) and reply.get("errors"):
         raise OpenPRLookupError(f"GraphQL errors: {json.dumps(reply['errors'])}")
 
@@ -998,7 +998,7 @@ def fetch_blocking_prs(number: int, timeout: float | None = None) -> list[dict]:
             if not is_own_pr(pr, number, repo_name) and pr.get("state", "OPEN") == "OPEN"
         ]
     except (AttributeError, KeyError, TypeError) as exc:
-        raise OpenPRLookupError(say("no readable issue in GitHub's reply")) from exc
+        raise OpenPRLookupError("no readable issue in GitHub's reply") from exc
 
 
 def open_pr_block_reason(number: int, timeout: float | None = None) -> str | None:
@@ -1009,12 +1009,12 @@ def open_pr_block_reason(number: int, timeout: float | None = None) -> str | Non
     try:
         prs = fetch_blocking_prs(number, timeout)
     except OpenPRLookupError as exc:
-        return f"{say(LOOKUP_FAILED)} ({exc})"
+        return f"{LOOKUP_FAILED} ({exc})"
     if not prs:
         return None
     mark = "!" if cfg.forge == "gitlab" else "#"
     named = ", ".join(f"{mark}{pr.get('number')} ({pr.get('url')})" for pr in prs)
-    return say(f"already being fixed by open pull request {named}")
+    return f"already being fixed by open pull request {named}"
 
 
 def targeted_issue_blocked(number: int) -> bool:
@@ -1025,8 +1025,8 @@ def targeted_issue_blocked(number: int) -> bool:
     reason = open_pr_block_reason(number)
     if reason is None:
         return False
-    message = f"#{number}: {reason}, aborting. Use --ignore-open-prs to build it anyway."
-    if reason.startswith(say(LOOKUP_FAILED)):
+    message = f"#{number}: {say(reason)}, aborting. Use --ignore-open-prs to build it anyway."
+    if reason.startswith(LOOKUP_FAILED):
         raise SystemicError(message)
     print(message)
     return True
@@ -1213,7 +1213,7 @@ def build_implementation_prompt(issue: dict, repo_dir: Path | None = None) -> st
         f"- When verification fails, fix the implementation — do not delete, skip,"
         f" or loosen tests, and do not add broad exception handlers to force green\n"
         f"- When acceptance criteria are ambiguous, take the most conservative reading,"
-        f" state the assumption in the {say('PR')} body,"
+        f" state the assumption {say('in the PR body')},"
         f" and label needs-human if criteria conflict\n"
         f"- When code moves or a file is no longer needed, delete it with `git rm <path>`."
         f" Do not leave an empty file.\n"
@@ -2192,7 +2192,7 @@ def build_protected_changes_comment(files: list[str]) -> str:
     """Build the PR comment listing protected files the implementation changed."""
     listing = "\n".join(f"- `{f}`" for f in files)
     return (
-        f"**Protected paths changed:** this {say('PR')} modifies files under `protected_paths` "
+        f"**Protected paths changed:** {say('this PR')} modifies files under `protected_paths` "
         "that the issue did not name. A human must review these changes before merge; "
         f"auto-merge is skipped.\n\n{listing}"
     )
@@ -2412,7 +2412,7 @@ def format_missing_issue_section(reason: str) -> str:
     """Tell the reviewer that the linked issue could not be loaded, and why."""
     return (
         f"Linked issue: not available ({reason}).\n"
-        f"{ISSUE_UNAVAILABLE_NOTE}. Do not treat the {say('PR')} description as the issue, "
+        f"{ISSUE_UNAVAILABLE_NOTE}. Do not treat {say('the PR description')} as the issue, "
         "and say in your summary that the acceptance criteria were not checked."
     )
 
@@ -3398,7 +3398,7 @@ def run_auto_fix_loop(
     if no_change_round is not None:
         comment = (
             f"**AutoLoop auto-fix stopped (round {no_change_round}):** the fix made no change "
-            f"(no new commit on the {say('PR')}). Last review findings:\n\n{body}"
+            f"(no new commit {say('on the PR')}). Last review findings:\n\n{body}"
         )
     else:
         fixes = "1 fix" if max_fixes == 1 else f"{max_fixes} fixes"
@@ -4227,7 +4227,7 @@ def next_issue(tried: Set[int], skipped: set[int]) -> dict | None:
         block_reason = open_pr_block_reason(number)
         if block_reason is None:
             return top_issue
-        print(f"#{number}: {block_reason}, skipping.")
+        print(f"#{number}: {say(block_reason)}, skipping.")
         skipped.add(number)
     return None
 

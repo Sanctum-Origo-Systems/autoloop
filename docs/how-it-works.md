@@ -177,7 +177,9 @@ The last line of the output says why it ended, for example `stopped by you at 14
 
 ### On GitLab
 
-`autoloop run` works in the same way for a project on GitLab. Two things are different.
+For a project on GitLab, autoloop says "merge request" in its messages, its comments and its prompts, and writes the number as `!5`. `#5` is always an issue. Where these pages say "pull request" or "PR", they mean merge requests too.
+
+`autoloop run` works in the same way there. Two things are different.
 
 **What closes an issue.** A merge into the default branch closes each issue that the merge request's description or one of its commits names after a word such as `Closes`, `Fixes`, `Resolves` or `Implements`, for example `Closes #4, #6`. The merge requests of autoloop start with such a line. GitLab does this a moment after the merge. It doesn't if:
 

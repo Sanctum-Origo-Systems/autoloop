@@ -836,7 +836,7 @@ def review_pr(
             issue_section = impl.format_missing_issue_section(missing_issue_reason)
             missing_issue_note = (
                 f"\n\n**Note:** {impl.ISSUE_UNAVAILABLE_NOTE} ({missing_issue_reason}); "
-                f"the semantic review checked the diff and {say('PR')} description only."
+                f"the semantic review checked {say('the diff and PR description')} only."
             )
 
         gate_passed, gate_errors = impl.verify_implementation(

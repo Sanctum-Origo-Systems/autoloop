@@ -261,9 +261,9 @@ def look_for_work(
             work.can_build = True
             work.waiting = [f"#{number}, which looks ready, but wasn't picked"]  # if so
             return work
-        if reason.startswith(say(impl.LOOKUP_FAILED)):
-            raise SystemicError(f"#{number}: {reason}")
-        work.waiting.append(f"#{number}, {reason}")
+        if reason.startswith(impl.LOOKUP_FAILED):
+            raise SystemicError(f"#{number}: {say(reason)}")
+        work.waiting.append(f"#{number}, {say(reason)}")
 
     # An issue has a chance if each open dependency is outside the queue, where a person or a
     # pull request closes it, or has a chance itself. What is left then waits for itself or for

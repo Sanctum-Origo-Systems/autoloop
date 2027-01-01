@@ -201,7 +201,7 @@ def say(text: str) -> str:
     """Return *text* in the words of GitLab if this process asks GitLab, and otherwise as it is.
 
     Only for what autoloop itself says. What is from people, agents or programs, such as the title
-    of an issue, has to be added afterwards.
+    of an issue, has to be added afterwards. A text that starts with "PR" gets a capital letter.
     """
     if asks_gitlab():
         for word, own in _WORDS:

@@ -327,9 +327,8 @@ def _print_running(report: dict) -> None:
         if run := report[what.lower().replace(" ", "_")]:
             result = "success" if run["success"] else "failed"
             cost = f"${run['cost_usd']:.2f}"
-            print(
-                f"  {what}: {say(f'{name} #{run[key]}')} — {result} — {cost} — {run['timestamp']}"
-            )
+            run_name = say(f"{what}: {name} #{run[key]}")
+            print(f"  {run_name} — {result} — {cost} — {run['timestamp']}")
     if not report["last_implement"] and not report["last_review"]:
         print("  No run history yet.")
 

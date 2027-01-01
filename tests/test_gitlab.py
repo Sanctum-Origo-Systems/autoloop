@@ -32,7 +32,7 @@ from autoloop.redact import publishable
 from autoloop.repo_pr import RepoPRError, _find_open_pr
 from autoloop.review_queue import build_open_rows, run_gh
 from autoloop.shell import own_sessions, run_command
-from autoloop.status import build_report
+from autoloop.status import _pull_request_entry, build_report
 from scripts import gitlab_round
 from tests.conftest import _pid_alive
 
@@ -140,15 +140,27 @@ class Server:
             time.sleep(0.05)
 
 
+def check_words(text: str) -> None:
+    """Fail if *text*, which somebody with a repo on GitLab gets, has words of GitHub."""
+    # What a test has in a fault, and the start of a comment by which autoloop knows its own.
+    text = re.sub(r"PR [#!]5\b|AutoLoop Fix-PR:", "", text)
+    found = re.search(r".*(?:(?i:github|pull request)|\bPRs?\b|\bgh\b).*", text)
+    assert not found, found[0]
+
+
 @pytest.fixture()
-def server(tmp_path, monkeypatch) -> Server:
+def server(tmp_path, monkeypatch) -> Iterator[Server]:
     server = Server(tmp_path / "server")
     monkeypatch.setenv("PATH", f"{server.folder}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(gitlab, "SETTLE_SECONDS", 0)
     monkeypatch.setenv("GITLAB_TOKEN", TOKEN)
     for name in ("__init__", "kill"):  # put back at the end
         monkeypatch.setattr(subprocess.Popen, name, getattr(subprocess.Popen, name))
-    return server
+    yield server
+    for _, _, data in server.asked("POST"):  # comments and merge requests
+        check_words(json.dumps(data))
+    for call in server.claude():
+        check_words(call["args"][-1])
 
 
 @pytest.fixture()
@@ -344,7 +356,7 @@ def test_pull_requests_that_close_an_issue(server, monkeypatch):
     assert implement_issue.open_pr_block_reason(2) is None
     set_closing([own, others, merged])
     reason = implement_issue.open_pr_block_reason(2)
-    assert "#8 (https://gitlab.com/acme/tools/python/widget/-/merge_requests/3)" in reason
+    assert "!8 (https://gitlab.com/acme/tools/python/widget/-/merge_requests/3)" in reason
 
 
 def test_comments_of_a_pull_request_in_the_form_of_the_rest_api(gh):
@@ -454,6 +466,25 @@ def test_labels_change_in_one_step(gh, server):
 def test_text_means_the_same_on_gitlab(text, expected):
     """GitLab closes the issue if a comment has the line `/close`, `/CLOSE` or `/Close now`."""
     assert gitlab.for_gitlab(text) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("  PR #5 is open. PR #6 too", "  Merge request !5 is open. Merge request !6 too"),
+        ("The pull request of #2", "The merge request of #2"),
+        ("open PRs: pull request #3 for #2", "open merge requests: merge request !3 for #2"),
+        ("no answer from GitHub.", "no answer from GitLab."),
+        ("GitHub's answer (gh exit 1)", "GitLab's answer (glab exit 1)"),
+        ("could not look up PR #%s: %s", "could not look up merge request !%s: %s"),
+        # Names of folders, branches, files and projects.
+        ("~/GitHub/fox autoloop/2-fix-gh-pr gh.py acme/GitHub-PR `fix-pr`", None),
+    ],
+)
+def test_words_of_gitlab(server, text, expected):
+    assert gitlab.say(text) == text
+    gitlab.replace_gh()
+    assert gitlab.say(text) == (expected or text)
 
 
 def test_create_prints_the_address(gh, server):
@@ -773,7 +804,9 @@ def test_what_a_build_cannot_do_yet_is_refused_first(server, tmp_path, args, tom
 def _autoloop(folder: Path, *args: str) -> subprocess.CompletedProcess:
     env = {name: value for name, value in os.environ.items() if name != "AUTOLOOP_REVIEWER"}
     command = [sys.executable, "-P", "-m", "autoloop.cli", *args]
-    return subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True)
+    result = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True)
+    check_words(result.stdout + result.stderr)
+    return result
 
 
 def test_groups_within_groups_are_only_for_gitlab(tmp_path):
@@ -984,7 +1017,7 @@ def test_build_of_a_ready_issue(server, repo):
     result = _autoloop(repo, "implement")
 
     assert result.returncode == 0, result.stderr
-    assert "PR created for #2." in result.stdout
+    assert "Merge request created for #2." in result.stdout
     state = server.state
     assert list(state["merge_requests"]) == ["2", "3"]
     mr = state["merge_requests"]["3"]
@@ -1120,7 +1153,7 @@ def test_review_of_a_merge_request(server, repo, approved):
 
 def test_prune_asks_about_the_merge_request(server, repo):
     assert _autoloop(repo, "implement", "--issue", "2").returncode == 0
-    assert f"worktree {BRANCH}: kept (open PR)" in _autoloop(repo, "prune").stdout
+    assert f"worktree {BRANCH}: kept (open merge request)" in _autoloop(repo, "prune").stdout
     server.change(lambda state: state["merge_requests"]["3"].update(state="merged"))
     head = _git(repo, "rev-parse", BRANCH).strip()
     server.change(lambda state: state["merge_requests"]["3"].update(commits=[{"id": head}]))
@@ -1222,7 +1255,7 @@ def test_login_that_ends_when_the_merge_request_is_created(server, repo, monkeyp
     answers = {"401": ['{"message":"401 Unauthorized"}', "glab: HTTP 401\n", 1]}
     server.change(lambda state: state.update(always=answers.get(answer, ["", RENEWAL, 1])))
     issue = {"number": 2, "title": "fox", "body": ""}
-    with pytest.raises(SystemicError, match="The pull request couldn't be created") as error:
+    with pytest.raises(SystemicError, match="The merge request couldn't be created") as error:
         implement_issue.create_pr(issue, BRANCH, repo_dir=repo)
     assert not isinstance(error.value, implement_issue.UnclearPRError)
 
@@ -1330,7 +1363,7 @@ def test_refusal_counts_also_if_glab_ends_with_0(monkeypatch):
     [
         (None, "#2: could not fetch issue"),  # autoloop looks at it again right before the push
         ("echo 'HTTP Basic: Access denied'; exit 1", "The branch couldn't be pushed"),
-        ("exit 0", "The pull request couldn't be created"),
+        ("exit 0", "The merge request couldn't be created"),
     ],
     ids=["before the push", "at the push", "after the push"],
 )
@@ -1584,7 +1617,7 @@ def test_confidential_issue_is_not_built(server, repo, secret_issue):
 def test_confidential_issues_do_not_stop_the_others(server, repo, secret_issue):
     result = _autoloop(repo, "implement", "--max-issues", "3")
     assert "Implemented 1 issue(s), 0 failed" in result.stdout, result.stderr
-    assert "PR created for #2." in result.stdout
+    assert "Merge request created for #2." in result.stdout
     _assert_secret(server, result)
 
 
@@ -1595,7 +1628,7 @@ def test_dependency_that_is_confidential_shows_only_its_number(server, repo, sec
     closed = {"resource_state_events": [MERGED] if state == "closed" else []}
     server.change(lambda s: s["issues"]["4"].update(state=state, **closed))
     result, status = _autoloop(repo, "implement", "--issue", "2"), _autoloop(repo, "status")
-    assert ("PR created for #2." in result.stdout) is (state == "closed"), result.stdout
+    assert ("Merge request created for #2." in result.stdout) is (state == "closed"), result.stdout
     assert ("#2: dependencies not met" in result.stdout) is (state == "opened")
     assert status.returncode == 0, status.stdout
     _assert_secret(server, result, status)
@@ -1703,7 +1736,7 @@ def test_merge_request_of_a_fork_is_not_reviewed(gh, server, repo, source):
     assert view == {"isCrossRepository": True}
     result = _autoloop(repo, "review-pr", "2")
     assert result.returncode == 1
-    assert "PR #2 comes from outside" in result.stderr
+    assert "Merge request !2 comes from outside" in result.stderr
     assert server.claude() == []
     assert gitlab.main(["pr", "checkout", "2", "--repo", REPO]) == 1
 
@@ -1741,6 +1774,70 @@ def test_builds_side_by_side_name_the_merge_request_and_not_an_issue(server, rep
     for text in (notes, *descriptions):
         assert set(re.findall(r"#(\d+)", text)) <= {"2", "4"}
     assert "#3" not in notes and "#4" not in notes
+
+
+# --- The words ---
+
+
+def test_whole_build_and_status_in_the_words_of_gitlab(server, repo):
+    """What must not be there is looked for after each command, see `check_words`."""
+    (server.folder / "same-file").touch()
+    build = _autoloop(repo, "implement", "--max-parallel", "2").stdout
+    assert "Merge request created for #2." in build
+    assert re.search(r"^!([34]) and !(?!\1)[34] change the same files: `hen.txt`", build, re.M)
+    assert "It will open a merge request when" in _notes(server, "issues/2")
+    agent = next(c["args"][-1] for c in server.claude() if "Implement" in c["args"][-1])
+    assert "Implement GitLab issue #" in agent
+    assert "state the assumption in the merge request body" in agent
+
+    assert _autoloop(repo, "review-pr", "3").returncode == 0
+    reviewer = server.claude()[-1]["args"][-1]
+    assert "Files changed in this merge request (" in reviewer
+    assert "Merge request description (written by the merge request author" in reviewer
+
+    status = _autoloop(repo, "status").stdout
+    assert re.search(r"^  Merge request !3 \w+: .+: can be reviewed; .*overlaps !4$", status, re.M)
+    assert "Last review: merge request !3 — success" in status
+    assert "https://gitlab.com/" in status
+
+
+def test_failed_build_in_the_words_of_gitlab(server, repo):
+    verdict = {"approved": False, "issues": ["hen"]}
+    (server.folder / "verdict").write_text(json.dumps(verdict), encoding="utf-8")
+    assert "All retries exhausted" in _autoloop(repo, "implement", "--issue", "2").stdout
+    notes = _notes(server, "issues/2")
+    assert "There is no merge request, but the agent" in notes
+    assert "if a merge request from this branch is open" in notes
+    assert "or GitLab can't be asked" in notes
+
+
+def test_what_a_person_wrote_keeps_its_words(server, repo):
+    title = "fix: the GitHub badge of a pull request"
+    server.change(lambda state: state["issues"]["2"].update(title=title))
+    command = [sys.executable, "-P", "-m", "autoloop.cli", "implement", "--issue", "2"]
+    result = subprocess.run(command, cwd=repo, capture_output=True, text=True)
+    assert f"Implementing #2: {title}\n" in result.stdout, result.stderr
+    assert server.state["merge_requests"]["3"]["title"] == f"{title} (#2)"
+    assert f"Implement GitLab issue #2: {title}\n" in server.claude()[0]["args"][-1]
+    (server.folder / "claude.jsonl").unlink()  # the fixture would find the title
+    (server.folder / "log.jsonl").unlink()
+
+
+def test_lost_answer_about_the_merge_request_in_the_words_of_gitlab(server, repo):
+    server.fail(f"POST {PROJECT}/merge_requests", "", NO_NETWORK)
+    server.fail(f"GET {PROJECT}/merge_requests", "", NO_NETWORK)
+    result = _autoloop(repo, "implement", "--issue", "2")
+    assert "GitLab didn't say whether it opened a merge request for #2" in result.stderr
+    assert "If there is no merge request, open one from the branch" in result.stderr
+
+
+def test_link_to_a_merge_request_if_gitlab_gives_none():
+    row = {"pr_number": 3, "notes": [], "state": "ready", "ci": "pass", "title": "fox", "url": ""}
+    cfg = AutoLoopConfig(repo=REPO, forge="gitlab")
+    url = _pull_request_entry(row, cfg)["url"]
+    assert url == f"https://gitlab.com/{REPO}/-/merge_requests/3"
+    url = _pull_request_entry(row, AutoLoopConfig(repo="acme/widget"))["url"]
+    assert url == "https://github.com/acme/widget/pull/3"
 
 
 # --- The script for a real round ---

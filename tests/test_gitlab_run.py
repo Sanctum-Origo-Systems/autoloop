@@ -30,6 +30,7 @@ from tests.test_gitlab import (
     _lacks,
     _notes,
     _write_toml,
+    check_words,
     repo,
     server,
 )
@@ -82,6 +83,7 @@ def start(repo):
 def _end(proc: subprocess.Popen, repo: Path) -> tuple[int, str, str]:
     """Return the exit code, the reason, and the output."""
     out, _ = proc.communicate(timeout=120)
+    check_words(out)
     return proc.returncode, read_last_end(RepoContext(repo))["reason"], out
 
 
@@ -160,7 +162,7 @@ def test_run_builds_the_next_issue_after_the_merge(server, repo, start, args):
     _merge(server, 4)
     code, reason, out = _end(proc, repo)
     assert (code, reason) == (0, "nothing left"), out
-    assert "Waiting for pull request #3 for issue #2; #4, which depends on #2." in out
+    assert "Waiting for merge request !3 for issue #2; #4, which depends on #2." in out
 
 
 def test_run_does_not_build_on_an_issue_that_was_closed_by_hand(server, repo, start):
@@ -464,7 +466,7 @@ def test_build_with_a_reviewer(server, repo, name):
     _write_toml(repo, f'pr_reviewer = "{name}"\n{toml}')
     result = _autoloop(repo, "implement", "--issue", "2")
     assert result.returncode == 0, result.stderr
-    assert "PR created for #2." in result.stdout
+    assert "Merge request created for #2." in result.stdout
     reviewers = server.state["merge_requests"]["3"]["reviewers"]
     assert [user["username"] for user in reviewers] == (["fox"] if name == "fox" else [])
     line = f"  The merge request has no reviewer (`pr_reviewer`). hen isn't a member of {REPO}\n"
