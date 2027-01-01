@@ -85,7 +85,7 @@ Everything else is `for the owner`, with the first reason. Paths are compared as
 - **CI has to run.** A skipped job counts as passed in the CI column, but at least one job other than `review-queue` must have run and passed. If your CI skips changes to docs, they are `for the owner`.
 - **To hold a PR back,** put `needs-human` or one of your `auto_merge_block_labels` on it or on an issue that it closes. The reason names the label.
 - **In doubt, it is `high`:** if autoloop didn't build the PR, it comes from a fork, it goes into another branch than the default one, it doesn't say `Closes #N` for its issue, it changes more than 100 files (GitHub lists only these), or GitHub's answer can't be read.
-- **An attack review runs only if `review.depth` is `"attack"` and the change looks risky.** To get one for another change, put the label `attack-review` on the PR and run `autoloop review-pr`.
+- **An attack review runs by itself only if `review.depth` is `"attack"` and the change looks risky.** To get one for another change, run `autoloop review-pr 42 --depth attack`.
 - **A new commit needs a new review.** Merging the default branch into the PR is a new commit too, but the attack review still counts if the change stayed the same.
 - **Accepted faults and known limits don't hold a PR back.** An attack that found nothing else has passed, and the reason names them: "and so did the attack review, with 1 accepted fault and 2 known limits". See [Accept a fault](pull-requests.md#accept-a-fault).
 - **The settings are read from the default branch** as your clone knows it, together with `protected_paths` and `auto_merge_block_labels`. A PR can't change them for itself.

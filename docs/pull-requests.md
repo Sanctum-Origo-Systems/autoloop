@@ -30,7 +30,7 @@ Runs the review stage on an existing PR without merging:
 
 If Claude or GitHub can't be reached, there is no review: the PR gets no comment and no label, the reason is on stderr, and the exit code is 1. The same goes for `fix-pr` when its call of Claude fails.
 
-The reviewer's verdict JSON is accepted bare, in a fenced code block, or after prose or code. `--json` prints the full result (success, cost, tokens and `findings`) to stdout. `--findings-json` prints only `{"success": ..., "findings": [...]}`, where `findings` is the reviewer's list of issues (`[]` when there are none). Without either flag, nothing is printed to stdout.
+The reviewer's verdict JSON is accepted bare, in a fenced code block, or after prose or code. `--json` prints the full result (success, cost, tokens and `findings`) to stdout. If the [attack](#attack-risky-changes) is turned on, `attack` is its result: `passed`, `faults`, `incomplete`, or `not-needed` if nothing was attacked. `--findings-json` prints only `{"success": ..., "findings": [...]}`, where `findings` is the reviewer's list of issues (`[]` when there are none). Without either flag, nothing is printed to stdout.
 
 Use this to get automated review feedback on PRs that were opened manually. The command never merges — you always make the final call.
 
@@ -48,11 +48,11 @@ depth = "attack"        # the default is "basic"
 attack_timeout = 1200   # seconds
 ```
 
-It runs after a passed review: in a build as soon as the pull request is open, and in `autoloop review-pr`. For one run, use `autoloop review-pr 42 --depth attack`.
+It runs after a passed review: in a build as soon as the pull request is open, and in `autoloop review-pr`. For one run, use `autoloop review-pr 42 --depth attack`: that attacks every change, [risky or not](#attack-a-change-yourself).
 
 ### Which changes are attacked
 
-Only risky ones, because an attack takes about 10 minutes and costs more than a review. A change is risky if one of these is in a changed line, in the 10 lines above or below it, in the name of the function or in the name of the file:
+With `depth = "attack"`, only risky ones, because an attack takes about 10 minutes and costs more than a review. A change is risky if one of these is in a changed line, in the 10 lines above or below it, in the name of the function or in the name of the file:
 
 | Risk | For example |
 |---|---|
@@ -65,7 +65,9 @@ Only risky ones, because an attack takes about 10 minutes and costs more than a 
 
 Comment lines, imports, documentation, lock files and tests (`test_pattern`) don't count, and neither do edits that only change a version number, such as `@v1.2.0` to `@v1.3.0`. The full rule is in [attack_risks.toml](../src/autoloop/attack_risks.toml), together with what the reviewer is told about each risk.
 
-It is a search for words, so it is wrong in both directions. A harmless edit next to a deletion is attacked. A risky change isn't recognized if it uses the project's own words for it, such as `clean_up(folder)`, or if the changed check is in another file than the deletion. For those, put the label `attack-review` on the pull request, or on its issue before the build. It does nothing with `depth = "basic"`. Create it once:
+It is a search for words, so it is wrong in both directions. A harmless edit next to a deletion is attacked. A risky change isn't recognized if it uses the project's own words for it, such as `clean_up(folder)`, or if the changed check is in another file than the deletion. The output then says "not attacked, because no risk was recognized in the change". The exit code is 0, because the normal review passed, and there is no comment about an attack.
+
+To have such a change attacked in a build too, put the label `attack-review` on the pull request, or on its issue before the build. It does nothing with `depth = "basic"`. Create it once:
 
 ```bash
 gh label create attack-review --description "AutoLoop tries to break this change"
@@ -73,12 +75,22 @@ gh label create attack-review --description "AutoLoop tries to break this change
 
 On GitLab: `glab label create --name attack-review`.
 
+### Attack a change yourself
+
+`autoloop review-pr 42 --depth attack` always attacks, whatever `review.depth` says. If no risk is recognized, the reviewer gets a general brief. This also repeats an attack that the same change has passed, for example after an update of autoloop.
+
+Two things aren't searched again: faults that are still open for exactly this change, and a change whose faults you have all [accepted](#accept-a-fault). The output then says that the result is from an earlier attack.
+
+The exit code is 0 only if no fault was found that fails the review.
+
 ### What it reports
 
 A comment on the pull request says what was found, what was tried, what couldn't be checked, and what it cost.
 
-- **A fault** has a way to reproduce it, and names the line of the issue, the spec or the docs that it breaks. Lost work, published private data, a bypassed approval or permission, and a crash need no such line. A fault fails the review, and the pull request gets `needs-human`. You can [accept it](#accept-a-fault).
-- **A known limit** is a fault that hardly anyone meets, for example a crash with folders 126 levels deep. It doesn't fail the review and starts no fix. The comment's first lines say how many there are, and each is shown with its reproduction. Whether a normal user meets a fault is the reviewer's judgment, so read them. Lost work, published private data and a bypassed approval or permission are never a known limit.
+- **A fault** has a way to reproduce it, and names the line of the issue, the spec or the docs that it breaks. Lost work, damaged data, published private data, a bypassed approval or permission, and a crash need no such line. A fault fails the review, and the pull request gets `needs-human`. You can [accept it](#accept-a-fault).
+- **A known limit** is a fault that hardly anyone meets, for example a crash with folders 126 levels deep. It doesn't fail the review and starts no fix. The comment's first lines say how many there are, and each is shown with its reproduction. Whether a normal user meets a fault is the reviewer's judgment, so read them. Lost work, damaged data, published private data and a bypassed approval or permission are never a known limit, however rare they are.
+  - Damaged data is stored data that is damaged, contradicts itself or comes back after it was deleted, for example an index that misses rows. It counts also if it can be repaired.
+  - A secret, a key or private data that stays although its deletion was asked for counts like published private data.
 - **A question** is everything else. It never fails the review and never starts a fix.
 - **Not finished** means that the reviewer took too long, crashed, couldn't run the tests, or gave an answer that isn't exactly one readable report. The same goes if it isn't clear whether something is a fault, or whether a normal user meets it; then the comment shows it. The change is not checked in these cases, and the pull request gets `needs-human`. Run `review-pr` again to repeat the attack.
 
@@ -110,7 +122,7 @@ With `autoloop implement --auto-fix`, a fault starts one fix. Then a new reviewe
 
 Without `--auto-fix`, and with `review-pr`, nothing is fixed. After you have fixed the faults, run `review-pr` again: that is the check. For this, the faults are kept in `~/.autoloop/<id>/attack/`. On another machine, the attack starts from the beginning.
 
-The same change isn't attacked twice. The comment starts with a hidden marker with the result, the commit and an ID of the change (`git patch-id --verbatim`). Any edit to the change gives another ID, also one of whitespace. Merging the default branch doesn't, unless it changed lines next to the changed ones. If identical lines are moved to another place with identical lines around them, the ID stays the same too. A marker counts only at the start of a comment by the account that runs autoloop, or by `github-actions[bot]`.
+The same change isn't attacked twice, unless you [ask for it](#attack-a-change-yourself). The comment starts with a hidden marker with the result, the commit and an ID of the change (`git patch-id --verbatim`). Any edit to the change gives another ID, also one of whitespace. Merging the default branch doesn't, unless it changed lines next to the changed ones. If identical lines are moved to another place with identical lines around them, the ID stays the same too. A marker counts only at the start of a comment by the account that runs autoloop, or by `github-actions[bot]`.
 
 Cost and time are part of the build's numbers, in the phase "review", and `run_history.jsonl` has them separately under `attack`. If an attack is stopped, Claude doesn't report what it cost. The comment and the build's output then say "not known", `cost_usd` under `attack` is `null`, and the totals leave it out. The numbers in the pull request's description are from before the attack.
 

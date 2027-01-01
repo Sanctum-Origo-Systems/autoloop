@@ -297,6 +297,27 @@ def test_last_attack_of_a_change_counts(fox):
     assert fox.says() == "medium, for the owner: the attack review found faults"
 
 
+def test_change_without_a_risk_needs_an_attack_that_somebody_asks_for(fox):
+    fox.set_files(MEDIUM)
+    fox.review()
+    world = fox.world
+
+    def attack_it(*answers, **options):
+        world.answers = [said(text) for text in answers]
+        attack.attack_pr(7, world.cfg, world.repo, world.ctx, world.calls, **options)
+        posts = [cmd[-1] for cmd in world.gh_calls if cmd[1:3] == ["pr", "comment"]]
+        if answers:
+            fox.comment(posts[-1])
+        return fox.says()
+
+    assert attack_it() == "medium, for the owner: no attack review of this change"
+    passed = "medium, would merge: CI and the review passed, and so did the attack review"
+    assert attack_it(answer(), must_attack=True) == passed
+    damaged = answer(finding(harm="damaged-data", met="rarely"))
+    found = "medium, for the owner: the attack review found faults"
+    assert attack_it(damaged, must_attack=True) == found
+
+
 @pytest.mark.parametrize("is_low", [False, True])
 def test_reason_names_accepted_faults_and_known_limits(fox, is_low):
     if not is_low:

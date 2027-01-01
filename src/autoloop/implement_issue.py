@@ -55,7 +55,7 @@ from autoloop.edits import (
 )
 from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
 from autoloop.fix_pr import _describe_commits
-from autoloop.gitlab import as_typed
+from autoloop.gitlab import as_typed, show_notes
 from autoloop.init import install_commands
 from autoloop.integrity import (
     PYTEST_FILES,
@@ -850,6 +850,8 @@ def get_top_ready_issue(exclude: frozenset[int] | set[int] = frozenset()) -> dic
     )
     what = "The ready issues couldn't be read from GitHub"
     stop_if_failed(result, what)
+    if cfg.forge == "gitlab":
+        show_notes(result)
     candidates = [
         issue
         for issue in read_answer(result, what, list)
@@ -3846,6 +3848,9 @@ def implement_single_issue(
         if success:
             integrity = check_test_integrity(branch, work_dir)
             try:
+                if cfg.forge == "gitlab":
+                    # The branch and its commits have the title. Stops if it is confidential now.
+                    get_issue_by_number(issue["number"])
                 push = ["git", "push", "-u", "origin", branch]
                 with phases.measure("push"):
                     pushed = wait_for_git_lock(
@@ -4023,7 +4028,7 @@ def implement_single_issue(
         attack = None
         may_merge = True
         if approved and pr_number is not None and cfg.review_depth == "attack":
-            from autoloop.attack import attack_and_fix, describe_attack
+            from autoloop.attack import NOT_ATTACKED, NOT_NEEDED, attack_and_fix, describe_attack
 
             attack_calls: list[ClaudeResult] = []
             attack_times = PhaseTimes()
@@ -4044,7 +4049,8 @@ def implement_single_issue(
             except SystemicError as exc:
                 may_merge = False
                 stopped = f"PR #{pr_number} is open, but its attack review isn't finished. {exc}"
-            print(f"  Attack review: {', then '.join(attack_results)}")
+            words = [NOT_ATTACKED if name == NOT_NEEDED else name for name in attack_results]
+            print(f"  Attack review: {', then '.join(words)}")
             if has_guard and len(attacked) > 1:
                 check_fix(attacked[-1])
             elif has_guard and auto_fix and stopped:  # maybe after the fix, but before its check

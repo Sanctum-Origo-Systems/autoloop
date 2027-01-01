@@ -6,13 +6,17 @@ too. This reads the source. The numbers, names and texts in the commands are mad
 
 import ast
 import functools
+import shutil
+import subprocess
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
-from autoloop import gitlab
+from autoloop import gitlab, review_queue
+from autoloop.shell import run_shell
+from tests import gh_net
 
 SOURCE = Path(gitlab.__file__).parent
 NUMBER, TEXT, REPO = "1", "x", "acme/widget"
@@ -285,3 +289,41 @@ def test_a_new_command_is_noticed(source, expected):
     assert part not in gitlab.NOT_ON_GITLAB
     if expected:
         assert part == expected
+
+
+# --- The commands that run in the tests ---
+
+
+@pytest.mark.parametrize("is_replaced", [True, False])
+@pytest.mark.parametrize(
+    "source",
+    [
+        'cmd = ["gh"]\ncmd.extend(["issue", "lock", "1", "--repo", "a/b"])\nsubprocess.run(cmd)',
+        'cmd = ["issue", "lock", "1", "--repo", "a/b"]\ncmd.insert(0, "gh")\nsubprocess.run(cmd)',
+        'subprocess.run("gh issue lock 1 --repo a/b".split())',
+        'subprocess.run("true; gh issue lock 1 --repo a/b", shell=True)',
+        'run_shell("gh issue lock 1 --repo a/b", timeout=60)',
+        'ask = run_gh\nask("issue", "lock", "1", "--repo", "a/b")',
+        'subprocess.Popen(("gh", "issue", "lock", "1", "--repo", "a/b")).wait()',
+        '(lambda c, **k: subprocess.run(c, **k))(["gh", "issue", "lock", "1", "--repo", "a/b"])',
+    ],
+)
+def test_new_command_is_seen_when_it_runs(tmp_path, monkeypatch, source, is_replaced):
+    """However it is put together, and with a stand-in for `gh` or for `subprocess.run`."""
+    (tmp_path / "gh").symlink_to(shutil.which("true"))
+    monkeypatch.setenv("PATH", f"{tmp_path}:/usr/bin:/bin")
+    if is_replaced:
+        done = subprocess.CompletedProcess([], 0, "", "")
+        monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: done)
+    names = {"subprocess": subprocess, "run_gh": review_queue.run_gh, "run_shell": run_shell}
+
+    exec(compile(source, str(SOURCE / "new.py"), "exec"), names)
+
+    seen, gh_net.unknown = gh_net.unknown, set()
+    assert {part.split(" (")[0] for part in seen} == {"gh issue lock"}
+
+
+def test_known_commands_are_not_reported():
+    source = 'run(["gh", "pr", "merge", "1"])\nrun(["gh", "issue", "edit", "1", "--repo", "a/b"])'
+    exec(compile(source, str(SOURCE / "new.py"), "exec"), {"run": lambda command: None})
+    assert gh_net.unknown == set()

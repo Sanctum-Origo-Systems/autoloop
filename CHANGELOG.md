@@ -1,5 +1,44 @@
 # Changelog
 
+## v0.35.1
+
+A fix for the attack review. In a test on a change with a proven fault, it found the fault and its exact cause, but let the change pass, because the fault is rare. It damages stored data, though, and that must never pass. Thanks to another team's testing.
+
+### Review
+- fix: a fault that damages stored data always fails the attack review, however rare it is; so does a secret or private data that stays although its deletion was asked for (#818, PR #821) (written by hand)
+- fix: `autoloop review-pr N --depth attack` always attacks; before, it could end with exit code 0 without an attack, if it recognized no risk (#818, PR #821)
+
+### CI
+- chore: AutoLoop's own cleanup workflow uses v0.35.0 (PR #816) (made by `autoloop upgrade`)
+
+### Docs
+- docs: install examples and the `templates/autoloop-cleanup.yml` pin point at v0.35.1.
+
+Total: 2 PRs, $0.00 (1 written by hand, 1 made by `autoloop upgrade`)
+
+## v0.35.0
+
+The attack review learned from its first real run. A fault that hardly anyone meets no longer fails the review: it is listed as a known limit, with the test that shows it. Lost work, published private data and a bypassed approval always fail it. You can now accept a fault, and it doesn't come back. Thanks to another team's testing.
+
+### Review
+- feat: the attack review tells rare faults from serious ones, lists the rare ones as known limits, and knows from the start which commands it may run (#805, PR #807) (written by hand)
+- feat: a comment `autoloop accept <ID>: <reason>` accepts one fault, with the harm that it does now (#805, PR #807)
+
+### Implement
+- fix: Ctrl-C during the mutation check with several workers is never overlooked; before, it very rarely had no effect until a mutant ended (#806, PR #808) (written by hand)
+
+### MCP server
+- fix: without its package, `autoloop-mcp` names the full install command; the old hint would have installed another project called `autoloop` from PyPI (#806, PR #808)
+
+### CI
+- chore: AutoLoop's own tests take a sixth less time, and may take 20 minutes (#806, PR #808)
+- chore: AutoLoop's own cleanup workflow uses v0.34.0 (PR #804) (made by `autoloop upgrade`)
+
+### Docs
+- docs: install examples and the `templates/autoloop-cleanup.yml` pin point at v0.35.0.
+
+Total: 3 PRs, $0.00 (2 written by hand, 1 made by `autoloop upgrade`)
+
 ## v0.34.0
 
 AutoLoop can work through a list by itself. The new `autoloop run` builds one ready issue after another, waits for your merges in between, and ends when nothing is left. `autoloop status` now starts with what waits for you. Triage asks about gaps in an issue before it is built, and a new, optional review tries to break risky changes instead of only reading them. The review, two builds at a time and the merge levels are off by default.
