@@ -392,7 +392,8 @@ def _advice(exc: GitLabError, repo: str) -> str:
     if isinstance(exc.__cause__, OSError):
         return "Install it: https://gitlab.com/gitlab-org/cli#installation"
     if exc.status == 401:
-        login = f"`glab auth login --hostname {HOST}`"
+        # The guide has the way that works for a token without the permission User: Read.
+        login = f"`glab auth login --hostname {HOST}` (see {GUIDE})"
         # glab takes the first one of these that is set, before a login of its own.
         if name := next((name for name in LOGINS[:3] if os.environ.get(name)), None):
             return f"Put a valid token in the variable {name}, or unset it and run {login}."
@@ -404,7 +405,7 @@ def _advice(exc: GitLabError, repo: str) -> str:
     return f"Check the network, and what `glab api {_project(repo)}` says."
 
 
-_NEW_TOKEN = "Create one that also has this for the project, and log in with it."
+_NEW_TOKEN = f"Create one that also has this for the project, and log in with it (see {GUIDE})."
 
 
 def _named_in(exc: GitLabError) -> str:

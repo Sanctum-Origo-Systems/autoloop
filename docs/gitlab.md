@@ -2,7 +2,7 @@
 
 autoloop turns an issue into a merge request: you write the issue, Claude builds it on your machine, tests it and reviews it, and you decide what gets merged. This page takes you from nothing to your first merge request on gitlab.com. The examples are for a Python project.
 
-**This is an early version.** It works on macOS and Linux, but has been tried much less than autoloop on GitHub, and not yet on a Mac.
+**This is an early version.** It is made for macOS and Linux. It has been tried much less than autoloop on GitHub, and on a Mac not at all yet.
 
 | Works | Doesn't work yet |
 |---|---|
@@ -51,7 +51,7 @@ autoloop needs a login to GitLab. Give it one that can do only what it needs, in
 
 5. Select **Generate token**, and copy the token. GitLab shows it only once.
 
-Without **Label: Create**, `autoloop init` can't create the labels and prints the commands instead. Without **Pipeline** and **Job**, autoloop can't look at pipelines, which doesn't matter if the project has none. Only if you set [`review.depth`](settings.md) to `"attack"`, the token also needs **User: Read**, in the tab **User**.
+**Label: Create** is only for `autoloop init`. Without it, you create the labels yourself. Builds don't need **Pipeline** and **Job**, but `doctor` and `fix-pr` do. Only if you set [`review.depth`](settings.md) to `"attack"`, the token also needs **User: Read**, in the tab **User**.
 
 Neither Claude nor your tests get this login. Only autoloop itself uses it.
 
@@ -77,7 +77,7 @@ For `git fetch` and `git push`, autoloop uses the access that git already has in
 |---|---|
 | `pytest` is in the dependencies or the group `dev` of `pyproject.toml` | `uv run pytest` |
 | `pytest` is in an extra, such as `dev` under `[project.optional-dependencies]` | `uv run --extra dev pytest` |
-| It has a `requirements.txt` and no `pyproject.toml` | `uv run --with-requirements requirements.txt --with pytest pytest` |
+| It has a `requirements.txt` and no `pyproject.toml` | `uv run --with-requirements requirements.txt --with pytest python -m pytest` |
 
 Run it. **All tests must pass**, because autoloop opens a merge request only if they do. If some fail, fix or skip them first.
 
@@ -128,7 +128,7 @@ With the number of your issue:
 autoloop implement --issue 12 --auto-fix
 ```
 
-Claude writes the code and the tests, autoloop runs your tests, a second Claude reviews the change, and then there is a merge request. `--auto-fix` adds another review, and has Claude fix what it finds. autoloop also comments on the issue, under your name. A build takes a while, and counts towards the usage limits of your Claude plan. [What it costs](../README.md#what-it-costs)
+Claude writes the code and the tests, autoloop runs your tests, a second Claude reviews the change, and then there is a merge request. If the review found something, `--auto-fix` has Claude fix it. autoloop also comments on the issue, under your name. A build takes a while, and counts towards the usage limits of your Claude plan. [What it costs](../README.md#what-it-costs)
 
 Read the merge request as you would a colleague's. Merge it, and GitLab closes the issue. If it isn't right, close it, make the issue clearer, change its label back to `ready` and build again.
 
