@@ -1,5 +1,7 @@
 # Setting up a repo
 
+This page is for a repo on GitHub. For a project on GitLab, an early version, follow [GitLab](gitlab.md) instead: `autoloop setup` doesn't work there yet.
+
 First install what's listed under [Prerequisites](../README.md#prerequisites).
 
 - **macOS**: fully supported (local mode)
@@ -78,6 +80,8 @@ If the push is refused because your GitHub token can't change workflows, run `gh
 
 `autoloop init` writes the same files into the current folder instead, without detecting anything, committing or opening a pull request. Use it before the repo is on GitHub, or in scripts: `autoloop init --repo owner/repo --verify-cmd "pytest"`. It must run in the root of a clone whose `origin` is `--repo`, unless you pass `--force`.
 
+For a project on GitLab, it finds the repo by itself and writes no workflow. See [GitLab](gitlab.md#4-add-autoloop-to-your-project).
+
 Two more flags: `--dry-run` shows what it would write, and `--skip-labels` creates no labels on GitHub.
 
 ## Check it with `autoloop doctor`
@@ -127,17 +131,7 @@ With [`forge = "gitlab"`](settings.md#repo-and-commands), doctor checks these th
 - the labels that builds use are there
 - `autoloop.toml` has no setting that doesn't work with GitLab yet
 
-Log in with `glab auth login --hostname gitlab.com`, or put a token in the variable `GITLAB_TOKEN`, which comes first. A fine-grained token needs these permissions for the project:
-
-| Resource | Permissions |
-|---|---|
-| Project | Read |
-| Work Item | Read, Create, Update |
-| Merge Request | Read, Create, Update |
-| Branch, Job, Label, Pipeline | Read. Builds work without Job and Pipeline, but `status` and `fix-pr` need them |
-| Code | Download, Push. Only if git uses HTTPS and not SSH |
-
-Another personal token needs the scope `api`, and `write_repository` for git over HTTPS.
+The page about GitLab shows [which permissions a token needs](gitlab.md#2-create-a-token) and [how to log in](gitlab.md#3-log-in). Builds work without Job and Pipeline, but `status` and `fix-pr` need them. A token in the variable `GITLAB_TOKEN` comes before every other login. A personal token without single permissions needs the scope `api`, and `write_repository` for git over HTTPS.
 
 Doctor says what it can't find out: when the login expires, whether rules of the project refuse a push to a branch named `autoloop/…`, and in a public project, whether the token may read what others can't see. No part of a token is shown.
 

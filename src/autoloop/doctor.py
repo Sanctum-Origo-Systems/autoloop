@@ -411,8 +411,9 @@ def _gitlab_checks(ctx: RepoContext, cfg: AutoLoopConfig) -> list[Check]:
         Check(
             name="GitLab labels",
             fn=with_login(check_gitlab_labels),
-            fix_hint=f'create each missing one with "glab label create --repo {cfg.repo} --name '
-            "<name>\"; if they can't be read, look at them in the project, under Manage > Labels",
+            fix_hint='run "autoloop init" again, or create each missing one with "glab label create '
+            f"--repo {cfg.repo} --name <name>\"; if they can't be read, look at them in the project, "
+            "under Manage > Labels",
         ),
     ]
 
@@ -430,14 +431,8 @@ def _without_secrets(fn: Callable[[], tuple]) -> Callable[[], tuple]:
     return check
 
 
-# `autoloop setup` and `autoloop init` don't work with GitLab yet.
-_GITLAB_HINTS = {
-    "autoloop.toml": "correct it by hand",
-    ".claude/settings.json": "create it by hand, with permissions.allow rules for what the "
-    "agent may run",
-    ".autoloop.lock gitignored": "add .autoloop.lock to .gitignore; "
-    'if tracked, run "git rm --cached .autoloop.lock"',
-}
+# `autoloop setup` doesn't work with GitLab yet, and `autoloop init` skips this file if it is there.
+_GITLAB_HINTS = {"autoloop.toml": "correct it by hand"}
 
 
 def check_claude_session(ctx: RepoContext) -> tuple[bool, str]:

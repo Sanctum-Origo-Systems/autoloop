@@ -23,7 +23,7 @@ Config-driven AI pipeline for triaging and implementing GitHub issues.
   - `fix_pr.py` — fix broken PRs (rebase, resolve conflicts, fix lint/test failures)
   - `private_files.py` — keep files that git didn't track before a `fix-pr` run out of its commits, and in the folder
   - `kept_versions.py` — earlier versions of such files that were changed during a run
-  - `init.py` — write autoloop's files for a new repo; the only source of their content
+  - `init.py` — write autoloop's files for a new repo, on GitHub or GitLab; the only source of their content
   - `setup_repo.py`, `detect.py` — `autoloop setup`: detect a repo's commands, ask, and open a pull request with those files
   - `upgrade.py`, `upgrade_toml.py`, `upgrade_workflow.py` — bring a repo set up earlier up to the installed version
   - `mcp_server.py` — MCP server for remote control

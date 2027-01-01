@@ -25,15 +25,16 @@ from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 from autoloop.config import AutoLoopConfig, SystemicError
 from autoloop.redact import clean_output
 from autoloop.review_queue import parse_closes_number
 from autoloop.shell import _end_tree, run_command
 
-COMMANDS = ("doctor", "fix-pr", "implement", "prune", "review-pr", "run", "status")
+COMMANDS = ("doctor", "fix-pr", "implement", "init", "prune", "review-pr", "run", "status")
 HOST = "gitlab.com"
+GUIDE = "https://github.com/Sanctum-Origo-Systems/autoloop/blob/main/docs/gitlab.md"
 # Where `glab` finds a login in the environment.
 LOGINS = ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN")
 PAGE = 100  # GitLab's maximum
@@ -71,15 +72,53 @@ def is_on_gitlab(folder: Path) -> bool:
     return settings.get("forge") == "gitlab"
 
 
+def read_origin(folder: Path) -> tuple[str, str]:
+    """Return the host and the path of `origin`, such as gitlab.com and group/name, or "" twice."""
+    try:
+        command = ["git", "remote", "get-url", "origin"]
+        result = subprocess.run(command, cwd=folder, capture_output=True, text=True)
+    except OSError:
+        return "", ""
+    url = result.stdout.strip() if result.returncode == 0 else ""
+    if "://" not in url:  # git@gitlab.com:group/name.git, or a folder
+        host, colon, path = url.partition(":")
+        url = f"ssh://{host}/{path}" if colon and "/" not in host else ""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+    except ValueError:
+        return "", ""
+    return host, parts.path.strip("/").removesuffix(".git")
+
+
+def _has_origin_there(folder: Path) -> bool:
+    """Say whether `origin` is on gitlab.com. Raises SystemicError for another GitLab server."""
+    host, _ = read_origin(folder)
+    if host == HOST or host.endswith(f".{HOST}"):  # SSH can go through altssh.gitlab.com
+        return True
+    if "gitlab" in host:
+        raise SystemicError(
+            f"`origin` is on {host}, but AutoLoop only works with {HOST} so far. If that is your "
+            f'own SSH name for {HOST}, write `forge = "gitlab"` and `repo = "group/name"` into '
+            f"autoloop.toml and try again. See {GUIDE}"
+        )
+    return False
+
+
 def prepare(command: str, folder: Path) -> bool:
     """If the repo in *folder* is on GitLab, make this process ask GitLab from now on.
 
     Returns whether it is there. Raises SystemicError if this autoloop *command* can't do that yet.
+    The first commands in a repo look at `origin`, because there is no autoloop.toml yet.
     """
-    if not is_on_gitlab(folder):
+    is_there = is_on_gitlab(folder) or (command in ("init", "setup") and _has_origin_there(folder))
+    if not is_there:
         return False
     if command not in COMMANDS:
-        raise SystemicError(f"`autoloop {command}` doesn't work with GitLab yet.")
+        instead = " Use `autoloop init` instead." if command == "setup" else ""
+        raise SystemicError(
+            f"`autoloop {command}` doesn't work with GitLab yet.{instead} See {GUIDE}"
+        )
     replace_gh()
     return True
 
@@ -189,7 +228,6 @@ _WORDS = (
     (rf"(?m)(^\s*|\. )(?:PR|Pull request)(?=s?{_END})", r"\1Merge request"),
     (rf"{_START}(?:PR|pull request)(?=s?{_END})", "merge request"),
     (r"\b([Mm]erge requests?) #", r"\1 !"),
-    ("run: autoloop init to scaffold", "create it by hand"),  # `init` doesn't work there yet
 )
 
 
@@ -1039,7 +1077,7 @@ NOT_ON_GITLAB = {
     "api REPO/compare/N...N": "`jev-report`",
     "auth status": "`doctor`",
     "repo view": "`setup`",
-    "label create": "`init` and `upgrade`",
+    "label create": "`upgrade`",  # and `init`, which creates them in its own way on GitLab
     "label list": "`upgrade`",
 }
 

@@ -79,7 +79,7 @@ class _GroupedHelpFormatter(argparse.HelpFormatter):
         )
 
 
-def build_parser():
+def build_parser(origin_is_on_gitlab: bool = False):
     parser = argparse.ArgumentParser(
         prog="autoloop",
         formatter_class=_GroupedHelpFormatter,
@@ -119,7 +119,10 @@ def build_parser():
     init_parser = subparsers.add_parser(
         "init", help="Write autoloop's files into this folder, without opening a pull request"
     )
-    init_parser.add_argument("--repo", required=True, help="GitHub owner/repo")
+    if origin_is_on_gitlab:
+        init_parser.add_argument("--repo", help="GitLab group/name (default: the origin remote)")
+    else:
+        init_parser.add_argument("--repo", required=True, help="GitHub owner/repo")
     init_parser.add_argument("--reviewer", default="", help="GitHub username for PR reviews")
     init_parser.add_argument(
         "--verify-cmd", default="uv run pytest", help="Verify command (default: uv run pytest)"
@@ -335,7 +338,10 @@ def build_parser():
 
 @exit_on_config_error()
 def main():
-    parser = build_parser()
+    from autoloop.gitlab import check_before_run, prepare, read_origin, refuse_other_settings
+
+    origin = read_origin(Path.cwd()) if sys.argv[1:2] == ["init"] else ("", "")
+    parser = build_parser(origin_is_on_gitlab="gitlab" in origin[0])
     args = parser.parse_args()
 
     if args.command is None:
@@ -350,7 +356,6 @@ def main():
         parser.error("--ignore-open-prs requires --issue")
 
     from autoloop.config import RepoContext, load_config
-    from autoloop.gitlab import check_before_run, prepare, refuse_other_settings
     from autoloop.interrupt import exit_on_signals
 
     asks_gitlab = prepare(args.command, Path.cwd())
@@ -380,13 +385,14 @@ def main():
         from autoloop.init import run_init
 
         run_init(
-            args.repo,
+            args.repo or origin[1],
             args.reviewer,
             args.verify_cmd,
             dry_run=args.dry_run,
             skip_labels=args.skip_labels,
             test_pattern=args.test_pattern,
             force=args.force,
+            **({"on_gitlab": True} if asks_gitlab else {}),
         )
 
     elif args.command == "plan":

@@ -141,9 +141,12 @@ class Server:
 
 
 def check_words(text: str) -> None:
-    """Fail if *text*, which somebody with a repo on GitLab gets, has words of GitHub."""
+    """Fail if *text*, which somebody with a repo on GitLab gets, has words of GitHub.
+
+    The link to the guide is one to GitHub.
+    """
     # What a test has in a fault, and the start of a comment by which autoloop knows its own.
-    text = re.sub(r"PR [#!]5\b|AutoLoop Fix-PR:", "", text)
+    text = re.sub(r"PR [#!]5\b|AutoLoop Fix-PR:", "", text).replace(gitlab.GUIDE, "")
     found = re.search(r".*(?:(?i:github|pull request)|\bPRs?\b|\bgh\b).*", text)
     assert not found, found[0]
 
@@ -786,9 +789,10 @@ def test_only_a_repo_on_gitlab_changes_anything(server, tmp_path):
         for command in ("triage", "implement"):
             gitlab.prepare(command, tmp_path)
     _write_toml(tmp_path, 'forge = "gitlab"')
-    others = ("eval", "init", "plan", "setup", "triage", "upgrade")
+    others = ("eval", "plan", "setup", "triage", "upgrade")
     for command in others:
-        with pytest.raises(SystemicError, match=f"`autoloop {command}` doesn't work with GitLab"):
+        message = f"`autoloop {command}` doesn't work with GitLab.* See {gitlab.GUIDE}$"
+        with pytest.raises(SystemicError, match=message):
             gitlab.prepare(command, tmp_path)
     assert (subprocess.Popen.__init__, subprocess.Popen.kill) == original
     gitlab.prepare("implement", tmp_path)
@@ -1830,12 +1834,12 @@ def test_hints_name_no_command_that_does_not_work_with_gitlab(server, repo):
     (server.folder / "claude").write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
     result = _autoloop(repo, "implement", "--issue", "2")
     assert "No changes were produced" in result.stdout, result.stderr
-    assert "permissions (create it by hand)" in _notes(server, "issues/2")
+    assert "permissions (run: autoloop init to scaffold)" in _notes(server, "issues/2")
     _write_toml(repo, 'forge = "gitlab"\n')
     no_repo = _autoloop(repo, "implement")
     assert 'Add repo = "owner/name".\n' in no_repo.stderr
     for text in (result.stdout, _notes(server, "issues/2"), no_repo.stderr):
-        assert not re.search(r"autoloop (init|setup|upgrade|triage|plan)\b", text), text
+        assert not re.search(r"autoloop (setup|upgrade|triage|plan)\b", text), text
 
 
 def test_what_a_person_wrote_keeps_its_words(server, repo):

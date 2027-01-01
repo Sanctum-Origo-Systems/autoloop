@@ -177,7 +177,7 @@ The last line of the output says why it ended, for example `stopped by you at 14
 
 ### On GitLab
 
-For a project on GitLab, autoloop says "merge request" in its messages, its comments and its prompts, and writes the number as `!5`. `#5` is always an issue. Where these pages say "pull request" or "PR", they mean merge requests too.
+[How to start with GitLab](gitlab.md). For a project there, autoloop says "merge request" in its messages, its comments and its prompts, and writes the number as `!5`. `#5` is always an issue. Where these pages say "pull request" or "PR", they mean merge requests too.
 
 `autoloop run` works in the same way there. Two things are different.
 

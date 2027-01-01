@@ -7,6 +7,8 @@ autoloop turns GitHub issues into pull requests. You write an issue, autoloop ha
 
 It works best on small, clear issues in a repo with good tests. It runs on macOS and Linux, not on Windows.
 
+**Your project is on GitLab?** There is an early version for gitlab.com: follow [this page](docs/gitlab.md) instead of this one.
+
 ## Prerequisites
 
 - **Python 3.13+**
@@ -105,7 +107,7 @@ The newest version is on the [releases page](https://github.com/Sanctum-Origo-Sy
 
 | | |
 |---|---|
-| **Using it** | [Setting up a repo](docs/setup.md) · [Writing good issues](docs/writing-issues.md) · [How it works](docs/how-it-works.md) · [Reviewing and fixing PRs](docs/pull-requests.md) · [The Review Queue and labels](docs/review-queue.md) |
+| **Using it** | [Setting up a repo](docs/setup.md) · [GitLab](docs/gitlab.md) · [Writing good issues](docs/writing-issues.md) · [How it works](docs/how-it-works.md) · [Reviewing and fixing PRs](docs/pull-requests.md) · [The Review Queue and labels](docs/review-queue.md) |
 | **Running it by itself** | [On a schedule](docs/scheduling.md) · [From Claude or your phone](docs/mcp.md) · [Auto-merge and the test guard](docs/auto-merge.md) |
 | **Looking things up** | [Settings](docs/settings.md) · [Commands](docs/commands.md) · [Upgrading](docs/upgrading.md) · [Mutation tests](docs/mutation-tests.md) · [Jev, an experiment](docs/jev.md) |
 

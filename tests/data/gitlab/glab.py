@@ -81,6 +81,9 @@ def answer(state, method, path, query, data):
         ]
     items = state[kind]
     if kind == "labels" and not rest:
+        if method == "POST":
+            items[data["name"]] = data
+            return data
         return [{"name": name} for name in items]
     if not rest:
         if method == "GET":
