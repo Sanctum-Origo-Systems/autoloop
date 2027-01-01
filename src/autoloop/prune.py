@@ -54,7 +54,7 @@ class PruneItem:
     needs_review: bool = False
 
     def line(self) -> str:
-        text = f"{self.kind} {self.name}: {self.outcome}"
+        text = f"{self.kind} {self.name}: {say(self.outcome)}"
         return f"{text} — {self.reason}" if self.reason else text
 
 
@@ -188,8 +188,9 @@ def describe_commits_not_in_pr(
     result = _git(["rev-list", f"{base_ref}..refs/heads/{branch}"], ctx.repo_dir)
     count = len(set(result.stdout.split()) - prs.merged_commits)
     if result.returncode != 0 or not count:
-        return "its last commit isn't in the PR"
-    return f"{count} commit{'s are' if count > 1 else ' is'} not in the PR or on {base_ref}"
+        return say("its last commit isn't in the PR")
+    commits = f"{count} commit{'s are' if count > 1 else ' is'}"
+    return f"{commits} {say('not in the PR')} or on {base_ref}"
 
 
 def why_still_needed(wt_path: Path, branch: str, ctx: RepoContext, cfg: AutoLoopConfig) -> str:
@@ -324,12 +325,15 @@ def _prune_worktree(
     prs = find_prs(branch, cfg)
     state = prs.state
     if state == UNKNOWN:
-        return PruneItem("worktree", name, "kept (unknown PR state)", "gh lookup failed"), False
+        return PruneItem(
+            "worktree", name, "kept (unknown PR state)", say("gh lookup failed")
+        ), False
     if state == "OPEN":
         return PruneItem("worktree", name, "kept (open PR)"), False
     if state is None:
         return PruneItem("worktree", name, "kept (no PR)"), False
 
+    pr_label = say(f"PR {state}")
     if work := unsaved_work(wt_path):
         # Someone may be working here, so nothing is committed or moved.
         return (
@@ -337,7 +341,7 @@ def _prune_worktree(
                 "worktree",
                 name,
                 "kept (needs human review)",
-                f"PR {state}, {describe_unsaved(work)}",
+                f"{pr_label}, {describe_unsaved(work)}",
                 needs_review=True,
             ),
             True,
@@ -357,14 +361,14 @@ def _prune_worktree(
                 "worktree",
                 name,
                 "kept (needs human review)",
-                f"PR {state}, {describe_commits_not_in_pr(branch, prs, ctx, cfg)}",
+                f"{pr_label}, {describe_commits_not_in_pr(branch, prs, ctx, cfg)}",
                 needs_review=True,
             ),
             True,
         )
     if dry_run:
         outcome = "would remove" if drop_branch else "would remove worktree, keep branch"
-        return PruneItem("worktree", name, outcome, f"PR {state}", would_remove=True), True
+        return PruneItem("worktree", name, outcome, pr_label, would_remove=True), True
 
     if not remove_worktree(wt_path, ctx):
         return PruneItem("worktree", name, "kept (remove failed)", "git worktree remove"), True
@@ -375,7 +379,7 @@ def _prune_worktree(
                 "worktree",
                 name,
                 "worktree removed, branch kept (needs human review)",
-                f"PR {state}, {branch} has commits not on {default_branch_ref(cfg)}",
+                f"{pr_label}, {branch} has commits not on {default_branch_ref(cfg)}",
                 removed=True,
                 needs_review=True,
             ),
@@ -387,12 +391,12 @@ def _prune_worktree(
                 "worktree",
                 name,
                 "worktree removed, branch kept (delete failed)",
-                f"PR {state}",
+                pr_label,
                 removed=True,
             ),
             True,
         )
-    return PruneItem("worktree", name, "removed", f"PR {state}", removed=True), True
+    return PruneItem("worktree", name, "removed", pr_label, removed=True), True
 
 
 def _prune_branch(branch: str, ctx: RepoContext, cfg: AutoLoopConfig, dry_run: bool) -> PruneItem:
@@ -400,11 +404,11 @@ def _prune_branch(branch: str, ctx: RepoContext, cfg: AutoLoopConfig, dry_run: b
     prs = find_prs(branch, cfg)
     state = prs.state
     if state == UNKNOWN:
-        return PruneItem("branch", branch, "kept (unknown PR state)", "gh lookup failed")
+        return PruneItem("branch", branch, "kept (unknown PR state)", say("gh lookup failed"))
     if state == "OPEN":
         return PruneItem("branch", branch, "kept (open PR)")
 
-    pr_label = f"PR {state}" if state else "no PR"
+    pr_label = say(f"PR {state}" if state else "no PR")
     unfinished_issue = get_unfinished_issue(branch, ctx.repo_dir)
     in_merged_pr = (
         state == "MERGED" and unfinished_issue is None and is_in_merged_pr(branch, prs, ctx)
@@ -505,7 +509,7 @@ def format_report(result: PruneResult) -> str:
             f"Summary: {result.removed} removed, {result.kept} kept, "
             f"{result.needs_review} needing review"
         )
-    return say("\n".join(lines))
+    return "\n".join(lines)
 
 
 def main(ctx: RepoContext, cfg: AutoLoopConfig, *, dry_run: bool = False) -> int:

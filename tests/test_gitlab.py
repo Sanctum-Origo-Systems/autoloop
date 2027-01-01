@@ -701,6 +701,17 @@ def test_gh_is_replaced_in_a_process_of_its_own(server, tmp_path):
     assert subprocess.run("echo gh", shell=True, capture_output=True).stdout == b"gh\n"
 
 
+def test_gh_is_replaced_if_this_is_imported_within_own_sessions(server):
+    code = f"""import subprocess
+from autoloop.shell import own_sessions
+with own_sessions():
+    from autoloop import gitlab
+gitlab.replace_gh()
+print(subprocess.run({VIEW}, capture_output=True, text=True).stdout)"""
+    result = subprocess.run([sys.executable, "-P", "-c", code], capture_output=True, text=True)
+    assert result.stdout == '{"number": 2}\n\n', result.stderr
+
+
 def _hang(server) -> None:
     server.change(lambda state: state.update(always=["", "", 0], seconds=600))
 
@@ -802,11 +813,15 @@ def test_what_a_build_cannot_do_yet_is_refused_first(server, tmp_path, args, tom
 
 
 def _autoloop(folder: Path, *args: str) -> subprocess.CompletedProcess:
-    env = {name: value for name, value in os.environ.items() if name != "AUTOLOOP_REVIEWER"}
-    command = [sys.executable, "-P", "-m", "autoloop.cli", *args]
-    result = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True)
+    result = _autoloop_with_any_words(folder, *args)
     check_words(result.stdout + result.stderr)
     return result
+
+
+def _autoloop_with_any_words(folder: Path, *args: str) -> subprocess.CompletedProcess:
+    env = {name: value for name, value in os.environ.items() if name != "AUTOLOOP_REVIEWER"}
+    command = [sys.executable, "-P", "-m", "autoloop.cli", *args]
+    return subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True)
 
 
 def test_groups_within_groups_are_only_for_gitlab(tmp_path):
@@ -1826,13 +1841,32 @@ def test_hints_name_no_command_that_does_not_work_with_gitlab(server, repo):
 def test_what_a_person_wrote_keeps_its_words(server, repo):
     title = "fix: the GitHub badge of a pull request"
     server.change(lambda state: state["issues"]["2"].update(title=title))
-    command = [sys.executable, "-P", "-m", "autoloop.cli", "implement", "--issue", "2"]
-    result = subprocess.run(command, cwd=repo, capture_output=True, text=True)
+    result = _autoloop_with_any_words(repo, "implement", "--issue", "2")
     assert f"Implementing #2: {title}\n" in result.stdout, result.stderr
     assert server.state["merge_requests"]["3"]["title"] == f"{title} (#2)"
-    assert f"Implement GitLab issue #2: {title}\n" in server.claude()[0]["args"][-1]
+    agent, reviewer = (call["args"][-1] for call in server.claude())
+    assert f"Implement GitLab issue #2: {title}\n" in agent
+    assert f"Issue #2: {title}\n" in reviewer
+
+    diff = "diff --git a/fox b/fox\n+PR #5 on GitHub\n"
+    server.change(lambda state: state["merge_requests"]["3"].update(raw_diffs=diff))
+    assert _autoloop_with_any_words(repo, "review-pr", "3").returncode == 0
+    reviewer = server.claude()[-1]["args"][-1]
+    assert f"Issue #2: {title}\n" in reviewer and diff in reviewer
     (server.folder / "claude.jsonl").unlink()  # the fixture would find the title
     (server.folder / "log.jsonl").unlink()
+
+
+def test_prune_keeps_the_names_of_files(server, repo):
+    assert _autoloop(repo, "implement", "--issue", "2").returncode == 0
+    server.change(lambda state: state["merge_requests"]["3"].update(state="merged"))
+    listed = _git(repo, "worktree", "list", "--porcelain")
+    [folder] = re.findall(r"^worktree (.+)\nHEAD .+\nbranch .+/2-", listed, re.M)
+    for name in ("PR notes.md", "gh"):
+        (Path(folder) / name).touch()
+    out = _autoloop_with_any_words(repo, "prune").stdout
+    assert "Merge request MERGED, unsaved work: " in out
+    assert "PR notes.md" in out and re.search(r"\bgh\b", out), out
 
 
 def test_lost_answer_about_the_merge_request_in_the_words_of_gitlab(server, repo):
@@ -1841,6 +1875,7 @@ def test_lost_answer_about_the_merge_request_in_the_words_of_gitlab(server, repo
     result = _autoloop(repo, "implement", "--issue", "2")
     assert "GitLab didn't say whether it opened a merge request for #2" in result.stderr
     assert "If there is no merge request, open one from the branch" in result.stderr
+    assert "Failed to list open merge requests" in _autoloop(repo, "status").stdout
 
 
 def test_link_to_a_merge_request_if_gitlab_gives_none():
