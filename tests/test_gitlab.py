@@ -1197,13 +1197,34 @@ def test_login_is_checked_once_for_a_run_and_nothing_is_changed(server, repo):
     assert "doctor-check" not in _git(server.folder / "origin.git", "branch")
 
 
-def test_review_only_asks_for_the_project_first(server, repo):
+def test_review_only_asks_for_the_project_and_two_permissions_first(server, repo):
     assert _autoloop(repo, "implement", "--issue", "2").returncode == 0
     before = len(server.asked())
     assert _autoloop(repo, "review-pr", "3").returncode == 0
-    asked = [path for _, path, _ in server.asked()[before:]]
-    assert asked.count(PROJECT) == 1
-    assert not any("/0" in path for path in asked)
+    asked = [f"{method} {path}" for method, path, _ in server.asked()[before:]]
+    assert asked[0] == f"GET {PROJECT}" and asked.count(asked[0]) == 1
+    questions = sorted(map(_question, gitlab._FOR_REVIEW))
+    assert sorted(asked[1:3]) == questions == sorted(path for path in asked if "/0" in path)
+
+
+@pytest.mark.parametrize("name", ["Work Item: Create", "Merge Request: Update"])
+def test_review_that_could_not_say_its_result_is_not_paid_for(server, repo, name):
+    """GitLab wants the first one for a comment on a merge request, too."""
+    server.fail(_question(name), _lacks(name), "glab: HTTP 403\n")
+    result = _autoloop(repo, "review-pr", "2", "--json")
+    _expect_no_start(server, result, f"The token lacks {name}. Create one")
+
+
+@pytest.mark.parametrize("answer", ["401", "renewal"])
+def test_login_that_ends_when_the_merge_request_is_created(server, repo, monkeypatch, answer):
+    gitlab.replace_gh()
+    monkeypatch.setattr(implement_issue, "cfg", AutoLoopConfig(repo=REPO, forge="gitlab"))
+    answers = {"401": ['{"message":"401 Unauthorized"}', "glab: HTTP 401\n", 1]}
+    server.change(lambda state: state.update(always=answers.get(answer, ["", RENEWAL, 1])))
+    issue = {"number": 2, "title": "fox", "body": ""}
+    with pytest.raises(SystemicError, match="The pull request couldn't be created") as error:
+        implement_issue.create_pr(issue, BRANCH, repo_dir=repo)
+    assert not isinstance(error.value, implement_issue.UnclearPRError)
 
 
 @pytest.mark.parametrize(

@@ -141,6 +141,6 @@ Another personal token needs the scope `api`, and `write_repository` for git ove
 
 Doctor says what it can't find out: when the login expires, whether rules of the project refuse a push to a branch named `autoloop/…`, and in a public project, whether the token may read what others can't see. No part of a token is shown.
 
-`implement` checks the login, the permissions and the push once itself, before each run. `fix-pr` checks the login and the push, and `review-pr` the login. If something is wrong, the run stops with the reason and exit code 1. No agent is started, and no label is changed. `autoloop run` checks the same as `implement` before it starts a build, and [tries again later](how-it-works.md#build-until-nothing-is-left) if something is wrong.
+`implement` checks the login, the permissions and the push once itself, before each run. `fix-pr` checks the login and the push, and `review-pr` the login and the permissions for its comments and labels. If something is wrong, the run stops with the reason and exit code 1. No agent is started, and no label is changed. `autoloop run` checks the same as `implement` before it starts a build, and [tries again later](how-it-works.md#build-until-nothing-is-left) if something is wrong.
 
 Next: [write your first issue](writing-issues.md).

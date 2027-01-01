@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -392,6 +392,8 @@ _PERMISSIONS = {
     "Branch: Read": ("GET", "repository/branches/0", None),
 }
 _GIT = {"fetch": "Code: Download", "push": "Code: Push"}
+# A review comments on the merge request, and changes its labels.
+_FOR_REVIEW = ("Work Item: Create", "Merge Request: Update")
 # A build can do without these: `status` and `fix-pr` look at pipelines.
 _FOR_PIPELINES = {
     "Pipeline: Read": ("GET", "pipelines/0/jobs", None),
@@ -400,7 +402,9 @@ _FOR_PIPELINES = {
 NEEDED = ("Project: Read", *_PERMISSIONS, *_FOR_PIPELINES, "Label: Read", *_GIT.values())
 
 
-def check_permissions(repo: str, *, for_pipelines: bool = False) -> list[str]:
+def check_permissions(
+    repo: str, names: Iterable[str] = _PERMISSIONS, *, for_pipelines: bool = False
+) -> list[str]:
     """Return which permissions couldn't be checked. Raises GitLabError if the login lacks some."""
 
     def find_problem(question: tuple[str, str, dict | None]) -> GitLabError | None:
@@ -411,7 +415,8 @@ def check_permissions(repo: str, *, for_pipelines: bool = False) -> list[str]:
             return exc if exc.status != 404 else None
         return GitLabError("GitLab has something with the number 0")
 
-    questions = _PERMISSIONS | (_FOR_PIPELINES if for_pipelines else {})
+    questions = {name: _PERMISSIONS[name] for name in names}
+    questions |= _FOR_PIPELINES if for_pipelines else {}
     with ThreadPoolExecutor(PARALLEL_CALLS) as pool:
         problems = dict(zip(questions, pool.map(find_problem, questions.values()), strict=True))
     lacking = {
@@ -466,6 +471,8 @@ def check_before_run(command: str, repo: str, folder: Path) -> None:
         check_login(repo)
         if command in ("implement", "run"):
             check_permissions(repo)  # what it can't find out is no reason to stop
+        if command == "review-pr":
+            check_permissions(repo, _FOR_REVIEW)
         if command != "review-pr":
             try_push(folder)
     except GitLabError as exc:
