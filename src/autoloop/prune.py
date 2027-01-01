@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from autoloop.config import default_branch_name, default_branch_ref
+from autoloop.gitlab import say
 from autoloop.shell import wait_for_git_lock
 from autoloop.unfinished import (
     KEEP_FAILED_DAYS,
@@ -287,7 +288,8 @@ def clear_local_branch(
     try:
         _clear_local_branch(branch, commits, ctx, cfg)
     except (GitUnclearError, subprocess.CalledProcessError) as exc:
-        print(f"  Could not rename {branch}, which can have commits that aren't in the PR: {exc}")
+        what = say(f"Could not rename {branch}, which can have commits that aren't in the PR")
+        print(f"  {what}: {exc}")
 
 
 def _clear_local_branch(
@@ -302,7 +304,7 @@ def _clear_local_branch(
         delete_branch(branch, ctx)
         return
     name = set_aside_build(branch, ctx.repo_dir, cfg)
-    print(f"  {branch} has local commits that aren't in the PR. Kept them as {name}.")
+    print(say(f"  {branch} has local commits that aren't in the PR. Kept them as {name}."))
     if get_branch_commit(branch, ctx.repo_dir) == commit:
         delete_branch(branch, ctx)  # *name* already had this commit
 
@@ -503,7 +505,7 @@ def format_report(result: PruneResult) -> str:
             f"Summary: {result.removed} removed, {result.kept} kept, "
             f"{result.needs_review} needing review"
         )
-    return "\n".join(lines)
+    return say("\n".join(lines))
 
 
 def main(ctx: RepoContext, cfg: AutoLoopConfig, *, dry_run: bool = False) -> int:

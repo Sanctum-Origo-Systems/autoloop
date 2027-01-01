@@ -10,7 +10,7 @@ from pathlib import Path
 
 from autoloop import config, implement_issue
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_branch_name
-from autoloop.gitlab import as_typed
+from autoloop.gitlab import as_typed, say
 from autoloop.mcp_server import _format_remaining, _read_last_runs
 from autoloop.redact import clean_output
 from autoloop.review_queue import (
@@ -107,6 +107,8 @@ def _waits_for_issue(issue: dict, open_numbers: set[int]) -> bool:
 
 def _pull_request_entry(row: dict, cfg: AutoLoopConfig) -> dict:
     number, notes = row["pr_number"], list(row["notes"])
+    page = f"gitlab.com/{cfg.repo}/-/merge_requests" if cfg.forge == "gitlab" else ""
+    page = page or f"github.com/{cfg.repo}/pull"
     if row["state"] == "ready":
         ci = {"pass": [], "no checks": ["no checks"]}.get(row["ci"], [f"CI {row['ci']}"])
         notes = ["can be reviewed", *ci, *notes]
@@ -118,7 +120,7 @@ def _pull_request_entry(row: dict, cfg: AutoLoopConfig) -> dict:
         "number": number,
         "title": _plain(row["title"]),
         "reason": "; ".join(notes),
-        "url": row["url"] or f"https://github.com/{cfg.repo}/pull/{number}",
+        "url": row["url"] or f"https://{page}/{number}",
         "command": f"autoloop fix-pr {number}" if can_fix else None,
     }
     if "merge" in row:
@@ -202,7 +204,7 @@ def build_report(cfg: AutoLoopConfig, ctx: RepoContext) -> dict:
         try:
             return question()
         except (RuntimeError, SystemicError, OSError, subprocess.TimeoutExpired) as exc:
-            reason = _plain(exc)
+            reason = say(_plain(exc))
         except (ValueError, KeyError, TypeError, AttributeError):
             reason = "unexpected answer"
         report["unknown"].append({"part": part, "reason": reason})
@@ -228,7 +230,7 @@ def build_report(cfg: AutoLoopConfig, ctx: RepoContext) -> dict:
     if cfg.has_merge_rules and prs is not None:
         log_statements(prs, rows, cfg, ctx)
     for row in rows:
-        reasons = [{"part": "pull requests", "reason": _plain(why)} for why in row["unknown"]]
+        reasons = [{"part": "pull requests", "reason": say(_plain(why))} for why in row["unknown"]]
         report["unknown"] += reasons
     waiting = ask(
         "issues",
@@ -291,7 +293,7 @@ def _print_needs_you(report: dict) -> None:
     entries, unknown = report["needs_you"], report["unknown"]
     print(f"Needs you: {len(entries) or ('unknown' if unknown else 'nothing')}")
     for entry in entries:
-        name = {"pull request": f"PR #{entry['number']} ", "issue": f"#{entry['number']} "}
+        name = {"pull request": say(f"PR #{entry['number']} "), "issue": f"#{entry['number']} "}
         print(f"  {name.get(entry['type'], '')}{entry['title']}: {entry['reason']}")
         if "merge" in entry:
             print(f"    {describe_merge(entry['merge'])}")
@@ -299,7 +301,7 @@ def _print_needs_you(report: dict) -> None:
         if entry["command"]:
             print(f"    {entry['command']}")
     for item in unknown:
-        print(f"  {item['part']}: unknown ({item['reason']})")
+        print(f"  {say(item['part'])}: unknown ({item['reason']})")
 
 
 def _print_running(report: dict) -> None:
@@ -325,7 +327,9 @@ def _print_running(report: dict) -> None:
         if run := report[what.lower().replace(" ", "_")]:
             result = "success" if run["success"] else "failed"
             cost = f"${run['cost_usd']:.2f}"
-            print(f"  {what}: {name} #{run[key]} — {result} — {cost} — {run['timestamp']}")
+            print(
+                f"  {what}: {say(f'{name} #{run[key]}')} — {result} — {cost} — {run['timestamp']}"
+            )
     if not report["last_implement"] and not report["last_review"]:
         print("  No run history yet.")
 

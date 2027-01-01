@@ -43,6 +43,7 @@ from autoloop.private_files import (
     staged_entries,
     tree_entries,
 )
+from autoloop.gitlab import say
 from autoloop.redact import publishable
 from autoloop.shell import run_shell
 
@@ -401,7 +402,7 @@ def build_fix_checks_prompt(
 ) -> str:
     """Format FIX_CHECKS_PROMPT with check errors and, if given, a failed pipeline and findings."""
     findings = (findings or "").strip()
-    return FIX_CHECKS_PROMPT.format(
+    return say(FIX_CHECKS_PROMPT).format(
         errors=errors[-2000:] or "(none)",
         findings=(PIPELINE_SECTION.format(pipeline=pipeline) if pipeline else "")
         + (FINDINGS_SECTION.format(findings=findings) if findings else ""),
@@ -525,9 +526,8 @@ def _uncommitted_work(repo_dir: Path, private: PrivateFiles) -> str:
                 "  `git restore --staged .` takes new files out of the index and keeps them in the"
                 " folder. Then commit, stash or undo the edits, and try again."
             )
-        return (
-            f"{text}  They would end up in the pull request. Commit or stash them, then try again."
-        )
+        what = say("They would end up in the pull request")
+        return f"{text}  {what}. Commit or stash them, then try again."
     return ""
 
 
@@ -563,11 +563,11 @@ def _unpublished_work(repo_dir: Path, branch: str, fetched: str, private: Privat
             commits = list(dict.fromkeys(at_head + commits))
     if commits:
         text = (
-            f"  Commits in {repo_dir} that are not on GitHub:\n"
+            f"  Commits in {repo_dir} that are not on {say('GitHub')}:\n"
             f"{_describe_commits(repo_dir, commits)}\n"
             "  They can contain private files, so nothing is pushed. Look at them with"
             " `git show --stat <commit>`.\n"
-            "  If they belong in the pull request, push them yourself. To drop them, run"
+            f"  If they belong in the {say('pull request')}, push them yourself. To drop them, run"
         )
         if private.is_leftover:
             return (
@@ -581,8 +581,8 @@ def _unpublished_work(repo_dir: Path, branch: str, fetched: str, private: Privat
     if local and not is_same and not _is_ancestor(repo_dir, fetched, local):
         if not _is_ancestor(repo_dir, local, fetched):
             return (
-                f"  {branch} has newer commits on GitHub, and other ones in {repo_dir}, such as an"
-                " unfinished fix. They can't be combined without a merge.\n"
+                f"  {branch} has newer commits on {say('GitHub')}, and other ones in {repo_dir},"
+                " such as an unfinished fix. They can't be combined without a merge.\n"
                 f"  To keep the local ones on another branch, run `git branch -m {branch}"
                 f" {branch}-old`, then try again."
             )
@@ -592,7 +592,8 @@ def _unpublished_work(repo_dir: Path, branch: str, fetched: str, private: Privat
             names |= private.in_the_way(tree_entries(repo_dir, commit), same_is_fine=True)
     if names:
         return (
-            f"  Untracked files in {repo_dir} that the pull request has too: {shown(names)}\n"
+            f"  Untracked files in {repo_dir} that the {say('pull request')} has too:"
+            f" {shown(names)}\n"
             "  They would be overwritten. Move them away, then try again."
         )
     return ""
@@ -907,15 +908,15 @@ def fix_pr(
     """
     findings = (findings or "").strip()
     repo_dir = ctx.repo_dir
-    print(f"Fixing PR #{pr_number}...")
+    print(say(f"Fixing PR #{pr_number}..."))
 
     pr = get_pr_info(pr_number, cfg.repo)
     if not pr:
-        print(f"  Could not find PR #{pr_number}.")
+        print(say(f"  Could not find PR #{pr_number}."))
         return False
 
     if pr.state != "OPEN":
-        print(f"  PR #{pr_number} is {pr.state.lower()}, nothing to fix.")
+        print(say(f"  PR #{pr_number} is {pr.state.lower()}, nothing to fix."))
         return False
 
     if _is_on_gitlab(cfg) and not pr.branch.startswith("autoloop/"):
@@ -978,7 +979,7 @@ def _fix_in_folder(
             # Nobody looks into AutoLoop's own worktree, and often not at the output either.
             comment(
                 "Stopped before it changed anything. The worktree of this branch has changes or"
-                " commits that are not on GitHub, or files in the way. Run"
+                f" commits that are not on {say('GitHub')}, or files in the way. Run"
                 f" `autoloop fix-pr {pr.number}` where AutoLoop runs: it lists them, and says what"
                 " to do."
             )
@@ -1005,7 +1006,7 @@ def _fix_in_folder(
         needs_check_fix = bool(pr.failing_checks or _new_commits(repo_dir, "HEAD"))
 
         if not needs_rebase and not needs_check_fix and not findings:
-            print("  PR is up-to-date and checks pass. Nothing to fix.")
+            print(say("  PR is up-to-date and checks pass. Nothing to fix."))
             return True
 
         private.links = _submodules(repo_dir, "HEAD", default_branch_ref(cfg))
@@ -1111,7 +1112,7 @@ def _fix_in_folder(
                 " there before, and git didn't track them. If CI fails, add them by hand."
             )
         comment(f"Successfully {summary}. CI should pass now.{note}")
-        print(f"  PR #{pr.number} fixed and pushed.")
+        print(say(f"  PR #{pr.number} fixed and pushed."))
         return True
     except SystemicError:
         raise  # it says nothing about the PR, so there is no comment

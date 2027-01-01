@@ -24,7 +24,7 @@ from pathlib import Path
 
 import autoloop.implement_issue as impl
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_branch_name
-from autoloop.gitlab import GitLabError, _project, ask, check_before_run
+from autoloop.gitlab import GitLabError, _project, ask, check_before_run, say
 from autoloop.interrupt import Interrupted, exit_on_signals, first_ctrl_c, signals_held
 from autoloop.redact import clean_output
 from autoloop.review_queue import parse_dependency_numbers
@@ -156,7 +156,7 @@ def _gh(what: str, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=GITHUB_SECONDS)
     except subprocess.TimeoutExpired as exc:
         problem = f"no answer within {GITHUB_SECONDS} seconds"
-        raise SystemicError(f"{what} couldn't be read from GitHub: {problem}") from exc
+        raise SystemicError(say(f"{what} couldn't be read from GitHub: {problem}")) from exc
 
 
 def _gh_json(what: str, *args: str) -> list | dict:
@@ -166,7 +166,7 @@ def _gh_json(what: str, *args: str) -> list | dict:
     try:
         return json.loads(result.stdout)
     except ValueError as exc:
-        raise SystemicError(f"{what} couldn't be read from GitHub: {exc}") from exc
+        raise SystemicError(say(f"{what} couldn't be read from GitHub: {exc}")) from exc
 
 
 def _names(item: dict) -> set[str]:
@@ -240,10 +240,10 @@ def look_for_work(
     queue = {number: issue for number, issue in queue.items() if number not in work.exclude}
     for number, pr in sorted(own_prs.items()):
         note = _person_note(_names(pr))
-        work.waiting.append(f"pull request #{pr['number']} for issue #{number}{note}")
+        work.waiting.append(say(f"pull request #{pr['number']} for issue #{number}{note}"))
 
     for number in [n for n, is_built in latest.items() if is_built and n not in own_prs]:
-        work.waiting.append(f"GitHub to list the pull request for issue #{number}")
+        work.waiting.append(say(f"GitHub to list the pull request for issue #{number}"))
 
     unmet: dict[int, dict[int, tuple[str, str]]] = {}
     known: dict[int, tuple[str, str]] = {number: ("open", f"#{number}") for number in queue}
@@ -261,7 +261,7 @@ def look_for_work(
             work.can_build = True
             work.waiting = [f"#{number}, which looks ready, but wasn't picked"]  # if so
             return work
-        if reason.startswith(impl.LOOKUP_FAILED):
+        if reason.startswith(say(impl.LOOKUP_FAILED)):
             raise SystemicError(f"#{number}: {reason}")
         work.waiting.append(f"#{number}, {reason}")
 
@@ -458,7 +458,7 @@ class _Run:
                         raise result.stopped
                     if len(failed) >= MAX_FAILED_BUILDS:
                         numbers = name_issues(failed[-MAX_FAILED_BUILDS:])
-                        return 1, f"two builds in a row without a pull request: {numbers}"
+                        return 1, say(f"two builds in a row without a pull request: {numbers}")
                     if result.outcomes:
                         retries, said = 0, ""
                         continue

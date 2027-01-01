@@ -47,6 +47,10 @@ LOG_CHARS = 3000
 MAX_LOGS = 3
 
 
+# The class itself, also if this is imported within `own_sessions`, which puts a subclass there.
+_POPEN = subprocess.Popen.__mro__[-2]
+
+
 class GitLabError(Exception):
     """Why there is no answer. *status* is the HTTP status, or 0 if there was no such answer."""
 
@@ -155,9 +159,8 @@ def replace_gh() -> None:
     This changes the class itself. `own_sessions` puts a subclass in its place for a while, and
     so it doesn't matter which of the two comes first or ends first.
     """
-    popen = subprocess.Popen.__mro__[-2]  # the original, also within `own_sessions`
-    start, kill = popen.__init__, popen.kill
-    if hasattr(start, "for_gitlab"):
+    start, kill = _POPEN.__init__, _POPEN.kill
+    if asks_gitlab():
         return
 
     def start_translated(self, args, *others, **kwargs):
@@ -176,7 +179,34 @@ def replace_gh() -> None:
             kill(self)
 
     start_translated.for_gitlab = True
-    popen.__init__, popen.kill = start_translated, kill_with_glab
+    _POPEN.__init__, _POPEN.kill = start_translated, kill_with_glab
+
+
+_START, _END = r"(?<![\w/.-])", r"(?![\w/-]|\.\w)"  # no part of a path or of a branch's name
+_WORDS = (
+    (rf"{_START}GitHub{_END}", "GitLab"),
+    (rf"{_START}gh{_END}", "glab"),
+    (rf"(?m)(^\s*|\. )(?:PR|Pull request)(?=s?{_END})", r"\1Merge request"),
+    (rf"{_START}(?:PR|pull request)(?=s?{_END})", "merge request"),
+    (r"\b([Mm]erge requests?) #", r"\1 !"),
+)
+
+
+def asks_gitlab() -> bool:
+    """True if this process asks GitLab, because its repo is there."""
+    return hasattr(_POPEN.__init__, "for_gitlab")
+
+
+def say(text: str) -> str:
+    """Return *text* in the words of GitLab if this process asks GitLab, and otherwise as it is.
+
+    Only for what autoloop itself says. What is from people, agents or programs, such as the title
+    of an issue, has to be added afterwards.
+    """
+    if asks_gitlab():
+        for word, own in _WORDS:
+            text = re.sub(word, own, text)
+    return text
 
 
 def show_notes(result: subprocess.CompletedProcess) -> None:
@@ -1094,13 +1124,14 @@ def answer(args: list[str]) -> str:
 
 def main(args: list[str]) -> int:
     shown = " ".join(args[:1] if args[:1] == ["api"] else args[:2])
+    shown = re.sub("^pr", "merge request", shown)
     try:
         text = answer(args)
     except GitLabError as exc:
-        print(f"{exc} [gh {shown}]", file=sys.stderr)
+        print(f"{exc} [{shown}]", file=sys.stderr)
         return 1
     except (KeyError, TypeError, AttributeError, IndexError) as exc:
-        print(f"GitLab's answer can't be read: {exc!r} [gh {shown}]", file=sys.stderr)
+        print(f"GitLab's answer can't be read: {exc!r} [{shown}]", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130
