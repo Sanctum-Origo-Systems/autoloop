@@ -116,6 +116,9 @@ It names each thing that is missing, and how to fix it. Lines with `!` are only 
 Take something small and clear. Say what you want and how you'll know that it works, for example:
 
 ```
+## Type
+feature
+
 ## Summary
 Add a --verbose flag that prints each processed file
 
@@ -124,7 +127,9 @@ Add a --verbose flag that prints each processed file
 - [ ] Without it, the output is the same as before
 ```
 
-Give it the label `ready`. More in [Writing good issues](writing-issues.md). Claude does what the issue says, so read one from somebody else carefully before you label it.
+For a bug, write `bug` below `## Type`, so that the merge request's title starts with `fix:` and not with `feat:`.
+
+Give it the label `ready`. Of several, those with the label `p0` come first, then `p1` and `p2`. More in [Writing good issues](writing-issues.md). Claude does what the issue says, so read one from somebody else carefully before you label it.
 
 ## 6. Build it
 
