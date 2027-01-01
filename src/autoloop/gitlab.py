@@ -21,8 +21,7 @@ import sys
 import tempfile
 import time
 import tomllib
-from argparse import Namespace
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -33,7 +32,7 @@ from autoloop.redact import clean_output
 from autoloop.review_queue import parse_closes_number
 from autoloop.shell import _end_tree, run_command
 
-COMMANDS = ("doctor", "implement", "review-pr", "prune", "status")
+COMMANDS = ("doctor", "fix-pr", "implement", "prune", "review-pr", "run", "status")
 HOST = "gitlab.com"
 # Where `glab` finds a login in the environment.
 LOGINS = ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN")
@@ -43,6 +42,13 @@ SETTLE_SECONDS = 60
 PARALLEL_CALLS = 8
 ANSWER_SECONDS = 60  # GitLab itself gives up then
 GIT_SECONDS = 120  # git may ask for the passphrase of a key
+# How much an agent gets of the log of each failed job, and of how many jobs.
+LOG_CHARS = 3000
+MAX_LOGS = 3
+
+
+# The class itself, also if this is imported within `own_sessions`, which puts a subclass there.
+_POPEN = subprocess.Popen.__mro__[-2]
 
 
 class GitLabError(Exception):
@@ -78,16 +84,9 @@ def prepare(command: str, folder: Path) -> bool:
     return True
 
 
-def refuse_other_settings(cfg: AutoLoopConfig, args: Namespace) -> None:
+def refuse_other_settings(cfg: AutoLoopConfig) -> None:
     """Raise SystemicError, before anything is done, for what a build can't do on GitLab yet."""
-    depth = getattr(args, "depth", None) or cfg.review_depth
-    asked = {
-        "`--auto-fix`": getattr(args, "auto_fix", False),
-        "the attack review (`review.depth`)": depth == "attack",
-        "`auto_merge`": cfg.auto_merge,
-        "the `[merge]` section": cfg.has_merge_rules,
-        "`pr_reviewer`": cfg.pr_reviewer,
-    }
+    asked = {"`auto_merge`": cfg.auto_merge, "the `[merge]` section": cfg.has_merge_rules}
     if names := [name for name, is_asked in asked.items() if is_asked]:
         raise SystemicError(f"On GitLab, autoloop can't do this yet: {', '.join(names)}.")
 
@@ -160,9 +159,8 @@ def replace_gh() -> None:
     This changes the class itself. `own_sessions` puts a subclass in its place for a while, and
     so it doesn't matter which of the two comes first or ends first.
     """
-    popen = subprocess.Popen.__mro__[-2]  # the original, also within `own_sessions`
-    start, kill = popen.__init__, popen.kill
-    if hasattr(start, "for_gitlab"):
+    start, kill = _POPEN.__init__, _POPEN.kill
+    if asks_gitlab():
         return
 
     def start_translated(self, args, *others, **kwargs):
@@ -181,7 +179,35 @@ def replace_gh() -> None:
             kill(self)
 
     start_translated.for_gitlab = True
-    popen.__init__, popen.kill = start_translated, kill_with_glab
+    _POPEN.__init__, _POPEN.kill = start_translated, kill_with_glab
+
+
+_START, _END = r"(?<![\w/.-])", r"(?![\w/-]|\.\w)"  # no part of a path or of a branch's name
+_WORDS = (
+    (rf"{_START}GitHub{_END}", "GitLab"),
+    (rf"{_START}gh{_END}", "glab"),
+    (rf"(?m)(^\s*|\. )(?:PR|Pull request)(?=s?{_END})", r"\1Merge request"),
+    (rf"{_START}(?:PR|pull request)(?=s?{_END})", "merge request"),
+    (r"\b([Mm]erge requests?) #", r"\1 !"),
+    ("run: autoloop init to scaffold", "create it by hand"),  # `init` doesn't work there yet
+)
+
+
+def asks_gitlab() -> bool:
+    """True if this process asks GitLab, because its repo is there."""
+    return hasattr(_POPEN.__init__, "for_gitlab")
+
+
+def say(text: str) -> str:
+    """Return *text* in the words of GitLab if this process asks GitLab, and otherwise as it is.
+
+    Only for what autoloop itself says. What is from people, agents or programs, such as the title
+    of an issue, has to be added afterwards. A text that starts with "PR" gets a capital letter.
+    """
+    if asks_gitlab():
+        for word, own in _WORDS:
+            text = re.sub(word, own, text)
+    return text
 
 
 def show_notes(result: subprocess.CompletedProcess) -> None:
@@ -397,12 +423,19 @@ _PERMISSIONS = {
     "Branch: Read": ("GET", "repository/branches/0", None),
 }
 _GIT = {"fetch": "Code: Download", "push": "Code: Push"}
-# Only `autoloop status` needs this.
-_FOR_STATUS = {"Pipeline: Read": ("GET", "pipelines/0/jobs", None)}
-NEEDED = ("Project: Read", *_PERMISSIONS, *_FOR_STATUS, "Label: Read", *_GIT.values())
+# A review comments on the merge request, and changes its labels.
+_FOR_REVIEW = ("Work Item: Create", "Merge Request: Update")
+# A build can do without these: `status` and `fix-pr` look at pipelines.
+_FOR_PIPELINES = {
+    "Pipeline: Read": ("GET", "pipelines/0/jobs", None),
+    "Job: Read": ("GET", "jobs/0/trace", None),
+}
+NEEDED = ("Project: Read", *_PERMISSIONS, *_FOR_PIPELINES, "Label: Read", *_GIT.values())
 
 
-def check_permissions(repo: str, *, for_status: bool = False) -> list[str]:
+def check_permissions(
+    repo: str, names: Iterable[str] = _PERMISSIONS, *, for_pipelines: bool = False
+) -> list[str]:
     """Return which permissions couldn't be checked. Raises GitLabError if the login lacks some."""
 
     def find_problem(question: tuple[str, str, dict | None]) -> GitLabError | None:
@@ -413,7 +446,8 @@ def check_permissions(repo: str, *, for_status: bool = False) -> list[str]:
             return exc if exc.status != 404 else None
         return GitLabError("GitLab has something with the number 0")
 
-    questions = _PERMISSIONS | (_FOR_STATUS if for_status else {})
+    questions = {name: _PERMISSIONS[name] for name in names}
+    questions |= _FOR_PIPELINES if for_pipelines else {}
     with ThreadPoolExecutor(PARALLEL_CALLS) as pool:
         problems = dict(zip(questions, pool.map(find_problem, questions.values()), strict=True))
     lacking = {
@@ -466,8 +500,11 @@ def check_before_run(command: str, repo: str, folder: Path) -> None:
     """Raise SystemicError if the login won't do, before an agent is paid for or a label changes."""
     try:
         check_login(repo)
-        if command == "implement":
+        if command in ("implement", "run"):
             check_permissions(repo)  # what it can't find out is no reason to stop
+        if command == "review-pr":
+            check_permissions(repo, _FOR_REVIEW)
+        if command != "review-pr":
             try_push(folder)
     except GitLabError as exc:
         end = "Nothing was started, and no label was changed."
@@ -545,12 +582,44 @@ def _checks(mr: dict, repo: str) -> list[dict]:
     whole = [{"name": "pipeline", "conclusion": conclusion, "link": pipeline["web_url"]}]
     if pipeline["sha"] != mr["sha"]:  # the one for the last push isn't there yet
         return [{**whole[0], "conclusion": ""}]
-    # Without a job, it failed at the start: a mistake in the file, or an account that GitLab
-    # hasn't verified.
-    return [
+    checks = [
         {"name": job["name"], "conclusion": job["conclusion"], "link": job["web_url"]}
         for job in _read_jobs(repo, pipeline["id"])
-    ] or whole
+    ]
+    # Without a job, it failed at the start: a mistake in the file, or an account that GitLab
+    # hasn't verified. And the pipeline that a job started can be what failed.
+    is_explained = conclusion != "FAILURE" or any(c["conclusion"] == "FAILURE" for c in checks)
+    return checks if checks and is_explained else checks + whole
+
+
+def read_failed_pipeline(repo: str, number: int) -> str:
+    """Return what GitLab says about the failed pipeline of a merge request, for an agent.
+
+    It is "" if GitLab doesn't say what is wrong, or if the newest pipeline didn't fail. Raises
+    GitLabError if there is no answer. A log that can't be read is named instead.
+    """
+    mr = _read_mr(repo, str(number), settled=True)
+    pipeline = mr["head_pipeline"]
+    if not pipeline or pipeline["sha"] != mr["sha"] or pipeline["status"] != "failed":
+        return ""
+    parts = []
+    if problem := pipeline.get("yaml_errors"):
+        parts.append(f"The settings of the pipeline are wrong: {clean_output(problem)}")
+    failed = [job for job in _read_jobs(repo, pipeline["id"]) if job["conclusion"] == "FAILURE"]
+    for job in failed[:MAX_LOGS]:
+        name = f"Job `{clean_output(job['name'])}`"
+        try:
+            log = _glab(f"{_project(repo)}/jobs/{job['id']}/trace", kind="text/plain")
+        except GitLabError as exc:
+            parts.append(f"{name} failed. Its log can't be read. {exc}")
+            continue
+        # The runner marks the parts of a log with lines that nobody sees on the website.
+        log = re.sub(r"section_(?:start|end):\d+:[^\r\n]*\r?", "", log)
+        log = clean_output(log).strip()[-LOG_CHARS:] or "(empty)"
+        parts.append(f"{name} failed. The end of its log:\n{log}")
+    if more := failed[MAX_LOGS:]:
+        parts.append(f"Also failed: {', '.join(clean_output(job['name']) for job in more)}")
+    return "\n\n".join(parts)
 
 
 def _changed_files(path: str) -> list[str]:
@@ -587,9 +656,12 @@ _MR: dict[str, Field] = _BOTH | {
         for commit in ask_all(f"{_project(repo)}/merge_requests/{mr['iid']}/commits")
     ],
     "comments": lambda mr, repo: _as_gh_comments(f"{_project(repo)}/merge_requests/{mr['iid']}"),
+    "statusCheckRollup": lambda mr, repo: [
+        {"name": check["name"], "conclusion": check["conclusion"]} for check in _checks(mr, repo)
+    ],
 }
 # These change with a push.
-_OF_LAST_PUSH = {"headRefOid", "commits", "mergeable"}
+_OF_LAST_PUSH = {"headRefOid", "commits", "mergeable", "statusCheckRollup"}
 
 
 def _pick(item: dict, fields: dict[str, Field], names: list[str], repo: str) -> dict:
@@ -664,6 +736,12 @@ def for_gitlab(text: str) -> str:
     return re.sub(r"^([ \t]*)/(?=[\w-]+(?:\s|$))", r"\1\/", text, flags=re.MULTILINE)
 
 
+def _from_gitlab(text: str) -> str:
+    """Undo `for_gitlab`. The ID of a fault in the attack review is calculated from its text."""
+    text = re.sub(r"\b(PR|pull request) !(?=\d)", r"\1 #", text, flags=re.IGNORECASE)
+    return re.sub(r"^([ \t]*)\\/(?=[\w-]+(?:\s|$))", r"\1/", text, flags=re.MULTILINE)
+
+
 def _comment(kind: str, options: dict, number: str) -> str:
     path = f"{_project(options['repo'])}/{kind}/{number}/notes"
     ask(path, "POST", {"body": for_gitlab(options["body"])})["id"]  # there if it was taken
@@ -679,7 +757,28 @@ def _create_mr(options: dict) -> str:
         "title": for_gitlab(options["title"]),
         "description": for_gitlab(options["body"]),
     }
-    return ask(f"{_project(options['repo'])}/merge_requests", "POST", data)["web_url"]
+    path = f"{_project(options['repo'])}/merge_requests"
+    mr = ask(path, "POST", data)
+    if name := options.get("assignee", "").removeprefix("@"):
+        # Only now, so that nothing about the reviewer can keep the merge request from being there.
+        try:
+            _set_reviewer(options["repo"], f"{path}/{mr['iid']}", name)
+        except (GitLabError, KeyError, TypeError, AttributeError) as exc:
+            reason = exc if isinstance(exc, GitLabError) else "GitLab's answer can't be read"
+            print(f"The merge request has no reviewer (`pr_reviewer`). {reason}", file=sys.stderr)
+    return mr["web_url"]
+
+
+def _set_reviewer(repo: str, mr_path: str, name: str) -> None:
+    """Make a member of the project the reviewer. Raises GitLabError if that isn't possible."""
+    # The path `users` would need a permission for all of GitLab.
+    users = ask_all(f"{_project(repo)}/users", search=name)
+    ids = [user["id"] for user in users if user["username"].casefold() == name.casefold()]
+    if not ids:
+        raise GitLabError(f"{name} isn't a member of {repo}")
+    mr = ask(mr_path, "PUT", {"reviewer_ids": ids})
+    if [user["id"] for user in mr["reviewers"]] != ids:
+        raise GitLabError(f"GitLab doesn't accept {name}")
 
 
 def _diff(options: dict, number: str) -> str:
@@ -787,13 +886,37 @@ def _closing_mrs(options: dict, path: str) -> str:
     return json.dumps({"data": {"repository": {"nameWithOwner": name, "issue": issue}}})
 
 
-def _rest_issue(issue: dict) -> dict:
+def _is_done(issue: dict, repo: str) -> bool:
+    """Say whether a merge or a commit closed this issue, or a merge request of autoloop did it.
+
+    GitLab doesn't ask why somebody closes an issue by hand, so that alone says nothing. What was
+    before the issue was last reopened doesn't count.
+    """
+    if issue["moved_to_id"] or issue["_links"].get("closed_as_duplicate_of"):
+        return False
+    path = f"{_project(repo)}/issues/{issue['iid']}"
+    reopened = ""
+    is_done = False
+    for event in sorted(ask_all(f"{path}/resource_state_events"), key=lambda event: event["id"]):
+        if event["state"] == "reopened":
+            reopened, is_done = event["created_at"], False
+        elif event["state"] == "closed":
+            is_done |= bool(event["source_merge_request_id"] or event["source_commit"])
+    # A project can turn off that a merge closes issues. Then a person closes them.
+    return is_done or any(
+        mr["state"] == "merged"
+        and mr["source_branch"].startswith(f"autoloop/{issue['iid']}-")
+        and mr["source_project_id"] == mr["target_project_id"] == issue["project_id"]
+        and (mr["merged_at"] or "") > reopened
+        for mr in ask_all(f"{path}/related_merge_requests")
+    )
+
+
+def _rest_issue(issue: dict, repo: str) -> dict:
     """Return an issue that another one depends on. Of a confidential one, only the state."""
     is_public = _is_public(issue, "confidential")
-    # GitLab doesn't ask why an issue is closed, so nothing says "not planned".
-    is_replaced = issue["moved_to_id"] or issue["_links"].get("closed_as_duplicate_of")
-    reason = "not_planned" if is_replaced else "completed"
     is_closed = issue["state"] == "closed"
+    reason = "completed" if is_closed and _is_done(issue, repo) else "not_planned"
     return {
         "number": issue["iid"],
         "title": issue["title"] if is_public else "",
@@ -805,14 +928,18 @@ def _rest_issue(issue: dict) -> dict:
 
 
 def _view_rest_issue(options: dict, repo: str, number: str) -> str:
-    issue = _rest_issue(ask(f"{_project(repo)}/issues/{number}"))
-    return issue["state"] if "jq" in options else json.dumps(issue)
+    issue = ask(f"{_project(repo)}/issues/{number}")
+    if "jq" in options:
+        return "closed" if issue["state"] == "closed" else "open"
+    return json.dumps(_rest_issue(issue, repo))
 
 
 def _list_rest_comments(options: dict, repo: str, number: str) -> str:
     # Issues and pull requests share this path on GitHub. autoloop only asks for the latter.
     notes = _comments(f"{_project(repo)}/merge_requests/{number}")
-    lines = ({"login": note["author"]["username"], "body": note["body"]} for note in notes)
+    lines = (
+        {"login": note["author"]["username"], "body": _from_gitlab(note["body"])} for note in notes
+    )
     return "\n".join(map(json.dumps, lines))
 
 
@@ -861,7 +988,9 @@ _COMMANDS = {
     "pr view": _Command(_view_mr, 1, ("repo", "json"), fields=_MR),
     "pr edit": _Command(lambda *args: _edit("merge_requests", *args), 1, ("repo",), _LABELS),
     "pr comment": _Command(lambda *args: _comment("merge_requests", *args), 1, ("repo", "body")),
-    "pr create": _Command(_create_mr, needed=("repo", "title", "body", "head", "base")),
+    "pr create": _Command(
+        _create_mr, needed=("repo", "title", "body", "head", "base"), other=("assignee",)
+    ),
     "pr diff": _Command(_diff, 1, ("repo",), ("name-only",)),
     "pr checkout": _Command(_checkout, 1, ("repo",)),
     "pr checks": _Command(_list_checks, 1, ("repo", "json"), fields=_CHECK),
@@ -890,8 +1019,6 @@ _QUERIES = {"closedByPullRequestsReferences": _closing_mrs}
 # What autoloop asks `gh` and gets no answer for on GitLab, and what it is for.
 NOT_ON_GITLAB = {
     "pr merge": "auto-merge",
-    "pr create --assignee": "`pr_reviewer`",
-    "pr view --json statusCheckRollup": "`fix-pr`",
     "pr list --json changedFiles": "the `[merge]` section",
     "api REPO/pulls/N/files": "the `[merge]` section",
     "issue edit --body-file": "the Review Queue issue",
@@ -998,13 +1125,14 @@ def answer(args: list[str]) -> str:
 
 def main(args: list[str]) -> int:
     shown = " ".join(args[:1] if args[:1] == ["api"] else args[:2])
+    shown = re.sub("^pr", "merge request", shown)
     try:
         text = answer(args)
     except GitLabError as exc:
-        print(f"{exc} [gh {shown}]", file=sys.stderr)
+        print(f"{exc} [{shown}]", file=sys.stderr)
         return 1
     except (KeyError, TypeError, AttributeError, IndexError) as exc:
-        print(f"GitLab's answer can't be read: {exc!r} [gh {shown}]", file=sys.stderr)
+        print(f"GitLab's answer can't be read: {exc!r} [{shown}]", file=sys.stderr)
         return 1
     except KeyboardInterrupt:
         return 130

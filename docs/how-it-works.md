@@ -175,6 +175,19 @@ There is no pause: stop it, and start it again later. If a timer starts it, [tur
 
 The last line of the output says why it ended, for example `stopped by you at 14:05` or `nothing left`. The same is in `~/.autoloop/<id>/run_end.json`, as `reason`, `time` (UTC) and `exit_code`. The file is missing while a run is going on, and after `kill -9` or a power cut.
 
+### On GitLab
+
+For a project on GitLab, autoloop says "merge request" in its messages, its comments and its prompts, and writes the number as `!5`. `#5` is always an issue. Where these pages say "pull request" or "PR", they mean merge requests too.
+
+`autoloop run` works in the same way there. Two things are different.
+
+**What closes an issue.** A merge into the default branch closes each issue that the merge request's description or one of its commits names after a word such as `Closes`, `Fixes`, `Resolves` or `Implements`, for example `Closes #4, #6`. The merge requests of autoloop start with such a line. GitLab does this a moment after the merge. It doesn't if:
+
+- the project has turned it off under Settings > Repository > Branch defaults. `autoloop doctor` says so. After a merge, close the issue by hand, because `run` waits for that
+- the account that merges may not close the issue
+
+**When a closed issue counts as done.** GitLab doesn't ask why somebody closes an issue, so nothing says whether it was done or dropped. autoloop takes the safe side: an issue that others depend on counts as done only if a merge or a commit closed it, or if a merge request that autoloop built for it was merged. If you closed it by hand, `implement` and `run` don't build what depends on it, and say so. If it is done, take its number out of the `Depends on:` line. What was before the issue was last reopened doesn't count, and neither does an issue that was moved or is a duplicate.
+
 ### Keep it running after you close the terminal
 
 On Linux with systemd, in the repo's folder:

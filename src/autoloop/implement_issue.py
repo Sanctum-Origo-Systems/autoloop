@@ -55,7 +55,7 @@ from autoloop.edits import (
 )
 from autoloop.fix_pr import COMMENT_PREFIX as FIX_PR_COMMENT_PREFIX
 from autoloop.fix_pr import _describe_commits
-from autoloop.gitlab import as_typed, show_notes
+from autoloop.gitlab import as_typed, say, show_notes
 from autoloop.init import install_commands
 from autoloop.integrity import (
     PYTEST_FILES,
@@ -305,10 +305,14 @@ def extract_linked_issue_number(title: str, body: str) -> int | None:
     """Extract linked issue number from PR title or body.
 
     Looks for 'Closes #N', 'Fixes #N', 'Resolves #N' in body,
-    or '(#N)' in title.
+    or '(#N)' in title. GitLab knows more words.
     """
+    words = r"(?:closes|fixes|resolves)\s+"
+    if cfg and cfg.forge == "gitlab":
+        words = r"\b(?:clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)"
+        words += r"|implement(?:s|ed|ing)?):?\s+"
     for pattern in (
-        r"(?:closes|fixes|resolves)\s+#(\d+)",
+        rf"{words}#(\d+)",
         r"\(#(\d+)\)",
     ):
         match = re.search(pattern, f"{body}\n{title}", re.IGNORECASE)
@@ -797,7 +801,7 @@ def stop_if_failed(result: subprocess.CompletedProcess, what: str) -> None:
     """Stop the run with *what* and the error text if this `gh` or `git` command failed."""
     if result.returncode != 0:
         reason = clean_output(result.stderr or "").strip()[-1000:]
-        raise SystemicError(f"{what}: {reason or f'exit code {result.returncode}'}")
+        raise SystemicError(f"{say(what)}: {reason or f'exit code {result.returncode}'}")
 
 
 # Labels that keep a ready issue out of batch runs: it waits for a human, or an outside
@@ -816,7 +820,8 @@ def read_answer(result: subprocess.CompletedProcess, what: str, kind: type) -> l
         answer = None
     if not isinstance(answer, kind):
         text = clean_output(result.stdout or "").strip()[:200]
-        raise SystemicError(f"{what}: GitHub's answer can't be read: {text or 'it is empty'}")
+        problem = say(f"{what}: GitHub's answer can't be read")
+        raise SystemicError(f"{problem}: {text or 'it is empty'}")
     return answer
 
 
@@ -897,7 +902,7 @@ def dependencies_met(issue: dict, timeout: float | None = None) -> bool:
             if not re.search(r"HTTP 4(04|10)", result.stderr or ""):
                 stop_if_failed(result, f"Dependency #{dep_num} couldn't be read from GitHub")
             logging.warning(
-                "Could not check dependency #%s (gh exit %s): %s; treating as unmet",
+                say("Could not check dependency #%s (gh exit %s): %s; treating as unmet"),
                 dep_num,
                 result.returncode,
                 (result.stderr or "").strip(),
@@ -907,8 +912,20 @@ def dependencies_met(issue: dict, timeout: float | None = None) -> bool:
         state = (data.get("state") or "").lower()
         reason = (data.get("state_reason") or "").lower()
         if state != "closed" or reason != "completed":
+            if state == "closed" and cfg.forge == "gitlab":
+                _warn_closed_by_hand(dep_num)
             return False
     return True
+
+
+@functools.cache  # once in a run
+def _warn_closed_by_hand(number: int) -> None:
+    """GitLab's website doesn't say whether an issue was done, so say what is missing."""
+    logging.warning(
+        "Dependency #%s is closed, but not by a merge, so it doesn't count as done. If it is, take "
+        "it out of the `Depends on:` line",
+        number,
+    )
 
 
 # GitHub decides which PRs close the issue. Raw GraphQL because older gh releases have no
@@ -995,7 +1012,8 @@ def open_pr_block_reason(number: int, timeout: float | None = None) -> str | Non
         return f"{LOOKUP_FAILED} ({exc})"
     if not prs:
         return None
-    named = ", ".join(f"#{pr.get('number')} ({pr.get('url')})" for pr in prs)
+    mark = "!" if cfg.forge == "gitlab" else "#"
+    named = ", ".join(f"{mark}{pr.get('number')} ({pr.get('url')})" for pr in prs)
     return f"already being fixed by open pull request {named}"
 
 
@@ -1007,7 +1025,7 @@ def targeted_issue_blocked(number: int) -> bool:
     reason = open_pr_block_reason(number)
     if reason is None:
         return False
-    message = f"#{number}: {reason}, aborting. Use --ignore-open-prs to build it anyway."
+    message = f"#{number}: {say(reason)}, aborting. Use --ignore-open-prs to build it anyway."
     if reason.startswith(LOOKUP_FAILED):
         raise SystemicError(message)
     print(message)
@@ -1161,7 +1179,7 @@ def build_implementation_prompt(issue: dict, repo_dir: Path | None = None) -> st
 
     prompt = (
         f"## Task\n\n"
-        f"Implement GitHub issue #{issue['number']}: {issue['title']}\n\n"
+        f"{say('Implement GitHub issue')} #{issue['number']}: {issue['title']}\n\n"
         f"## Issue Details\n\n{full_context}\n\n"
         f"{context_block}"
         f"## Project Conventions\n\n{claude_md}\n\n"
@@ -1195,7 +1213,8 @@ def build_implementation_prompt(issue: dict, repo_dir: Path | None = None) -> st
         f"- When verification fails, fix the implementation — do not delete, skip,"
         f" or loosen tests, and do not add broad exception handlers to force green\n"
         f"- When acceptance criteria are ambiguous, take the most conservative reading,"
-        f" state the assumption in the PR body, and label needs-human if criteria conflict\n"
+        f" state the assumption {say('in the PR body')},"
+        f" and label needs-human if criteria conflict\n"
         f"- When code moves or a file is no longer needed, delete it with `git rm <path>`."
         f" Do not leave an empty file.\n"
     )
@@ -1236,7 +1255,7 @@ DESIGN_COMMENT_MARKER = "Implementation Design:"
 def design_issue(issue: dict, repo_dir: Path | None = None) -> str:
     """Generate an implementation design proposal for the issue via Claude."""
     claude_md = read_conventions(repo_dir)
-    prompt = DESIGN_PROMPT.format(
+    prompt = say(DESIGN_PROMPT).format(
         number=issue["number"],
         title=issue["title"],
         body=issue.get("body", "") or "",
@@ -2173,7 +2192,7 @@ def build_protected_changes_comment(files: list[str]) -> str:
     """Build the PR comment listing protected files the implementation changed."""
     listing = "\n".join(f"- `{f}`" for f in files)
     return (
-        "**Protected paths changed:** this PR modifies files under `protected_paths` "
+        f"**Protected paths changed:** {say('this PR')} modifies files under `protected_paths` "
         "that the issue did not name. A human must review these changes before merge; "
         f"auto-merge is skipped.\n\n{listing}"
     )
@@ -2393,17 +2412,15 @@ def format_missing_issue_section(reason: str) -> str:
     """Tell the reviewer that the linked issue could not be loaded, and why."""
     return (
         f"Linked issue: not available ({reason}).\n"
-        f"{ISSUE_UNAVAILABLE_NOTE}. Do not treat the PR description as the issue, "
+        f"{ISSUE_UNAVAILABLE_NOTE}. Do not treat {say('the PR description')} as the issue, "
         "and say in your summary that the acceptance criteria were not checked."
     )
 
 
 def format_pr_description_section(body: str) -> str:
     """Format the PR description as its own labelled section of the review prompt."""
-    return (
-        "\nPR description (written by the PR author; this is not the issue):\n"
-        f"{body or '(empty)'}\n"
-    )
+    heading = "PR description (written by the PR author; this is not the issue):"
+    return f"\n{say(heading)}\n{body or '(empty)'}\n"
 
 
 def truncate_review_diff(diff: str, limit: int) -> str:
@@ -2525,7 +2542,7 @@ def review_implementation(
         ).stdout
     changed_files = [f for f in name_only.strip().split("\n") if f]
 
-    prompt = REVIEW_PROMPT.format(
+    prompt = say(REVIEW_PROMPT).format(
         issue_section=format_issue_section(
             issue["number"], issue["title"], issue.get("body", "") or ""
         ),
@@ -2778,8 +2795,8 @@ def build_kept_branch_comment(number: int, branch: str, kept: KeptCode) -> str:
         else:
             intro = "the agent had already committed changes"
         parts.append(
-            f"**The code of this build is kept.** There is no pull request, but {intro}:\n\n"
-            f"- Branch: `{branch}`\n"
+            f"{say('**The code of this build is kept.** There is no pull request')}, but {intro}:"
+            f"\n\n- Branch: `{branch}`\n"
             f"- Commit: `{kept.commit}`"
         )
         if kept.edits:
@@ -2813,9 +2830,9 @@ def build_kept_branch_comment(number: int, branch: str, kept: KeptCode) -> str:
             f"The next build of this issue starts again and renames the branch to "
             f"`{branch}-failed-{kept.commit[:7]}`. `autoloop prune` deletes it when the issue is "
             f"closed and its last commit is more than {KEEP_FAILED_DAYS} days old. The exception: "
-            "if a pull request from this branch is open, or was merged without this commit, or "
-            f"GitHub can't be asked, the new name is `{branch}-local-{kept.commit[:7]}` and the "
-            "branch is never deleted."
+            f"if a {say('pull request')} from this branch is open, or was merged without this "
+            f"commit, or {say('GitHub')} can't be asked, the new name is "
+            f"`{branch}-local-{kept.commit[:7]}` and the branch is never deleted."
         )
     return "\n\n".join(parts)
 
@@ -2945,20 +2962,24 @@ def create_pr(
     )
     url = result.stdout
     if result.returncode != 0:
-        if cfg.forge == "gitlab" and "(HTTP 401)" in result.stderr:  # refused, so there is none
+        no_login = r"\(HTTP 401\)|GitLab didn't renew the login"
+        if cfg.forge == "gitlab" and re.search(no_login, result.stderr):  # so there is none
             stop_if_failed(result, "The pull request couldn't be created")
         # It also fails if GitHub opened the PR and only the answer got lost.
         try:
             url = _find_open_pr(cfg, branch, repo_dir)
         except RepoPRError as exc:
-            raise UnclearPRError(
+            problem = say(
                 f"GitHub didn't say whether it opened a pull request for #{issue['number']}. The "
                 f"branch {branch} stays there, and the issue stays in `in-review`. If there is no "
                 "pull request, open one from the branch, or label the issue `ready` to build it "
-                f"again. {clean_output(str(exc))}"
-            ) from exc
+                "again."
+            )
+            raise UnclearPRError(f"{problem} {clean_output(str(exc))}") from exc
         if not url:
             stop_if_failed(result, "The pull request couldn't be created")
+    elif cfg.forge == "gitlab" and result.stderr:  # why it has no reviewer
+        print(f"  {clean_output(result.stderr).strip()}")
     match = re.search(r"/(?:pull|merge_requests)/(\d+)", url)
     return int(match.group(1)) if match else None
 
@@ -2998,7 +3019,8 @@ def change_labels(number: int, *options: str, **how) -> bool:
     except subprocess.TimeoutExpired:
         is_changed = False
     if not is_changed:
-        print(f"  The labels of #{number} couldn't be changed. When GitHub can be reached, run:")
+        what = f"The labels of #{number} couldn't be changed"
+        print(say(f"  {what}. When GitHub can be reached, run:"))
         print(f"  {as_typed(command, cfg.forge)}")
     return is_changed
 
@@ -3039,7 +3061,8 @@ def settle_interrupted_build(
         try:
             has_pr = bool(_find_open_pr(cfg, branch, work_dir, timeout=seconds_left(), **how))
         except RepoPRError:
-            print(f"  GitHub didn't say whether it opened a pull request for #{number}, so the")
+            what = f"whether it opened a pull request for #{number}"
+            print(say(f"  GitHub didn't say {what}, so the"))
             print("  issue stays `in-progress`. If there is none, run this to build it again:")
             print(f"  {back_to_ready_command(number)}")
             is_claimed = False
@@ -3052,7 +3075,8 @@ def settle_interrupted_build(
         ):
             print(f"  #{number} is `{'in-review' if has_pr else 'ready'}`.")
     if has_pr:
-        print(f"  The pull request of #{number} is open. What comes after that wasn't finished.")
+        what = f"The pull request of #{number} is open"
+        print(say(f"  {what}. What comes after that wasn't finished."))
     else:
         print(f"  The unfinished work is on the branch {branch} in {work_dir or Path.cwd()}")
         print("  The next build of the issue doesn't delete it.")
@@ -3072,9 +3096,8 @@ def settle_killed_build(issue: dict, ctx: RepoContext) -> None:
         has_pr = bool(_find_open_pr(cfg, branch, ctx.repo_dir))
     except (SystemicError, RepoPRError) as exc:
         print(f"  {clean_output(str(exc))}")
-        print(
-            f"  If #{number} is `in-progress` and has no pull request, run this to build it again:"
-        )
+        what = f"If #{number} is `in-progress` and has no pull request"
+        print(say(f"  {what}, run this to build it again:"))
         print(f"  {back_to_ready_command(number)}")
         return
     if has_pr:
@@ -3168,7 +3191,7 @@ def cleanup_merged_labels():
 
 def post_in_progress_comment(number: int):
     """Comment on the issue noting the bot has started implementing it."""
-    comment = (
+    comment = say(
         "**AutoLoop:** The implementation bot has started working on "
         "this issue. It will open a PR when implementation is complete."
     )
@@ -3375,7 +3398,7 @@ def run_auto_fix_loop(
     if no_change_round is not None:
         comment = (
             f"**AutoLoop auto-fix stopped (round {no_change_round}):** the fix made no change "
-            f"(no new commit on the PR). Last review findings:\n\n{body}"
+            f"(no new commit {say('on the PR')}). Last review findings:\n\n{body}"
         )
     else:
         fixes = "1 fix" if max_fixes == 1 else f"{max_fixes} fixes"
@@ -3746,8 +3769,8 @@ def implement_single_issue(
 
             if is_branch_empty(branch, work_dir):
                 diagnostic = _diagnose_empty_branch(work_dir, earlier_files)
-                print(f"  {diagnostic}")
-                post_attempt_failure(issue["number"], attempt, diagnostic)
+                print(f"  {say(diagnostic)}")
+                post_attempt_failure(issue["number"], attempt, say(diagnostic))
                 empty_branch_failure = True
                 break
 
@@ -3880,7 +3903,7 @@ def implement_single_issue(
             elif not_scored_failure:
                 print("  Mutants were not scored. Labeling needs-human.")
             elif leaked:
-                hint = (
+                hint = say(
                     "They are from commits on your local default branch that aren't on GitHub. "
                     "The agent merged or copied them. If they may be public, push them first."
                 )
@@ -3940,7 +3963,7 @@ def implement_single_issue(
         label_in_review(issue["number"])
         is_claimed = False
         if not stopped:
-            print(f"  PR created for #{issue['number']}.")
+            print(say(f"  PR created for #{issue['number']}."))
 
         report_integrity(integrity, issue["number"], pr_number)
         protected_changes = find_protected_changes(branch, work_dir)
@@ -3979,7 +4002,9 @@ def implement_single_issue(
                 approved, reviewed_sha = run_auto_fix_loop(pr_number, issue, cfg, repo_dir)
             except SystemicError as exc:
                 # The PR exists, so the issue stays in review. A rebuild would delete the branch.
-                stopped = f"PR #{pr_number} is open, but its review isn't finished. {exc}"
+                stopped = (
+                    say(f"PR #{pr_number} is open, but its review isn't finished.") + f" {exc}"
+                )
             if has_guard:
                 # Without an approved commit nothing is merged, but a person sees what was found.
                 check_fix(reviewed_sha if approved else _get_pr_head_sha(pr_number, cfg.repo))
@@ -4016,7 +4041,7 @@ def implement_single_issue(
             attack_times = PhaseTimes()
             attack_results = ["stopped"]
             attacked: list[str] = []
-            print(f"  Attack review of PR #{pr_number}...")
+            print(say(f"  Attack review of PR #{pr_number}..."))
             try:
                 attack_results, may_merge = attack_and_fix(
                     pr_number,
@@ -4030,7 +4055,8 @@ def implement_single_issue(
                 )
             except SystemicError as exc:
                 may_merge = False
-                stopped = f"PR #{pr_number} is open, but its attack review isn't finished. {exc}"
+                what = say(f"PR #{pr_number} is open")
+                stopped = f"{what}, but its attack review isn't finished. {exc}"
             words = [NOT_ATTACKED if name == NOT_NEEDED else name for name in attack_results]
             print(f"  Attack review: {', then '.join(words)}")
             if has_guard and len(attacked) > 1:
@@ -4201,7 +4227,7 @@ def next_issue(tried: Set[int], skipped: set[int]) -> dict | None:
         block_reason = open_pr_block_reason(number)
         if block_reason is None:
             return top_issue
-        print(f"#{number}: {block_reason}, skipping.")
+        print(f"#{number}: {say(block_reason)}, skipping.")
         skipped.add(number)
     return None
 

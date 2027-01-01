@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from argparse import Namespace
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal
@@ -307,7 +306,7 @@ def check_glab() -> tuple[bool | Literal["warn"], str]:
 def check_gitlab_settings(cfg: AutoLoopConfig) -> tuple[bool, str]:
     """Check that no setting makes every build stop."""
     try:
-        gitlab.refuse_other_settings(cfg, Namespace())
+        gitlab.refuse_other_settings(cfg)
     except SystemicError as exc:
         return False, str(exc)
     return True, "autoloop.toml has no setting that doesn't work with GitLab yet"
@@ -315,7 +314,7 @@ def check_gitlab_settings(cfg: AutoLoopConfig) -> tuple[bool, str]:
 
 def check_gitlab_permissions(repo: str) -> tuple[bool | Literal["warn"], str]:
     """Check what the login may do, without changing anything."""
-    unknown = gitlab.check_permissions(repo, for_status=True)
+    unknown = gitlab.check_permissions(repo, for_pipelines=True)
     if unknown:
         return WARN, f"couldn't be checked: {', '.join(unknown)}"
     return True, (
@@ -344,6 +343,18 @@ def check_gitlab_labels(repo: str) -> tuple[bool | Literal["warn"], str]:
     if missing := [name for name in GITLAB_LABELS if name not in there]:
         return WARN, f"missing: {', '.join(missing)}"
     return True, f"found: {', '.join(GITLAB_LABELS)}"
+
+
+def check_gitlab_closes_issues(repo: str) -> tuple[bool | Literal["warn"], str]:
+    """Check that a merge closes the issues that the merge request names."""
+    try:
+        project = gitlab.ask(gitlab._project(repo))
+        is_off = project.get("autoclose_referenced_issues") is False
+    except (gitlab.GitLabError, AttributeError) as exc:
+        return WARN, f"couldn't be checked: {exc}"
+    if is_off:
+        return WARN, "off in this project: after each merge, close the issue by hand"
+    return True, "a merge into the default branch closes the issue"
 
 
 def _gitlab_checks(ctx: RepoContext, cfg: AutoLoopConfig) -> list[Check]:
@@ -391,6 +402,11 @@ def _gitlab_checks(ctx: RepoContext, cfg: AutoLoopConfig) -> list[Check]:
             name="git fetch and push",
             fn=lambda: check_gitlab_git(ctx, cfg),
             fix_hint='run "git fetch origin" by hand, and look at "git remote -v"',
+        ),
+        Check(
+            name="closing issues",
+            fn=with_login(check_gitlab_closes_issues),
+            fix_hint="turn on auto-closing under Settings > Repository > Branch defaults",
         ),
         Check(
             name="GitLab labels",

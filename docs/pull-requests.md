@@ -73,6 +73,8 @@ To have such a change attacked in a build too, put the label `attack-review` on 
 gh label create attack-review --description "AutoLoop tries to break this change"
 ```
 
+On GitLab: `glab label create --name attack-review`.
+
 ### Attack a change yourself
 
 `autoloop review-pr 42 --depth attack` always attacks, whatever `review.depth` says. If no risk is recognized, the reviewer gets a general brief. This also repeats an attack that the same change has passed, for example after an update of autoloop.
@@ -101,6 +103,8 @@ If a fault can stay as it is, comment on the pull request, on GitHub's website o
 ```bash
 gh pr comment 42 --body "autoloop accept 3f9c0a71be24: nobody has that many folders"
 ```
+
+On GitLab: `glab mr note create 42 --message "autoloop accept …"`.
 
 The ID is next to the fault in the attack's comment. The reason is required. Then remove the label `needs-human`, or run `review-pr` again: that repeats the normal review, but not the attack.
 
@@ -180,6 +184,13 @@ Pass `--findings-file PATH` to hand Claude a file of review findings. Claude add
 ```bash
 autoloop fix-pr 42 --findings-file findings.md
 ```
+
+### Fix a merge request on GitLab
+
+`fix-pr` and `--auto-fix` do the same there, with two differences:
+
+- **A failed pipeline is shown to the agent,** with the end of the log of each failed job, up to three of them. GitHub's checks aren't: there, only the checks on your machine count. If those pass and the agent changes nothing, nothing is pushed, and a comment says to look at the pipeline. If GitLab doesn't say what is wrong, no agent is started. The login needs the permission Job: Read for this. Without it, the agent only gets the names of the jobs.
+- **Only branches of autoloop, `autoloop/…`, are fixed.** After a rebase, the branch has to be replaced with a force push. As on GitHub, git does that only if the branch still has the commit that `fix-pr` started from.
 
 ## Pull requests from outside
 

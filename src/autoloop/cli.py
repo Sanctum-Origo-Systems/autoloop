@@ -369,10 +369,11 @@ def main():
     # Loaded before the RepoContext, which runs git, so that a config without a valid repo stops
     # the command before anything else happens. doctor reports that as a failed check instead.
     cfg = load_config() if needs_ctx and args.command != "doctor" else None
-    if asks_gitlab and args.command in ("implement", "review-pr"):
-        refuse_other_settings(cfg, args)
-        with exit_on_signals():
-            check_before_run(args.command, cfg.repo, Path.cwd())
+    if asks_gitlab and args.command in ("implement", "run", "review-pr", "fix-pr"):
+        refuse_other_settings(cfg)
+        if args.command != "run":  # that one checks it before each build
+            with exit_on_signals():
+                check_before_run(args.command, cfg.repo, Path.cwd())
     ctx = RepoContext(repo_dir=Path.cwd()) if needs_ctx else None
 
     if args.command == "init":
@@ -670,12 +671,13 @@ def _run_jev_shadow(
 
 def _refuse_outside_pr(cfg, pr_number: int) -> None:
     """Exit unless the pull request comes from a branch of the configured repo."""
+    from autoloop.gitlab import say
     from autoloop.repo_pr import outside_pr_problem
 
     if problem := outside_pr_problem(cfg, pr_number):
         print(
             f"{problem}, and this command would run its code on your machine.\n"
-            "Review it by hand instead, for example on GitHub.",
+            + say("Review it by hand instead, for example on GitHub."),
             file=sys.stderr,
         )
         sys.exit(1)
@@ -705,6 +707,7 @@ def review_pr(
     import autoloop.implement_issue as impl
     from autoloop.claude_runner import run_claude
     from autoloop.config import RepoContext, SystemicError
+    from autoloop.gitlab import say
     from autoloop.redact import clean_output, code_block, publishable
     from autoloop.shell import wait_for_git_lock
 
@@ -735,7 +738,7 @@ def review_pr(
             text=True,
         )
         if result.returncode != 0:
-            stop(f"Failed to get the diff of PR #{pr_number}: {result.stderr}")
+            stop(say(f"Failed to get the diff of PR #{pr_number}: ") + f"{result.stderr}")
         return result.stdout
 
     original_branch = subprocess.run(
@@ -770,7 +773,7 @@ def review_pr(
         cwd=cwd,
     )
     if checkout.returncode != 0:
-        stop(f"Failed to checkout PR #{pr_number}: {checkout.stderr}")
+        stop(say(f"Failed to checkout PR #{pr_number}: ") + f"{checkout.stderr}")
     # Read before the review: a commit that comes later must not count as reviewed.
     reviewed_sha = impl._get_commit_sha("HEAD", cwd) if cfg.has_merge_rules else None
 
@@ -790,7 +793,7 @@ def review_pr(
             text=True,
         )
         if pr_view.returncode != 0:
-            stop(f"Failed to get PR #{pr_number} info: {pr_view.stderr}")
+            stop(say(f"Failed to get PR #{pr_number} info: ") + f"{pr_view.stderr}")
 
         pr_data = json.loads(pr_view.stdout)
         branch = pr_data["headRefName"]
@@ -800,7 +803,7 @@ def review_pr(
         # but the review prompt only ever labels the real issue as the issue.
         issue_body = body
         issue_section = None
-        missing_issue_reason = "no linked issue found in the PR title or description"
+        missing_issue_reason = say("no linked issue found in the PR title or description")
         linked_issue = impl.extract_linked_issue_number(pr_data.get("title", ""), body)
         if linked_issue:
             missing_issue_reason = f"fetching issue #{linked_issue} failed"
@@ -833,7 +836,7 @@ def review_pr(
             issue_section = impl.format_missing_issue_section(missing_issue_reason)
             missing_issue_note = (
                 f"\n\n**Note:** {impl.ISSUE_UNAVAILABLE_NOTE} ({missing_issue_reason}); "
-                "the semantic review checked the diff and PR description only."
+                f"the semantic review checked {say('the diff and PR description')} only."
             )
 
         gate_passed, gate_errors = impl.verify_implementation(
@@ -843,7 +846,7 @@ def review_pr(
         diff = read_diff()
         changed_files = [f for f in read_diff("--name-only").strip().split("\n") if f]
 
-        prompt = impl.REVIEW_PROMPT.format(
+        prompt = say(impl.REVIEW_PROMPT).format(
             issue_section=issue_section,
             pr_description_section=impl.format_pr_description_section(body),
             changed_files=impl.build_changed_files_manifest(changed_files),
@@ -969,10 +972,10 @@ def review_pr(
             review_findings += [str(finding) for finding in outcome.findings]
             if outcome.result != NOT_NEEDED:
                 earlier = "" if attack_calls else ", by an earlier attack on the same change"
-                note = f"{outcome.result}{earlier}. See the comments of the pull request."
+                note = f"{outcome.result}{earlier}. See the comments of the {say('pull request')}."
             elif must_attack:
                 success = False
-                note = "not attacked, because the pull request changes nothing."
+                note = say("not attacked, because the pull request changes nothing.")
             else:
                 command = f"autoloop review-pr {pr_number} --depth attack"
                 note = f"{NOT_ATTACKED}. To attack it anyway, run `{command}`."

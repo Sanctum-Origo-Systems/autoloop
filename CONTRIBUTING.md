@@ -77,6 +77,8 @@ If that run fails, no release is cut until the problem is fixed.
 
 AutoLoop asks GitHub through `gh`. For a repo on GitLab, `src/autoloop/gitlab.py` answers the same commands. If you add a `gh` command, an option or a field, `tests/test_gitlab_calls.py` fails until it has an answer there, or is named in `NOT_ON_GITLAB`.
 
+Write texts for GitHub, and put them through `say` from `gitlab.py`: `say(f"PR #{number} is open")`. For a repo on GitHub, it changes nothing. Leave out what other people or programs wrote, such as the title of an issue.
+
 The tests use recorded answers. Before a release, a maintainer runs a short real round against a private test project:
 
 ```bash
