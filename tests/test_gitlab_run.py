@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from autoloop import attack, gitlab, implement_issue
-from autoloop.config import AutoLoopConfig, RepoContext, SystemicError
+from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, load_config
 from autoloop.run_loop import _Run, read_last_end
 from tests.test_attack import answer, finding
 from tests.test_gitlab import (
@@ -538,3 +538,45 @@ def test_attack_with_one_fix_and_one_check(server, repo):
     assert "Attack review: faults, then passed" in result.stdout, result.stdout
     assert _log(server) == ["fix: address it", "feat: fox"]
     assert server.state["merge_requests"]["3"]["labels"] == []
+
+
+def _hide_account(server) -> None:
+    server.fail("GET user", _lacks("User: Read"), "glab: HTTP 403\n")
+
+
+@pytest.mark.parametrize(
+    "command", ["review-pr 3 --depth attack", "review-pr 3", "implement", "run"]
+)
+def test_attack_without_the_permission_for_the_account_is_not_paid_for(server, built, command):
+    """AutoLoop knows by its account which results and accepted faults are its own."""
+    if "--depth" not in command:
+        toml = (built / "autoloop.toml").read_text(encoding="utf-8")
+        _write_toml(built, f'{toml}[review]\ndepth = "attack"\n')
+    _hide_account(server)
+    before, calls = server.state, len(server.claude())
+    if command == "run":
+        with pytest.raises(SystemicError, match="The token lacks User: Read. Create one"):
+            gitlab.replace_gh()
+            _Run(RepoContext(built), load_config(built / "autoloop.toml"), {}).build(set(), False)
+    else:
+        result = _autoloop(built, *command.split())
+        assert result.returncode == 1
+        assert "Run stopped: The token lacks User: Read. Create one" in result.stderr
+        assert gitlab.GUIDE in result.stderr
+    assert len(server.claude()) == calls
+    for kind in ("issues", "merge_requests", "notes"):
+        assert server.state[kind] == before[kind]
+
+
+def test_review_without_an_attack_needs_no_account(server, built):
+    _hide_account(server)
+    assert _autoloop(built, "review-pr", "3").returncode == 0
+
+
+def test_attack_stops_if_the_account_is_not_known_any_more(server, built):
+    _hide_account(server)
+    gitlab.replace_gh()
+    cfg = AutoLoopConfig(repo=REPO, forge="gitlab", default_branch="trunk")
+    with pytest.raises(SystemicError, match="needs the permission User: Read"):
+        attack.attack_pr(3, cfg, built, RepoContext(built), [], must_attack=True)
+    assert attack.was_checked(3, cfg, built) is False

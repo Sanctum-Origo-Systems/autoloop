@@ -49,23 +49,30 @@ autoloop needs a login to GitLab. Give it one that can do only what it needs, in
    | Pipeline | Read |
    | Job | Read |
 
-5. Select **Generate token**, and copy the token. GitLab shows it only once.
+5. Select **Generate token**. GitLab shows the token only once, so leave that page open until step 3 is done.
 
-**Label: Create** is only for `autoloop init`. Without it, you create the labels yourself. Builds don't need **Pipeline** and **Job**, but `doctor` and `fix-pr` do. Only if you set [`review.depth`](settings.md) to `"attack"`, the token also needs **User: Read**, in the tab **User**.
+**Label: Create** is only for `autoloop init`. Without it, you create the labels yourself. Builds don't need **Pipeline** and **Job**, but `status`, `fix-pr` and `doctor` do. For [`review.depth = "attack"`](settings.md) or `review-pr --depth attack`, the token also needs **User: Read**, in the tab **User**.
 
-Neither Claude nor your tests get this login. Only autoloop itself uses it.
+autoloop doesn't hand this login to Claude or to your tests. But code that runs on your machine, such as your tests, could read it from where `glab` keeps it. That is one reason for a token that is only for this project.
 
 ## 3. Log in
 
-On a Mac, with the token still in the clipboard:
+First start this in a terminal. It prints nothing and waits:
 
 ```bash
-pbpaste | glab auth login --hostname gitlab.com --stdin
+glab auth login --hostname gitlab.com --stdin
 ```
 
-On Linux, leave out `pbpaste |`, paste the token, and press Enter and then Ctrl-D.
+Now copy the token from GitLab's page, paste it into the terminal, and press Enter and then Ctrl-D.
 
-It warns that it couldn't look up your username. That is fine: the token may not read your account, and autoloop doesn't need that. From now on, `glab` can only do what this token may do.
+It warns that it couldn't look up your username. That is fine: the token may not read your account. But a wrong token gives the same warning, so check it in the folder of your project:
+
+```bash
+cd your-project
+glab issue list
+```
+
+If you see your issues, or that there are none, the login works. If you see `401 Unauthorized`, log in again. Then you can close GitLab's page. From now on, `glab` can only do what this token may do.
 
 For `git fetch` and `git push`, autoloop uses the access that git already has in your clone, such as an SSH key. If you can't push there yet, add **Code: Download, Push** to the token, and `--setup-git-credential-helper` to the end of the command. Git then uses this token for everything on gitlab.com over HTTPS.
 
@@ -86,7 +93,6 @@ If uv makes a file `uv.lock`, commit it, so that each build gets the same versio
 **Write autoloop's files,** in your clone and on its default branch, with your command:
 
 ```bash
-cd your-project
 autoloop init --verify-cmd "uv run --extra dev pytest"
 ```
 
@@ -128,7 +134,7 @@ With the number of your issue:
 autoloop implement --issue 12 --auto-fix
 ```
 
-Claude writes the code and the tests, autoloop runs your tests, a second Claude reviews the change, and then there is a merge request. If the review found something, `--auto-fix` has Claude fix it. autoloop also comments on the issue, under your name. A build takes a while, and counts towards the usage limits of your Claude plan. [What it costs](../README.md#what-it-costs)
+Claude writes the code and the tests, autoloop runs your tests, a second Claude reviews the change, and then there is a merge request. If the review found something, `--auto-fix` has Claude fix it. autoloop pushes a branch `autoloop/…` to the project, and comments on the issue, both under your name. A build takes a while, and counts towards the usage limits of your Claude plan. [What it costs](../README.md#what-it-costs)
 
 Read the merge request as you would a colleague's. Merge it, and GitLab closes the issue. If it isn't right, close it, make the issue clearer, change its label back to `ready` and build again.
 

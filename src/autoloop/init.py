@@ -11,6 +11,7 @@ import json
 import re
 import shlex
 import subprocess
+import tomllib
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -22,7 +23,6 @@ from autoloop.gitlab import (
     ask,
     ask_all,
     check_login,
-    is_on_gitlab,
     say,
 )
 from autoloop.redact import clean_output
@@ -588,6 +588,24 @@ def write_claude_settings(target: Path, verify_cmd: str, lint_cmd: str = "") -> 
     print("  created .claude/settings.json")
 
 
+def claude_settings_problem(target: Path) -> str:
+    """Return why `write_claude_settings` can't read the .claude/settings.json in *target*, or ""."""
+    path = target / ".claude" / "settings.json"
+    if not path.exists():
+        return ""
+    try:
+        settings = json.loads(path.read_text())
+    except (OSError, ValueError) as exc:
+        return f"{exc}"
+    permissions = settings.get("permissions", {}) if isinstance(settings, dict) else None
+    if not isinstance(permissions, dict):
+        return "it isn't an object, or its `permissions` aren't"
+    rules = (permissions.get(key, []) for key in ("allow", "deny"))
+    if not all(isinstance(r, list) and all(isinstance(rule, str) for rule in r) for r in rules):
+        return "`allow` and `deny` have to be lists of texts"
+    return ""
+
+
 def remote_matches_repo(url: str, repo: str) -> bool:
     """Return True if a git remote URL (HTTPS or SSH, with or without .git) points at repo."""
     url = url.strip().rstrip("/")
@@ -709,8 +727,15 @@ def _init_gitlab(
     # As in `setup`: a clone that doesn't know the default branch assumes main.
     named = "" if branch == "main" else branch
     write_toml(target, repo, reviewer, verify_cmd, test_pattern, lint_cmd, named, "gitlab")
-    if not is_on_gitlab(target):
-        print('  It lacks `forge = "gitlab"`. Add that line by hand, above the first [section].')
+    try:
+        forge = tomllib.loads((target / "autoloop.toml").read_text("utf-8")).get("forge")
+    except (OSError, ValueError) as exc:
+        print(f"  It can't be read: {exc}. Correct it by hand.")
+    else:
+        if forge != "gitlab":
+            print(
+                '  It lacks `forge = "gitlab"`. Add that line by hand, above the first [section].'
+            )
 
     print("\nPermissions:")
     write_claude_settings(target, verify_cmd, lint_cmd)
@@ -776,6 +801,11 @@ def run_init(
             raise SystemExit(1)
         if not dry_run:
             print()
+
+    if problem := claude_settings_problem(target):
+        print(f"  error: .claude/settings.json can't be read: {problem}")
+        print("  Correct that file, or move it away, and run init again. Nothing was changed.")
+        raise SystemExit(1)
 
     if on_gitlab:
         _init_gitlab(

@@ -396,7 +396,8 @@ class _Run:
         With several, it waits for all of them, so that nothing is tidied up during a build.
         """
         if self.cfg.forge == "gitlab":
-            check_before_run("run", self.cfg.repo, self.ctx.repo_dir)
+            attacks = self.cfg.review_depth == "attack"
+            check_before_run("run", self.cfg.repo, self.ctx.repo_dir, attacks=attacks)
         fetch = ["git", "fetch", "origin", default_branch_name(self.cfg)]
         fetched = run_command(fetch, cwd=self.ctx.repo_dir, capture_output=True, text=True)
         impl.stop_if_failed(fetched, "The default branch couldn't be fetched")

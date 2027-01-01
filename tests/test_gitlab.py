@@ -1507,6 +1507,16 @@ def test_doctor_names_missing_permissions_and_labels(server, ready_repo):
     assert checks["GitLab labels"] == "! missing: in-review"
 
 
+def test_doctor_names_the_permission_that_only_an_attack_needs(server, ready_repo):
+    server.fail("GET user", _lacks("User: Read"), "glab: HTTP 403\n")
+    assert _doctor(ready_repo)[0] == 0
+    toml = (ready_repo / "autoloop.toml").read_text(encoding="utf-8")
+    _write_toml(ready_repo, f'{toml}[review]\ndepth = "attack"\n')
+    code, checks = _doctor(ready_repo)
+    assert code == 1
+    assert checks["GitLab permissions"].startswith("✗ The token lacks User: Read.")
+
+
 def test_doctor_says_that_a_merge_does_not_close_issues(server, ready_repo):
     off = {"autoclose_referenced_issues": False}
     server.change(lambda state: state["others"][PROJECT].update(off))

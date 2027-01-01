@@ -183,6 +183,55 @@ def test_labels_that_cannot_be_created_are_printed(server, clone, monkeypatch, k
     assert _config(clone)["forge"] == "gitlab"
 
 
+def test_only_the_labels_that_are_missing_are_printed(server, clone):
+    """The third one fails, after two were created."""
+    server.change(lambda state: state.update(labels={}, refused_label="in-review"))
+    out = _autoloop(clone, "init").stdout
+    assert re.findall(r"created label: (\S+)", out) == ["ready", "in-progress"]
+    assert list(server.state["labels"]) == ["ready", "in-progress"]
+    names = re.findall(r"^  glab label create .* --name (\S+) ", out, re.MULTILINE)
+    assert names[0] == "in-review" and len(names) == 8 and not {"ready", "in-progress"} & {*names}
+
+
+def test_toml_that_cannot_be_read_is_not_said_to_lack_a_line(server, clone):
+    (clone / "autoloop.toml").write_text('forge = "gitlab\n', encoding="utf-8")
+    out = _autoloop(clone, "init", "--skip-labels").stdout
+    assert "It can't be read: " in out and "(at line 1, column" in out
+    assert "It lacks" not in out
+
+
+@pytest.mark.parametrize("url", [URL, "git@github.com:acme/widget.git"])
+def test_empty_name_of_a_repo_is_refused(server, clone, url):
+    _git(clone, "remote", "set-url", "origin", url)
+    result = _autoloop_with_any_words(clone, "init", "--repo", "")
+    assert result.returncode == 1
+    assert f"  error: origin is {url}, which does not match --repo \n" in result.stdout
+    assert _git(clone, "status", "--porcelain") == ""
+
+
+@pytest.mark.parametrize("url", [URL, "git@github.com:acme/widget.git"])
+@pytest.mark.parametrize(
+    "text", ["{oh", "[]", '{"permissions": []}', '{"permissions": {"deny": 1}}']
+)
+def test_settings_that_cannot_be_read_stop_init_first(server, clone, url, text):
+    _git(clone, "remote", "set-url", "origin", url)
+    (clone / ".claude").mkdir()
+    (clone / ".claude" / "settings.json").write_text(text, encoding="utf-8")
+    name = REPO if url == URL else "acme/widget"
+    result = _autoloop_with_any_words(clone, "init", "--repo", name)
+    assert (result.returncode, result.stderr) == (1, "")
+    assert "error: .claude/settings.json can't be read: " in result.stdout
+    assert "Correct that file, or move it away, and run init again." in result.stdout
+    assert _git(clone, "status", "--porcelain", "-uall").split() == ["??", ".claude/settings.json"]
+    assert server.started() == []
+
+
+def test_help_has_the_words_of_the_host(server, clone):
+    assert "GitLab username" in " ".join(
+        _autoloop_with_any_words(clone, "init", "--help").stdout.split()
+    )
+
+
 def test_dry_run_changes_and_asks_nothing(server, clone):
     out = _autoloop(clone, "init", "--dry-run").stdout
     assert "[dry-run] write autoloop.toml" in out and "[dry-run] glab label create" in out

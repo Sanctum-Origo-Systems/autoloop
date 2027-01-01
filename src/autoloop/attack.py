@@ -31,7 +31,7 @@ from autoloop import claude_runner
 from autoloop import implement_issue as impl
 from autoloop.claude_runner import ClaudeResult
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_branch_name
-from autoloop.gitlab import say
+from autoloop.gitlab import GUIDE, asks_gitlab, say
 from autoloop.phases import PhaseTimes
 from autoloop.redact import clean_output, code_block, publishable
 from autoloop.shell import run_command, wait_for_git_lock
@@ -561,10 +561,18 @@ def read_results(
 def _read_results(
     pr_number: int, cfg: AutoLoopConfig, saved: list[Finding] | None = None
 ) -> tuple[dict[str, LastResult], dict[str, Accepted]]:
-    """Return what the comments of a pull request say. See `read_results`."""
+    """Return what the comments of a pull request say. See `read_results`.
+
+    Raises SystemicError if GitLab doesn't say who runs autoloop. There are no workflows there.
+    """
     # The REST API, because in the other one a person's login could look like the bot's.
     # Workflows can't ask who they are, so there only the bot counts.
     account = (_gh("api", "user", "--jq", ".login") or "").strip()
+    if not account and asks_gitlab():
+        raise SystemicError(
+            "GitLab didn't say which account this is, so autoloop can't tell its own comments about "
+            f"an attack from others. The token needs the permission User: Read (see {GUIDE})."
+        )
     answer = _gh(
         *("api", "--paginate", f"repos/{cfg.repo}/issues/{pr_number}/comments?per_page=100"),
         *("--jq", ".[] | {login: .user.login, body: .body}"),
@@ -586,9 +594,9 @@ def was_checked(pr_number: int, cfg: AutoLoopConfig, repo_dir: Path) -> bool:
     """
     try:
         change = _fetch_change(_read_pr(pr_number, cfg), repo_dir, cfg)
+        results, _ = _read_results(pr_number, cfg)
     except SystemicError:
         return False
-    results, _ = _read_results(pr_number, cfg)
     return change.patch_id in results and results[change.patch_id].result == PASSED
 
 

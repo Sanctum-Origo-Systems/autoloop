@@ -125,7 +125,7 @@ With [`forge = "gitlab"`](settings.md#repo-and-commands), doctor checks these th
 
 - `glab`, GitLab's command line tool, is installed, in version 1.33 or newer
 - the login works, and the project can be reached
-- the login has the permissions below. To find out, doctor asks for issues and merge requests with the number 0, which never exist, so nothing is changed
+- the login has the permissions it needs, with `review.depth = "attack"` also User: Read. To find out, doctor asks for issues and merge requests with the number 0, which never exist, so nothing is changed
 - `git fetch` and `git push` work. Both are dry runs: no branch is created
 - a merge closes the issue. A project [can turn that off](how-it-works.md#on-gitlab)
 - the labels that builds use are there

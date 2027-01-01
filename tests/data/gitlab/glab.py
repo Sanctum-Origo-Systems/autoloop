@@ -82,6 +82,8 @@ def answer(state, method, path, query, data):
     items = state[kind]
     if kind == "labels" and not rest:
         if method == "POST":
+            if data["name"] == state.get("refused_label"):
+                fail(500, {"message": "500 Internal Server Error"}, "500 (HTTP 500)")
             items[data["name"]] = data
             return data
         return [{"name": name} for name in items]

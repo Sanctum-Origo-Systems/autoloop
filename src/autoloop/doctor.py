@@ -312,9 +312,11 @@ def check_gitlab_settings(cfg: AutoLoopConfig) -> tuple[bool, str]:
     return True, "autoloop.toml has no setting that doesn't work with GitLab yet"
 
 
-def check_gitlab_permissions(repo: str) -> tuple[bool | Literal["warn"], str]:
+def check_gitlab_permissions(
+    repo: str, for_attack: bool = False
+) -> tuple[bool | Literal["warn"], str]:
     """Check what the login may do, without changing anything."""
-    unknown = gitlab.check_permissions(repo, for_pipelines=True)
+    unknown = gitlab.check_permissions(repo, for_pipelines=True, for_attack=for_attack)
     if unknown:
         return WARN, f"couldn't be checked: {', '.join(unknown)}"
     return True, (
@@ -377,6 +379,9 @@ def _gitlab_checks(ctx: RepoContext, cfg: AutoLoopConfig) -> list[Check]:
     def with_login(check: Callable[[str], tuple]) -> Callable[[], tuple]:
         return lambda: (WARN, NO_LOGIN) if login_problem() else check(cfg.repo)
 
+    attacks = cfg.review_depth == "attack"
+    needed = [*gitlab.NEEDED, "User: Read"] if attacks else gitlab.NEEDED
+
     return [
         Check(
             name="settings for GitLab",
@@ -395,8 +400,8 @@ def _gitlab_checks(ctx: RepoContext, cfg: AutoLoopConfig) -> list[Check]:
         ),
         Check(
             name="GitLab permissions",
-            fn=with_login(check_gitlab_permissions),
-            fix_hint=f"a fine-grained token needs {', '.join(gitlab.NEEDED)}",
+            fn=with_login(lambda repo: check_gitlab_permissions(repo, attacks)),
+            fix_hint=f"a fine-grained token needs {', '.join(needed)}",
         ),
         Check(
             name="git fetch and push",

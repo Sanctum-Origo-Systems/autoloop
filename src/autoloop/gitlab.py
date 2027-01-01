@@ -476,7 +476,11 @@ NEEDED = ("Project: Read", *_PERMISSIONS, *_FOR_PIPELINES, "Label: Read", *_GIT.
 
 
 def check_permissions(
-    repo: str, names: Iterable[str] = _PERMISSIONS, *, for_pipelines: bool = False
+    repo: str,
+    names: Iterable[str] = _PERMISSIONS,
+    *,
+    for_pipelines: bool = False,
+    for_attack: bool = False,
 ) -> list[str]:
     """Return which permissions couldn't be checked. Raises GitLabError if the login lacks some."""
 
@@ -492,6 +496,11 @@ def check_permissions(
     questions |= _FOR_PIPELINES if for_pipelines else {}
     with ThreadPoolExecutor(PARALLEL_CALLS) as pool:
         problems = dict(zip(questions, pool.map(find_problem, questions.values()), strict=True))
+    if for_attack:  # it has to know which comments are its own
+        try:
+            ask("user")
+        except GitLabError as exc:
+            problems["User: Read"] = exc
     lacking = {
         name: _named_in(exc) or f"{name} ({exc})"
         for name, exc in problems.items()
@@ -538,14 +547,18 @@ def try_push(folder: Path) -> None:
     try_git(folder, "push", "--dry-run", "--no-verify", "origin", target)
 
 
-def check_before_run(command: str, repo: str, folder: Path) -> None:
-    """Raise SystemicError if the login won't do, before an agent is paid for or a label changes."""
+def check_before_run(command: str, repo: str, folder: Path, *, attacks: bool = False) -> None:
+    """Raise SystemicError if the login won't do, before an agent is paid for or a label changes.
+
+    With *attacks*, `review.depth` or `--depth` is "attack".
+    """
     try:
         check_login(repo)
         if command in ("implement", "run"):
-            check_permissions(repo)  # what it can't find out is no reason to stop
+            # What it can't find out is no reason to stop.
+            check_permissions(repo, for_attack=attacks)
         if command == "review-pr":
-            check_permissions(repo, _FOR_REVIEW)
+            check_permissions(repo, _FOR_REVIEW, for_attack=attacks)
         if command != "review-pr":
             try_push(folder)
     except GitLabError as exc:

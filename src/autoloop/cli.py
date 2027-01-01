@@ -123,7 +123,8 @@ def build_parser(origin_is_on_gitlab: bool = False):
         init_parser.add_argument("--repo", help="GitLab group/name (default: the origin remote)")
     else:
         init_parser.add_argument("--repo", required=True, help="GitHub owner/repo")
-    init_parser.add_argument("--reviewer", default="", help="GitHub username for PR reviews")
+    host = "GitLab" if origin_is_on_gitlab else "GitHub"
+    init_parser.add_argument("--reviewer", default="", help=f"{host} username for PR reviews")
     init_parser.add_argument(
         "--verify-cmd", default="uv run pytest", help="Verify command (default: uv run pytest)"
     )
@@ -377,15 +378,16 @@ def main():
     if asks_gitlab and args.command in ("implement", "run", "review-pr", "fix-pr"):
         refuse_other_settings(cfg)
         if args.command != "run":  # that one checks it before each build
+            depth = getattr(args, "depth", None) or cfg.review_depth
             with exit_on_signals():
-                check_before_run(args.command, cfg.repo, Path.cwd())
+                check_before_run(args.command, cfg.repo, Path.cwd(), attacks=depth == "attack")
     ctx = RepoContext(repo_dir=Path.cwd()) if needs_ctx else None
 
     if args.command == "init":
         from autoloop.init import run_init
 
         run_init(
-            args.repo or origin[1],
+            origin[1] if args.repo is None else args.repo,
             args.reviewer,
             args.verify_cmd,
             dry_run=args.dry_run,
