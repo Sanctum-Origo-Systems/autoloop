@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from autoloop.config import AutoLoopConfig, SystemicError, default_branch_name, default_branch_ref
+from autoloop.gitlab import asks_gitlab, say
 from autoloop.redact import publishable
 
 # GitHub's reply when the token may push code but not files under .github/workflows/.
@@ -36,6 +37,8 @@ class BranchTakenError(RepoPRError):
 def _run(cmd: list[str], cwd: Path, **options: Any) -> subprocess.CompletedProcess:
     """Run a git or gh command; raise RepoPRError with its stderr if it fails."""
     name = " ".join(cmd[:3] if cmd[0] == "gh" else cmd[:2])
+    if cmd[0] == "gh" and asks_gitlab():
+        name = "the question to GitLab"
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, **options)
     except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
@@ -72,7 +75,8 @@ def _find_open_pr(cfg: AutoLoopConfig, branch: str, repo_dir: Path, **options: A
             None,
         )
     except (json.JSONDecodeError, KeyError, TypeError, AttributeError) as exc:
-        raise RepoPRError(f"could not read gh pr list output for {branch}: {exc}") from exc
+        what = "GitLab's answer" if asks_gitlab() else "gh pr list output"
+        raise RepoPRError(f"could not read {what} for {branch}: {exc}") from exc
 
 
 def outside_pr_problem(cfg: AutoLoopConfig, pr_number: int) -> str:
@@ -88,15 +92,17 @@ def outside_pr_problem(cfg: AutoLoopConfig, pr_number: int) -> str:
         )
         is_outside = json.loads(result.stdout)["isCrossRepository"]
     except (RepoPRError, json.JSONDecodeError, KeyError, TypeError) as exc:
-        logging.warning("Could not look up PR #%s: %s", pr_number, exc)
+        logging.warning(say("Could not look up PR #%s: %s"), pr_number, exc)
         is_outside = None
     if is_outside is False:
         return ""
     if is_outside is True:
-        return f"PR #{pr_number} comes from outside {cfg.repo}"
+        return say(f"PR #{pr_number} comes from outside {cfg.repo}")
     raise SystemicError(
-        f"GitHub didn't say whether PR #{pr_number} comes from {cfg.repo}, so its code wasn't run. "
-        "Review it by hand instead, or try again later."
+        say(
+            f"GitHub didn't say whether PR #{pr_number} comes from {cfg.repo}, so its code wasn't "
+            "run. Review it by hand instead, or try again later."
+        )
     )
 
 

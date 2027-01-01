@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import tempfile
 import uuid
-from argparse import Namespace
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal
@@ -307,15 +306,17 @@ def check_glab() -> tuple[bool | Literal["warn"], str]:
 def check_gitlab_settings(cfg: AutoLoopConfig) -> tuple[bool, str]:
     """Check that no setting makes every build stop."""
     try:
-        gitlab.refuse_other_settings(cfg, Namespace())
+        gitlab.refuse_other_settings(cfg)
     except SystemicError as exc:
         return False, str(exc)
     return True, "autoloop.toml has no setting that doesn't work with GitLab yet"
 
 
-def check_gitlab_permissions(repo: str) -> tuple[bool | Literal["warn"], str]:
+def check_gitlab_permissions(
+    repo: str, for_attack: bool = False
+) -> tuple[bool | Literal["warn"], str]:
     """Check what the login may do, without changing anything."""
-    unknown = gitlab.check_permissions(repo, for_status=True)
+    unknown = gitlab.check_permissions(repo, for_pipelines=True, for_attack=for_attack)
     if unknown:
         return WARN, f"couldn't be checked: {', '.join(unknown)}"
     return True, (
@@ -346,6 +347,18 @@ def check_gitlab_labels(repo: str) -> tuple[bool | Literal["warn"], str]:
     return True, f"found: {', '.join(GITLAB_LABELS)}"
 
 
+def check_gitlab_closes_issues(repo: str) -> tuple[bool | Literal["warn"], str]:
+    """Check that a merge closes the issues that the merge request names."""
+    try:
+        project = gitlab.ask(gitlab._project(repo))
+        is_off = project.get("autoclose_referenced_issues") is False
+    except (gitlab.GitLabError, AttributeError) as exc:
+        return WARN, f"couldn't be checked: {exc}"
+    if is_off:
+        return WARN, "off in this project: after each merge, close the issue by hand"
+    return True, "a merge into the default branch closes the issue"
+
+
 def _gitlab_checks(ctx: RepoContext, cfg: AutoLoopConfig) -> list[Check]:
     """Return the checks that take the place of the one for `gh`."""
 
@@ -366,6 +379,9 @@ def _gitlab_checks(ctx: RepoContext, cfg: AutoLoopConfig) -> list[Check]:
     def with_login(check: Callable[[str], tuple]) -> Callable[[], tuple]:
         return lambda: (WARN, NO_LOGIN) if login_problem() else check(cfg.repo)
 
+    attacks = cfg.review_depth == "attack"
+    needed = [*gitlab.NEEDED, "User: Read"] if attacks else gitlab.NEEDED
+
     return [
         Check(
             name="settings for GitLab",
@@ -384,8 +400,8 @@ def _gitlab_checks(ctx: RepoContext, cfg: AutoLoopConfig) -> list[Check]:
         ),
         Check(
             name="GitLab permissions",
-            fn=with_login(check_gitlab_permissions),
-            fix_hint=f"a fine-grained token needs {', '.join(gitlab.NEEDED)}",
+            fn=with_login(lambda repo: check_gitlab_permissions(repo, attacks)),
+            fix_hint=f"a fine-grained token needs {', '.join(needed)}",
         ),
         Check(
             name="git fetch and push",
@@ -393,10 +409,16 @@ def _gitlab_checks(ctx: RepoContext, cfg: AutoLoopConfig) -> list[Check]:
             fix_hint='run "git fetch origin" by hand, and look at "git remote -v"',
         ),
         Check(
+            name="closing issues",
+            fn=with_login(check_gitlab_closes_issues),
+            fix_hint="turn on auto-closing under Settings > Repository > Branch defaults",
+        ),
+        Check(
             name="GitLab labels",
             fn=with_login(check_gitlab_labels),
-            fix_hint=f'create each missing one with "glab label create --repo {cfg.repo} --name '
-            "<name>\"; if they can't be read, look at them in the project, under Manage > Labels",
+            fix_hint='run "autoloop init" again, or create each missing one with "glab label create '
+            f"--repo {cfg.repo} --name <name>\"; if they can't be read, look at them in the project, "
+            "under Manage > Labels",
         ),
     ]
 
@@ -414,14 +436,8 @@ def _without_secrets(fn: Callable[[], tuple]) -> Callable[[], tuple]:
     return check
 
 
-# `autoloop setup` and `autoloop init` don't work with GitLab yet.
-_GITLAB_HINTS = {
-    "autoloop.toml": "correct it by hand",
-    ".claude/settings.json": "create it by hand, with permissions.allow rules for what the "
-    "agent may run",
-    ".autoloop.lock gitignored": "add .autoloop.lock to .gitignore; "
-    'if tracked, run "git rm --cached .autoloop.lock"',
-}
+# `autoloop setup` doesn't work with GitLab yet, and `autoloop init` skips this file if it is there.
+_GITLAB_HINTS = {"autoloop.toml": "correct it by hand"}
 
 
 def check_claude_session(ctx: RepoContext) -> tuple[bool, str]:

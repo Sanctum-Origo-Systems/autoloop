@@ -31,6 +31,7 @@ from autoloop import claude_runner
 from autoloop import implement_issue as impl
 from autoloop.claude_runner import ClaudeResult
 from autoloop.config import AutoLoopConfig, RepoContext, SystemicError, default_branch_name
+from autoloop.gitlab import GUIDE, asks_gitlab, say
 from autoloop.phases import PhaseTimes
 from autoloop.redact import clean_output, code_block, publishable
 from autoloop.shell import run_command, wait_for_git_lock
@@ -507,9 +508,10 @@ def _read_pr(pr_number: int, cfg: AutoLoopConfig) -> dict:
         pr = json.loads(answer or "")
         is_own = pr["isCrossRepository"] is False and pr["baseRefName"] and pr["headRefName"]
     except (ValueError, KeyError, TypeError):
-        raise SystemicError(f"PR #{pr_number} couldn't be read from GitHub.") from None
+        raise SystemicError(say(f"PR #{pr_number} couldn't be read from GitHub.")) from None
     if not is_own:
-        raise SystemicError(f"PR #{pr_number} doesn't come from {cfg.repo}, so it isn't attacked.")
+        what = say(f"PR #{pr_number}")
+        raise SystemicError(f"{what} doesn't come from {cfg.repo}, so it isn't attacked.")
     return pr
 
 
@@ -559,10 +561,18 @@ def read_results(
 def _read_results(
     pr_number: int, cfg: AutoLoopConfig, saved: list[Finding] | None = None
 ) -> tuple[dict[str, LastResult], dict[str, Accepted]]:
-    """Return what the comments of a pull request say. See `read_results`."""
+    """Return what the comments of a pull request say. See `read_results`.
+
+    Raises SystemicError if GitLab doesn't say who runs autoloop. There are no workflows there.
+    """
     # The REST API, because in the other one a person's login could look like the bot's.
     # Workflows can't ask who they are, so there only the bot counts.
     account = (_gh("api", "user", "--jq", ".login") or "").strip()
+    if not account and asks_gitlab():
+        raise SystemicError(
+            "GitLab didn't say which account this is, so autoloop can't tell its own comments about "
+            f"an attack from others. The token needs the permission User: Read (see {GUIDE})."
+        )
     answer = _gh(
         *("api", "--paginate", f"repos/{cfg.repo}/issues/{pr_number}/comments?per_page=100"),
         *("--jq", ".[] | {login: .user.login, body: .body}"),
@@ -584,9 +594,9 @@ def was_checked(pr_number: int, cfg: AutoLoopConfig, repo_dir: Path) -> bool:
     """
     try:
         change = _fetch_change(_read_pr(pr_number, cfg), repo_dir, cfg)
+        results, _ = _read_results(pr_number, cfg)
     except SystemicError:
         return False
-    results, _ = _read_results(pr_number, cfg)
     return change.patch_id in results and results[change.patch_id].result == PASSED
 
 
@@ -804,7 +814,7 @@ def _build_prompt(
     faults = (entry.fault for entry in accepted.values())
     known = "\n\n".join(f"Harm: {fault.harm}\n{fault.full}" for fault in faults)
     values = {
-        "rules": RULES + _describe_commands(repo_dir, cfg),
+        "rules": say(RULES) + _describe_commands(repo_dir, cfg),
         "accepted": ACCEPTED.format(reproductions=known) if known else "",
         "issue_section": issue_section,
         "file_count": len(diffs),
@@ -815,7 +825,7 @@ def _build_prompt(
         "verify_cmd": cfg.verify_cmd,
     }
     if earlier_change is None:
-        prompt = ATTACK_PROMPT.format(
+        prompt = say(ATTACK_PROMPT).format(
             **values,
             pr_description_section=impl.format_pr_description_section(pr.get("body") or ""),
             answer=ANSWER.format(reproductions=""),
@@ -823,7 +833,7 @@ def _build_prompt(
     else:
         # If the fix rebased the branch, this includes other changes to the same files.
         fix_diff = _diff(repo_dir, earlier_change.commit, change.commit, "-p", "--", *diffs)
-        prompt = CHECK_PROMPT.format(
+        prompt = say(CHECK_PROMPT).format(
             **values,
             earlier_commit=earlier_change.commit,
             fix_diff=cut(fix_diff),

@@ -1,5 +1,7 @@
 # Setting up a repo
 
+This page is for a repo on GitHub. For a project on GitLab, an early version, follow [GitLab](gitlab.md) instead: `autoloop setup` doesn't work there yet.
+
 First install what's listed under [Prerequisites](../README.md#prerequisites).
 
 - **macOS**: fully supported (local mode)
@@ -78,6 +80,8 @@ If the push is refused because your GitHub token can't change workflows, run `gh
 
 `autoloop init` writes the same files into the current folder instead, without detecting anything, committing or opening a pull request. Use it before the repo is on GitHub, or in scripts: `autoloop init --repo owner/repo --verify-cmd "pytest"`. It must run in the root of a clone whose `origin` is `--repo`, unless you pass `--force`.
 
+For a project on GitLab, it finds the repo by itself and writes no workflow. See [GitLab](gitlab.md#4-add-autoloop-to-your-project).
+
 Two more flags: `--dry-run` shows what it would write, and `--skip-labels` creates no labels on GitHub.
 
 ## Check it with `autoloop doctor`
@@ -121,25 +125,16 @@ With [`forge = "gitlab"`](settings.md#repo-and-commands), doctor checks these th
 
 - `glab`, GitLab's command line tool, is installed, in version 1.33 or newer
 - the login works, and the project can be reached
-- the login has the permissions below. To find out, doctor asks for issues and merge requests with the number 0, which never exist, so nothing is changed
+- the login has the permissions it needs, with `review.depth = "attack"` also User: Read. To find out, doctor asks for issues and merge requests with the number 0, which never exist, so nothing is changed
 - `git fetch` and `git push` work. Both are dry runs: no branch is created
+- a merge closes the issue. A project [can turn that off](how-it-works.md#on-gitlab)
 - the labels that builds use are there
 - `autoloop.toml` has no setting that doesn't work with GitLab yet
 
-Log in with `glab auth login --hostname gitlab.com`, or put a token in the variable `GITLAB_TOKEN`, which comes first. A fine-grained token needs these permissions for the project:
-
-| Resource | Permissions |
-|---|---|
-| Project | Read |
-| Work Item | Read, Create, Update |
-| Merge Request | Read, Create, Update |
-| Branch, Label, Pipeline | Read |
-| Code | Download, Push. Only if git uses HTTPS and not SSH |
-
-Another personal token needs the scope `api`, and `write_repository` for git over HTTPS.
+The page about GitLab shows [which permissions a token needs](gitlab.md#2-create-a-token) and [how to log in](gitlab.md#3-log-in). Builds work without Job and Pipeline, but `status` and `fix-pr` need them. A token in the variable `GITLAB_TOKEN` comes before every other login. A personal token without single permissions needs the scope `api`, and `write_repository` for git over HTTPS.
 
 Doctor says what it can't find out: when the login expires, whether rules of the project refuse a push to a branch named `autoloop/…`, and in a public project, whether the token may read what others can't see. No part of a token is shown.
 
-`implement` checks the login, the permissions and the push once itself, before each run, and `review-pr` checks the login. If something is wrong, the run stops with the reason and exit code 1. No agent is started, and no label is changed.
+`implement` checks the login, the permissions and the push once itself, before each run. `fix-pr` checks the login and the push, and `review-pr` the login and the permissions for its comments and labels. If something is wrong, the run stops with the reason and exit code 1. No agent is started, and no label is changed. `autoloop run` checks the same as `implement` before it starts a build, and [tries again later](how-it-works.md#build-until-nothing-is-left) if something is wrong.
 
 Next: [write your first issue](writing-issues.md).

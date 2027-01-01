@@ -571,7 +571,8 @@ def build_open_rows(
                 if mergeable == "UNKNOWN":
                     notes.append("merge status pending")
         if number in overlaps:
-            notes.append("overlaps " + ", ".join(f"#{n}" for n in overlaps[number]))
+            mark = "#" if is_shared else "!"
+            notes.append("overlaps " + ", ".join(f"{mark}{n}" for n in overlaps[number]))
 
         row = {
             "pr_number": number,

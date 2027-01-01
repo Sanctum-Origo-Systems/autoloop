@@ -1,6 +1,6 @@
 # Commands
 
-Every command explains itself with `--help`, for example `autoloop implement --help`. `autoloop --help` lists the commands in the same groups.
+Every command explains itself with `--help`, for example `autoloop implement --help`. `autoloop --help` lists the commands in the same groups. Not all of them [work with GitLab](gitlab.md).
 
 ## Every day
 
@@ -41,7 +41,7 @@ Every command explains itself with `--help`, for example `autoloop implement --h
 
 | Command | Description |
 |---------|-------------|
-| `autoloop init` | Write autoloop's files into this folder, without opening a pull request |
+| `autoloop init` | Write autoloop's files into this folder, without opening a pull request. This is the way to start [on GitLab](gitlab.md) |
 | `autoloop preflight` | Run your test and lint commands on the current branch, and list ready issues that are too long to be read in full |
 | `autoloop version` | Print installed version |
 
