@@ -13,9 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from autoloop import attack, gitlab
-from autoloop.config import AutoLoopConfig, RepoContext
-from autoloop.run_loop import read_last_end
+from autoloop import attack, gitlab, implement_issue
+from autoloop.config import AutoLoopConfig, RepoContext, SystemicError
+from autoloop.run_loop import _Run, read_last_end
 from tests.test_attack import answer, finding
 from tests.test_gitlab import (
     BRANCH,
@@ -27,6 +27,7 @@ from tests.test_gitlab import (
     _autoloop,
     _fail_pipeline,
     _git,
+    _lacks,
     _notes,
     _write_toml,
     repo,
@@ -241,6 +242,73 @@ def test_run_leaves_an_issue_alone_that_turns_confidential(server, repo, start):
     code, reason, out = _end(proc, repo)
     assert (code, reason) == (0, "nothing left"), out
     assert "Issue #2 is confidential" in out
+
+
+@pytest.fixture()
+def building(server, start) -> subprocess.Popen:
+    """A run, in which the agent works on issue 2 as long as the file `hang` is there."""
+    (server.folder / "hang").touch()
+    proc = start()
+    server.wait_for((server.folder / "hanging").exists)
+    return proc
+
+
+def test_label_of_an_issue_that_turned_confidential_is_tried_again(server, building):
+    call = f"PUT {PROJECT}/issues/2"
+    server.fail(call, "Oh\n", "glab: HTTP 500\n")
+    server.change(lambda state: state["issues"]["2"].update(confidential=True))
+    before = len(server.asked("PUT"))
+    (server.folder / "hang").unlink()
+    server.wait_for(lambda: sum("issues/2" in c[1] for c in server.asked("PUT")[before:]) >= 2)
+    assert server.state["issues"]["2"]["labels"] == ["in-progress"]
+    server.change(lambda state: state["answers"].pop(call))
+    _wait_label(server, 2, "ready")
+    _wait_label(server, 4, "in-review")
+
+
+def test_run_goes_on_if_an_issue_is_deleted_during_its_build(server, repo, building):
+    server.change(lambda state: state["issues"].pop("2"))
+    (server.folder / "hang").unlink()
+    _wait_label(server, 4, "in-review")
+    _merge(server, 3)
+    code, reason, out = _end(building, repo)
+    assert (code, reason) == (0, "nothing left"), out
+    assert "#2 doesn't exist any more" in out
+
+
+GONE = ['{"message":"404 Not found"}', "glab: HTTP 404\n", 1]
+
+
+@pytest.mark.parametrize(
+    "answers",
+    [
+        {f"GET {PROJECT}/issues/2": ["", NO_NETWORK, 1]},
+        {f"GET {PROJECT}/issues/2": ["Oh\n", "glab: HTTP 500\n", 1]},
+        {f"GET {PROJECT}/issues/2": [_lacks("Work Item: Read"), "glab: HTTP 403\n", 1]},
+        {f"GET {PROJECT}/issues/2": GONE, f"GET {PROJECT}": GONE},
+        {
+            f"GET {PROJECT}/issues/2": GONE,
+            f"PUT {PROJECT}/issues/0": [_lacks("Work Item: Update"), "glab: HTTP 403\n", 1],
+        },
+    ],
+    ids=["no network", "500", "403", "no project", "no permission"],
+)
+def test_only_a_deleted_issue_is_given_up(server, repo, monkeypatch, answers):
+    """Everything else can be different the next time."""
+    gitlab.replace_gh()
+    cfg = AutoLoopConfig(repo=REPO, forge="gitlab")
+    monkeypatch.setattr(implement_issue, "cfg", cfg)
+    server.change(lambda state: state["issues"]["2"].update(labels=["in-progress"]))
+    server.change(lambda state: state["answers"].update(answers))
+    this = _Run(RepoContext(repo), cfg, {})
+    this.unsettled = {2}
+    with pytest.raises(SystemicError):
+        this.settle()
+    assert this.unsettled == {2}
+    server.change(lambda state: [state["answers"].pop(call) for call in answers])
+    this.settle()
+    assert this.unsettled == set()
+    assert server.state["issues"]["2"]["labels"] == ["ready"]
 
 
 def test_run_checks_the_push_before_it_pays_for_an_agent(server, repo, start):
