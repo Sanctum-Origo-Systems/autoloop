@@ -1811,6 +1811,18 @@ def test_failed_build_in_the_words_of_gitlab(server, repo):
     assert "or GitLab can't be asked" in notes
 
 
+def test_hints_name_no_command_that_does_not_work_with_gitlab(server, repo):
+    (server.folder / "claude").write_text("#!/bin/sh\necho '{}'\n", encoding="utf-8")
+    result = _autoloop(repo, "implement", "--issue", "2")
+    assert "No changes were produced" in result.stdout, result.stderr
+    assert "permissions (create it by hand)" in _notes(server, "issues/2")
+    _write_toml(repo, 'forge = "gitlab"\n')
+    no_repo = _autoloop(repo, "implement")
+    assert 'Add repo = "owner/name".\n' in no_repo.stderr
+    for text in (result.stdout, _notes(server, "issues/2"), no_repo.stderr):
+        assert not re.search(r"autoloop (init|setup|upgrade|triage|plan)\b", text), text
+
+
 def test_what_a_person_wrote_keeps_its_words(server, repo):
     title = "fix: the GitHub badge of a pull request"
     server.change(lambda state: state["issues"]["2"].update(title=title))

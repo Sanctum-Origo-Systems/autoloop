@@ -3769,8 +3769,8 @@ def implement_single_issue(
 
             if is_branch_empty(branch, work_dir):
                 diagnostic = _diagnose_empty_branch(work_dir, earlier_files)
-                print(f"  {diagnostic}")
-                post_attempt_failure(issue["number"], attempt, diagnostic)
+                print(f"  {say(diagnostic)}")
+                post_attempt_failure(issue["number"], attempt, say(diagnostic))
                 empty_branch_failure = True
                 break
 

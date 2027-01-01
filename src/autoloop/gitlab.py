@@ -189,6 +189,7 @@ _WORDS = (
     (rf"(?m)(^\s*|\. )(?:PR|Pull request)(?=s?{_END})", r"\1Merge request"),
     (rf"{_START}(?:PR|pull request)(?=s?{_END})", "merge request"),
     (r"\b([Mm]erge requests?) #", r"\1 !"),
+    ("run: autoloop init to scaffold", "create it by hand"),  # `init` doesn't work there yet
 )
 
 
